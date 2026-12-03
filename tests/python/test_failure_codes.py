@@ -51,6 +51,12 @@ SPEC = importlib.util.spec_from_file_location(
 DIFF = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(DIFF)
 
+RELEASE_VERSION = "1.15.0"
+RELEASE_GITLINKS = {
+    "external/pineforge-engine": "f8ae926571a54890699209d3dfd67ba466d04e32",
+    "external/pineforge-codegen-oss": "679a524a10557c50526d991068939d89070712b7",
+}
+
 
 class ColorInputTests(unittest.TestCase):
     def setUp(self):
@@ -1003,6 +1009,27 @@ class ReleaseVersionTests(unittest.TestCase):
                 catalog["codes"]["hpo_cli_usage"]["since"] = version
                 with self.assertRaises(ValueError):
                     DIFF.validate_catalog(catalog)
+
+
+class ReleasePinTests(unittest.TestCase):
+    def test_release_version_and_producer_gitlinks(self):
+        with self.subTest(path="VERSION"):
+            self.assertEqual(
+                (ROOT / "VERSION").read_text(encoding="utf-8").strip(),
+                RELEASE_VERSION,
+            )
+        for path, expected in RELEASE_GITLINKS.items():
+            with self.subTest(path=path):
+                completed = subprocess.run(
+                    ["git", "-C", str(ROOT), "ls-tree", "HEAD", "--", path],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(
+                    completed.stdout,
+                    f"160000 commit {expected}\t{path}\n",
+                )
 
 
 class CatalogReleaseTests(unittest.TestCase):
