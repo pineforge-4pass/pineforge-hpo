@@ -688,7 +688,108 @@ def test_recorded_space_bound_wrapper(native: Path, plugin: Path, csv: Path) -> 
         )
 
 
+def tick_table_case(case: str, native: str, plugin: str, output: str) -> None:
+    from test_jailed_profile_e2e import checked_path
+
+    directory = checked_path(output)
+    native_path, library = checked_path(native), checked_path(plugin)
+    for name in ("manifest.json", "provenance.json"):
+        checked_path(library.parent / name)
+    csv = checked_path(directory / "bars.csv")
+    symbol = checked_path(directory / "symbol.json")
+    directory.mkdir(parents=True, exist_ok=True)
+    csv.write_text(
+        "timestamp,open,high,low,close,volume\n"
+        "1700000000000,100,102,99,101,10\n1700000060000,101,103,100,102,11\n"
+    )
+
+    def run(facts, *extra):
+        symbol.write_text(json.dumps(facts))
+        process = invoke(native_path, library, csv, "--syminfo", str(symbol), *extra)
+        require(bool(process.stdout), f"NOT COMPARED {case}: expected JSON, got {process.stderr}")
+        return process, json.loads(process.stdout)
+
+    def single_trial(doc):
+        trials = doc.get("trials", [])
+        require(len(trials) == 1, f"NOT COMPARED {case}: expected one trial, got {doc}")
+        return trials[0]
+
+    malformed = {
+        "type": (3, "must be a string"),
+        "short": ("1", "odd count"),
+        "even": ("1 2 3 4", "odd count"),
+        "exponent": ("1 2 1e1", "not a plain decimal"),
+        "sign": ("+1 2 3", "not a plain decimal"),
+        "trailing_point": ("1. 2 3", "not a plain decimal"),
+        "unicode_digit": ("１ 2 3", "not a plain decimal"),
+        "overflow": ("9" * 400 + " 2 3", "out of range"),
+        "tick": ("1 2 0", "tick 2 must be positive"),
+        "threshold": ("1 0 3", "threshold 1 must be positive"),
+        "equal": ("1 2 3 2 5", "threshold 2 must be above"),
+        "descending": ("1 2 3 1 5", "threshold 2 must be above"),
+    }
+    if case in malformed:
+        value, message = malformed[case]
+        process, doc = run({"variable_tick_size": value})
+        failure = doc.get("failure", {})
+        require(process.returncode == 1 and doc["ok"] is False
+                and failure.get("code") == "hpo_study_spec_invalid"
+                and "syminfo.variable_tick_size" in process.stderr and message in process.stderr,
+                f"FAIL T4 {case}: expected hpo_study_spec_invalid ({message}), "
+                f"got exit {process.returncode}, code {failure.get('code')}: {process.stderr}")
+        print(f"PASS T4 {case}: hpo_study_spec_invalid ({message})")
+        return
+
+    if case == "legacy":
+        rows = []
+        for facts in ({"mintick": 0.25},
+                      {"syminfo": {"mintick": 0.25, "variable_tick_size": None}}):
+            process, doc = run(facts, "--fixed-input", "ExpectedSymbolCalls", "mintick ")
+            trial = single_trial(doc)
+            require(process.returncode == 0 and trial["status"] == "ok",
+                    f"FAIL T2: expected one successful trial, got {doc}")
+            rows.append(trial)
+        require(rows[0] == rows[1], f"FAIL T2: absent {rows[0]}, null {rows[1]}")
+        print("PASS T2: absent and null tables run on the legacy plugin")
+        return
+
+    facts = {"variable_tick_size": ".25 10 2"}
+    if case == "order":
+        # The last decimal rounds to a positive subnormal. Python split also accepts
+        # these whitespace characters; only the digits themselves must be ASCII.
+        facts.update(variable_tick_size=".25\u00a0010\t2\u200350\x1c." + "0" * 323 + "5",
+                     mincontract=1, series_origin_ms=1234, mintick=0.25, pointvalue=2,
+                     timezone="UTC", session="24x7")
+        expected = ("qty_step mincontract series_origin_ms mintick pointvalue timezone session "
+                    "tick_table 0.25 10 2 50 4.9406564584124654e-324")
+        process, doc = run({"syminfo": facts}, "--fixed-input", "ExpectedSymbolCalls", expected)
+        trial = single_trial(doc)
+        require(process.returncode == 0 and trial["status"] == "ok",
+                f"FAIL T6: expected {expected}; {trial['error']}")
+        print(f"PASS T6: {expected}")
+        return
+
+    require(case in ("missing", "status"), f"unknown tick table case {case}")
+    extra = ("--fixed-input", "RefuseTickTable", "1") if case == "status" else ()
+    process, doc = run(facts, *extra)
+    trial = single_trial(doc)
+    code, args = trial["failure_code"], trial["failure_args"]
+    missing = case == "missing"
+    label = "T3 setter_missing" if missing else "T5 setter returned 7"
+    cause = (args == {"reason": "setter_missing"} if missing else
+             args != {"reason": "setter_missing"} and "status 7" in trial["error"])
+    require(process.returncode == 2 and trial["status"] == "trial_error"
+            and code == "hpo_plugin_invalid" and trial["failure_origin"] == "hpo"
+            and "strategy_set_syminfo_tick_table" in trial["error"] and cause,
+            f"FAIL {label}: expected hpo_plugin_invalid, got exit {process.returncode}, "
+            f"{trial['status']}, {code}, {args}: {trial['error']}")
+    print(f"PASS {label}: {code}")
+
+
 def main() -> int:
+    if sys.argv[1:2] == ["--tick-table"]:
+        tick_table_case(*sys.argv[2:])
+        return 0
     native = Path(sys.argv[1]).resolve()
     plugin = Path(sys.argv[2]).resolve()
     with tempfile.TemporaryDirectory() as directory:

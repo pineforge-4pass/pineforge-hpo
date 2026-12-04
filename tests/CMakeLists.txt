@@ -824,6 +824,7 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t* bars, int bar_co
         "${CMAKE_CURRENT_BINARY_DIR}/symbol-continuation")
 
     add_executable(pineforge_hpo_symbol_feed_report symbol_feed_report.cpp)
+    add_dependencies(pineforge_hpo_symbol_feed_report pineforge_hpo_test_study_split)
     target_include_directories(pineforge_hpo_symbol_feed_report PRIVATE "${PROJECT_SOURCE_DIR}/src/cli")
     target_link_libraries(pineforge_hpo_symbol_feed_report PRIVATE
         PineForgeHPO::engine_adapter ${CMAKE_DL_LIBS})
@@ -971,6 +972,17 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t* bars, int bar_co
                 "${CMAKE_CURRENT_SOURCE_DIR}/test_native_cli.py"
                 $<TARGET_FILE:pineforge-hpo-native>
                 $<TARGET_FILE:pineforge_hpo_fake_strategy>)
+        foreach(tick_case legacy missing type short even exponent sign trailing_point unicode_digit
+                          overflow tick threshold equal descending status order)
+            set(tick_plugin pineforge_hpo_fake_strategy)
+            if(tick_case STREQUAL "legacy" OR tick_case STREQUAL "missing")
+                set(tick_plugin pineforge_hpo_fake_strategy_no_metadata)
+            endif()
+            add_test(NAME pineforge_hpo_tick_table_${tick_case}
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_native_cli.py"
+                    --tick-table "${tick_case}" $<TARGET_FILE:pineforge-hpo-native>
+                    $<TARGET_FILE:${tick_plugin}> "${CMAKE_CURRENT_BINARY_DIR}/tick-${tick_case}")
+        endforeach()
         set(PFH_SECCOMP_BUILD_PROBES OFF)
         set(PFH_SECCOMP_UNAVAILABLE_REASON platform)
         if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
