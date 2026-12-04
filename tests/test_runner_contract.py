@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ast
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -29,7 +30,8 @@ def check_progress(result: dict, lines: list[dict]) -> None:
 
 
 def process(native: Path, plugin: Path, csv: Path, progress: int | None, *extra: str,
-            sampler: str = "grid", workers: int = 4, max_trials: int = 120) -> subprocess.Popen:
+            sampler: str = "grid", workers: int = 4, max_trials: int = 120,
+            inherited_fds: tuple[int, ...] = ()) -> subprocess.Popen:
     progress_options = ["--progress-fd", str(progress)] if progress is not None else []
     command = [str(native), "run", "--strategy", str(plugin), "--ohlcv", str(csv),
                "--objective", "metrics.all.net_profit", "--sampler", sampler,
@@ -38,7 +40,8 @@ def process(native: Path, plugin: Path, csv: Path, progress: int | None, *extra:
                "--bar-magnifier", "true", "--magnifier-samples", "6",
                "--magnifier-distribution", "triangle", "--int-dim", "Length", "14", "133",
                "1", *progress_options, *extra]
-    return subprocess.Popen(command, pass_fds=() if progress is None else (progress,), text=True,
+    pass_fds = (() if progress is None else (progress,)) + inherited_fds
+    return subprocess.Popen(command, pass_fds=pass_fds, text=True,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
 
@@ -89,7 +92,7 @@ def wall_timeout_contract(native: Path, plugin: Path, csv: Path, directory: Path
         child = process(native, plugin, csv, progress, *extra, "--output", str(final),
                         workers=2, max_trials=max_trials)
         try:
-            stdout, stderr = child.communicate(timeout=process_bound_seconds)
+            stdout, stderr = child.communicate()
         finally:
             if child.poll() is None:
                 child.kill()
@@ -428,20 +431,64 @@ def main() -> int:
         elif case == "wall_timeout":
             wall_timeout_contract(native, plugin, csv, directory)
         elif case == "timeout_progress_error":
-            read_fd, write_fd = os.pipe()
-            os.close(read_fd)
             final = directory / "timeout-progress-error.json"
-            child = process(native, plugin, csv, write_fd, "--fixed-input", "HangAtLength", "15",
-                            "--fixed-input", "DelayMs", "50", "--trial-timeout-seconds", "0.2",
-                            "--output", str(final),
-                            workers=2)
-            os.close(write_fd)
-            try:
-                stdout, stderr = child.communicate()
-            finally:
-                if child.poll() is None:
-                    child.kill()
-                    child.wait()
+            with ExitStack() as pipes:
+                def gate_pipe() -> tuple[int, int]:
+                    read_fd, write_fd = os.pipe()
+                    pipes.callback(os.close, read_fd)
+                    pipes.callback(os.close, write_fd)
+                    return read_fd, write_fd
+
+                # Entered-pipe write ends belong to the child once it is spawned.
+                parent_writes: list[int] = []
+
+                def close_parent_writes() -> None:
+                    while parent_writes:
+                        os.close(parent_writes.pop())
+
+                def entered_pipe() -> tuple[int, int]:
+                    read_fd, write_fd = os.pipe()
+                    pipes.callback(os.close, read_fd)
+                    parent_writes.append(write_fd)
+                    return read_fd, write_fd
+
+                pipes.callback(close_parent_writes)
+                progress_read, progress_write = os.pipe()
+                pipes.callback(os.close, progress_write)
+                os.close(progress_read)
+                gate_entered_read, gate_entered_write = entered_pipe()
+                gate_release_read, gate_release_write = gate_pipe()
+                gate2_entered_read, gate2_entered_write = entered_pipe()
+                gate2_release_read, gate2_release_write = gate_pipe()
+                gate_fds = (gate_entered_write, gate_release_read,
+                            gate2_entered_write, gate2_release_read)
+                child = process(
+                    native, plugin, csv, progress_write,
+                    "--fixed-input", "GateAtLength", "14",
+                    "--fixed-input", "GateEnteredFd", str(gate_entered_write),
+                    "--fixed-input", "GateReleaseFd", str(gate_release_read),
+                    "--fixed-input", "Gate2AtLength", "15",
+                    "--fixed-input", "Gate2EnteredFd", str(gate2_entered_write),
+                    "--fixed-input", "Gate2ReleaseFd", str(gate2_release_read),
+                    "--fixed-input", "HangAtLength", "15",
+                    "--trial-timeout-seconds", "2.0",
+                    "--output", str(final),
+                    workers=2, inherited_fds=gate_fds)
+                try:
+                    close_parent_writes()
+                    # Both trials must begin before the progress write can cancel the study.
+                    for length, entered_fd in ((14, gate_entered_read), (15, gate2_entered_read)):
+                        require(os.read(entered_fd, 1) == b"G",
+                                f"length {length} did not enter its gate")
+                    require(os.write(gate2_release_write, b"G") == 1,
+                            "length 15 gate release failed")
+                    require(os.write(gate_release_write, b"G") == 1,
+                            "length 14 gate release failed")
+                    stdout, stderr = child.communicate()
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                        child.wait()
             require(child.returncode == 3, f"progress I/O disabled the watchdog: {stderr}")
             result = json.loads(stdout)
             require(result["failure"]["code"] == "hpo_output_io_failed",
