@@ -892,7 +892,7 @@ def feed_syminfo_override_case(case: str, native: str, plugin: str, output: str)
     child_env.pop("PINEFORGE_STRICT_METADATA", None)
     if case == "strict":
         child_env["PINEFORGE_STRICT_METADATA"] = "1"
-    if case == "strict_file":
+    if case in ("strict_file", "space_strict"):
         child_env["PINEFORGE_STRICT_METADATA"] = "1"
 
     def run(metadata, *extra):
@@ -913,6 +913,30 @@ def feed_syminfo_override_case(case: str, native: str, plugin: str, output: str)
                 f"NOT COMPARED {case}: expected result JSON, "
                 f"got {process.stdout!r}: {process.stderr}"
             ) from error
+
+    if case in ("space_warn", "space_strict"):
+        spec = checked_path(source.with_name("space-spec.json"))
+        spec.write_text(json.dumps({
+            "strategies": [{"search_space": {"Length": {"kind": "integer", "low": 2, "high": 15}}}],
+            "objective": {"kind": "expression", "expression": "metrics.all.net_profit",
+                          "direction": "maximize"},
+        }), encoding="utf-8")
+        index = {"symbols": {symbol: {"syminfo": marked, "feeds": {"1": csv.name}}}}
+        source.write_text(json.dumps(index), encoding="utf-8")
+        process = subprocess.run(
+            [str(native_path), "space-info", "--spec", str(spec), "--symbol-feeds", str(source)],
+            text=True, capture_output=True, check=False, env=child_env,
+        )
+        output = process.stdout + process.stderr
+        if case == "space_warn":
+            require(process.returncode == 0 and process.stderr.splitlines() == [warning],
+                    f"FAIL RF5b warn: exit {process.returncode}, {output!r}")
+        else:
+            require(process.returncode == 1 and "syminfo_override_unsupported" in output
+                    and diagnostic in output and warning not in output,
+                    f"FAIL RF5b strict: exit {process.returncode}, {output!r}")
+        print(f"PASS RF5b {case}: exit {process.returncode}")
+        return
 
     if case == "warn":
 

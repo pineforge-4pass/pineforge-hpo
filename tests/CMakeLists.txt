@@ -994,6 +994,11 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t* bars, int bar_co
                     --feed-syminfo-override "${override_case}" $<TARGET_FILE:pineforge-hpo-native>
                     $<TARGET_FILE:pineforge_hpo_fake_strategy>
                     "${CMAKE_CURRENT_BINARY_DIR}/feed-syminfo-override-${override_case}")
+            add_test(NAME pineforge_hpo_space_info_syminfo_override_${override_case}
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_native_cli.py"
+                    --feed-syminfo-override "space_${override_case}" $<TARGET_FILE:pineforge-hpo-native>
+                    $<TARGET_FILE:pineforge_hpo_fake_strategy>
+                    "${CMAKE_CURRENT_BINARY_DIR}/space-info-syminfo-override-${override_case}")
         endforeach()
         add_test(NAME pineforge_hpo_feed_syminfo_override_strict_file
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_native_cli.py"
