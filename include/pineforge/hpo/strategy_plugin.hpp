@@ -8,8 +8,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace pineforge {
 namespace hpo {
@@ -40,6 +42,16 @@ EngineVersion validate_selected_engine_version(
     const std::optional<std::string>& full,
     const std::optional<std::string>& expected_manifest_version = std::nullopt);
 
+/// Price bands shared by trials of the same instrument.
+struct PriceTickTable final {
+    /// Requires positive finite values, strictly increasing edges and one tick per band.
+    PriceTickTable(std::vector<double> edges, std::vector<double> increments);
+    /// Ascending price boundaries in the order expected by the C ABI.
+    const std::vector<double> thresholds;
+    /// Tick below the first boundary, followed by the tick for each successive band.
+    const std::vector<double> ticks;
+};
+
 /// Optional instrument metadata applied after trial inputs and runtime overrides.
 struct SymbolInfo {
     /// Positive instrument price tick size.
@@ -56,6 +68,8 @@ struct SymbolInfo {
     /// Positive epoch milliseconds (below 2^53) of the first bar of the reference series.
     /// Applied as the metadata key `series_origin_ms`; unset means nothing is applied.
     std::optional<std::int64_t> series_origin_ms = std::nullopt;
+    /// Optional price bands from `syminfo.variable_tick_size`; null uses the ordinary tick.
+    std::shared_ptr<const PriceTickTable> variable_tick_size = nullptr;
 };
 
 /// @brief RAII wrapper around one compiled PineForge strategy plugin.
@@ -112,9 +126,10 @@ public:
     void set_chart_timezone(pf_strategy_t strategy, const std::string& timezone) const;
 
     /// Applies the lot grid (metadata keys `qty_step`, then `mincontract`) first, then the
-    /// metadata key `series_origin_ms`, mintick, pointvalue, exchange timezone, and session.
-    /// @throws std::runtime_error when a requested optional setter is unavailable; a
-    ///         declared `mincontract` or `series_origin_ms` is never silently omitted.
+    /// metadata key `series_origin_ms`, mintick, pointvalue, exchange timezone, session,
+    /// and finally the variable tick table when present.
+    /// @throws std::runtime_error when a requested optional setter is unavailable or the
+    ///         plugin refuses a tick table.
     /// @throws std::invalid_argument for a null handle, non-positive numbers, an origin at or
     ///         above 2^53, or embedded NUL.
     void set_symbol_info(pf_strategy_t strategy, const SymbolInfo& info) const;
@@ -214,6 +229,7 @@ private:
     using StrategySetSymbolDoubleFn = void (*)(pf_strategy_t, double);
     using StrategySetSymbolMetadataFn = void (*)(pf_strategy_t, const char*, double);
     using StrategySetSymbolStringFn = void (*)(pf_strategy_t, const char*);
+    using StrategySetTickTableFn = int (*)(pf_strategy_t, const double*, const double*, int);
     using StrategySetSymbolFactsFn = int (*)(pf_strategy_t, const char*, const char*, const char*);
     using StrategySetSymbolFeedFn = int (*)(pf_strategy_t, const char*, const char*,
                                            const pf_bar_t*, const std::int64_t*, std::int32_t);
@@ -268,6 +284,7 @@ private:
     StrategySetSymbolMetadataFn strategy_set_syminfo_metadata_ = nullptr;
     StrategySetSymbolStringFn strategy_set_syminfo_timezone_ = nullptr;
     StrategySetSymbolStringFn strategy_set_syminfo_session_ = nullptr;
+    StrategySetTickTableFn strategy_set_syminfo_tick_table_ = nullptr;
     StrategySetSymbolFactsFn strategy_set_symbol_facts_ = nullptr;
     StrategySetSymbolFeedFn strategy_set_symbol_feed_ = nullptr;
     StrategySetScratchTablesFn strategy_set_scratch_tables_v1_ = nullptr;

@@ -156,6 +156,29 @@ EngineVersion validate_selected_engine_version(
     return version;
 }
 
+PriceTickTable::PriceTickTable(std::vector<double> edges, std::vector<double> increments)
+    : thresholds(std::move(edges)), ticks(std::move(increments)) {
+    const auto invalid = [](const std::string& why) {
+        return TypedHpoError<std::invalid_argument>(
+            "hpo_study_spec_invalid", {{"reason", "study"}}, "syminfo.variable_tick_size " + why);
+    };
+    const auto max_count = static_cast<std::size_t>(std::numeric_limits<int>::max());
+    if (thresholds.empty() || thresholds.size() > max_count ||
+        ticks.size() != thresholds.size() + 1)
+        throw invalid("needs at least one threshold and one more tick than thresholds");
+    for (std::size_t i = 0; i < ticks.size(); ++i) {
+        if (!std::isfinite(ticks[i]) || ticks[i] <= 0)
+            throw invalid("tick " + std::to_string(i + 1) + " must be positive and finite");
+    }
+    for (std::size_t i = 0; i < thresholds.size(); ++i) {
+        if (!std::isfinite(thresholds[i]) || thresholds[i] <= 0)
+            throw invalid("threshold " + std::to_string(i + 1) + " must be positive and finite");
+        if (i && thresholds[i] <= thresholds[i - 1])
+            throw invalid("threshold " + std::to_string(i + 1) + " must be above threshold " +
+                          std::to_string(i));
+    }
+}
+
 StrategyPlugin::StrategyPlugin(std::filesystem::path path) : path_(std::move(path)) {
 #if defined(__unix__) || defined(__APPLE__)
     if (path_.empty()) {
@@ -190,6 +213,8 @@ StrategyPlugin::StrategyPlugin(std::filesystem::path path) : path_(std::move(pat
             library_handle_, "strategy_set_syminfo_timezone");
         strategy_set_syminfo_session_ = load_optional_symbol<StrategySetSymbolStringFn>(
             library_handle_, "strategy_set_syminfo_session");
+        strategy_set_syminfo_tick_table_ = load_optional_symbol<StrategySetTickTableFn>(
+            library_handle_, "strategy_set_syminfo_tick_table");
         strategy_set_symbol_facts_ = load_optional_symbol<StrategySetSymbolFactsFn>(
             library_handle_, "strategy_set_symbol_facts");
         strategy_set_symbol_feed_ = load_optional_symbol<StrategySetSymbolFeedFn>(
@@ -274,6 +299,7 @@ StrategyPlugin::StrategyPlugin(StrategyPlugin&& other) noexcept
       strategy_set_syminfo_metadata_(other.strategy_set_syminfo_metadata_),
       strategy_set_syminfo_timezone_(other.strategy_set_syminfo_timezone_),
       strategy_set_syminfo_session_(other.strategy_set_syminfo_session_),
+      strategy_set_syminfo_tick_table_(other.strategy_set_syminfo_tick_table_),
       strategy_set_symbol_facts_(other.strategy_set_symbol_facts_),
       strategy_set_symbol_feed_(other.strategy_set_symbol_feed_),
       strategy_set_scratch_tables_v1_(other.strategy_set_scratch_tables_v1_),
@@ -309,6 +335,7 @@ StrategyPlugin::StrategyPlugin(StrategyPlugin&& other) noexcept
     other.strategy_set_syminfo_metadata_ = nullptr;
     other.strategy_set_syminfo_timezone_ = nullptr;
     other.strategy_set_syminfo_session_ = nullptr;
+    other.strategy_set_syminfo_tick_table_ = nullptr;
     other.strategy_set_symbol_facts_ = nullptr;
     other.strategy_set_symbol_feed_ = nullptr;
     other.strategy_set_scratch_tables_v1_ = nullptr;
@@ -352,6 +379,7 @@ StrategyPlugin& StrategyPlugin::operator=(StrategyPlugin&& other) noexcept {
     strategy_set_syminfo_metadata_ = other.strategy_set_syminfo_metadata_;
     strategy_set_syminfo_timezone_ = other.strategy_set_syminfo_timezone_;
     strategy_set_syminfo_session_ = other.strategy_set_syminfo_session_;
+    strategy_set_syminfo_tick_table_ = other.strategy_set_syminfo_tick_table_;
     strategy_set_symbol_facts_ = other.strategy_set_symbol_facts_;
     strategy_set_symbol_feed_ = other.strategy_set_symbol_feed_;
     strategy_set_scratch_tables_v1_ = other.strategy_set_scratch_tables_v1_;
@@ -388,6 +416,7 @@ StrategyPlugin& StrategyPlugin::operator=(StrategyPlugin&& other) noexcept {
     other.strategy_set_syminfo_metadata_ = nullptr;
     other.strategy_set_syminfo_timezone_ = nullptr;
     other.strategy_set_syminfo_session_ = nullptr;
+    other.strategy_set_syminfo_tick_table_ = nullptr;
     other.strategy_set_symbol_facts_ = nullptr;
     other.strategy_set_symbol_feed_ = nullptr;
     other.strategy_set_scratch_tables_v1_ = nullptr;
@@ -535,6 +564,11 @@ void StrategyPlugin::set_symbol_info(pf_strategy_t strategy, const SymbolInfo& i
             "hpo_plugin_invalid", {{"reason", "setter_missing"}},
             "strategy plugin does not support requested symbol info");
     }
+    if (info.variable_tick_size && !strategy_set_syminfo_tick_table_) {
+        throw TypedHpoError<std::runtime_error>(
+            "hpo_plugin_invalid", {{"reason", "setter_missing"}},
+            "syminfo.variable_tick_size needs strategy_set_syminfo_tick_table");
+    }
     if (info.mincontract) {
         strategy_set_syminfo_metadata_(strategy, "qty_step", *info.mincontract);
         strategy_set_syminfo_metadata_(strategy, "mincontract", *info.mincontract);
@@ -551,6 +585,16 @@ void StrategyPlugin::set_symbol_info(pf_strategy_t strategy, const SymbolInfo& i
         strategy_set_syminfo_timezone_(strategy, info.timezone.c_str());
     if (!info.session.empty())
         strategy_set_syminfo_session_(strategy, info.session.c_str());
+    if (const auto& table = info.variable_tick_size) {
+        const int status = strategy_set_syminfo_tick_table_(
+            strategy, table->thresholds.data(), table->ticks.data(),
+            static_cast<int>(table->thresholds.size()));
+        if (status != 0)
+            throw TypedHpoError<std::runtime_error>(
+                "hpo_plugin_invalid", {{"reason", "validation"}},
+                "strategy_set_syminfo_tick_table refused syminfo.variable_tick_size with status " +
+                    std::to_string(status));
+    }
 }
 
 void StrategyPlugin::set_scratch_tables_bounded_default(pf_strategy_t strategy) const {

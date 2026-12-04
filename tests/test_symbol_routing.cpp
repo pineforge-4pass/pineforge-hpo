@@ -30,6 +30,7 @@ struct Handle {
     std::string session;
     double mintick = 0;
     double pointvalue = 0;
+    std::vector<double> price_bands;
     std::vector<std::string> feeds;
     std::string error;
     std::string code;
@@ -158,6 +159,19 @@ PF_API void strategy_set_syminfo_session(pf_strategy_t value, const char* input)
     handle(value).session = input;
 }
 
+PF_API int strategy_set_syminfo_tick_table(pf_strategy_t value, const double* thresholds,
+                                          const double* ticks, int count) {
+    if (!value || !thresholds || !ticks || count <= 0)
+        return -1;
+    auto& bands = handle(value).price_bands;
+    for (int i = 0; i < count; ++i) {
+        bands.push_back(ticks[i]);
+        bands.push_back(thresholds[i]);
+    }
+    bands.push_back(ticks[count]);
+    return 0;
+}
+
 PF_API int strategy_set_symbol_facts(pf_strategy_t, const char*, const char*, const char*) {
     return 0;
 }
@@ -212,7 +226,10 @@ PF_API void run_backtest_full(pf_strategy_t value, pf_bar_t* bars, int count,
           << ",\"mincontract\":" << state.metadata["mincontract"]
           << ",\"magnifier\":" << magnifier << ",\"samples\":" << samples
           << ",\"distribution\":" << static_cast<int>(distribution)
-          << ",\"capital\":" << number(state.overrides, "initial_capital") << ",\"feeds\":[";
+          << ",\"capital\":" << number(state.overrides, "initial_capital") << ",\"price_bands\":[";
+    for (std::size_t i = 0; i < state.price_bands.size(); ++i)
+        event << (i ? "," : "") << state.price_bands[i];
+    event << "],\"feeds\":[";
     for (std::size_t index = 0; index < state.feeds.size(); ++index)
         event << (index ? "," : "") << state.feeds[index];
     event << "]}";
@@ -507,6 +524,8 @@ struct Fixture {
             directory / (b_binary ? "b.bin" : "b.csv"),
             b_binary ? detail::ChartDataFormat::Binary : detail::ChartDataFormat::Csv,
             pfh::BinaryVerification::Full} {
+        a.syminfo.variable_tick_size = std::make_shared<const pfh::PriceTickTable>(
+            std::vector<double>{12}, std::vector<double>{0.125, 0.5});
         std::filesystem::create_directories(directory);
         tape(a.path, 10, 3, a_binary, a.symbol, a.input_tf);
         tape(b.path, 100, 5, b_binary, b.symbol, b.input_tf);
@@ -746,6 +765,9 @@ void observed_routes(const Json& snapshot, const Fixture& fixture, bool prefixes
                         ? PF_MAGNIFIER_UNIFORM : PF_MAGNIFIER_TRIANGLE) &&
                     integer(event, "capital") == 1000,
                 "selected context settings or trial overrides were not forwarded");
+        require(detail::dump_json(detail::field(event, "price_bands")) ==
+                    (market == fixture.a.symbol ? "[0.125,12,0.5]" : "[]"),
+                "trial did not receive only its selected chart's tick table");
         const auto& feeds = detail::field(event, "feeds").items;
         require(feeds.size() == expected_feeds->size(), "request-feed set leaked across contexts");
         const auto& expected_feed = expected_feeds->front().feeds.front();

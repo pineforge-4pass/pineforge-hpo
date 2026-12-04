@@ -188,7 +188,9 @@ inline bool symbol_csv_row(std::istream& input, std::vector<std::string>& cells,
     }
 }
 
-inline std::string symbol_numeric_unicode(std::string value) {
+// Normalize Unicode whitespace for Python-compatible number parsing. CSV cells also
+// translate decimal digits; a tick-table token must retain its original digit spelling.
+inline std::string symbol_numeric_unicode(std::string value, bool translate_digits = true) {
     if (std::none_of(value.begin(), value.end(), [](unsigned char character) {
             return character >= 128;
         }))
@@ -218,6 +220,10 @@ inline std::string symbol_numeric_unicode(std::string value) {
             (point >= 0x2000 && point <= 0x200a) || point == 0x2028 || point == 0x2029 ||
             point == 0x202f || point == 0x205f || point == 0x3000) {
             normalized += ' ';
+            continue;
+        }
+        if (!translate_digits) {
+            normalized.append(value, offset - tails - 1, tails + 1);
             continue;
         }
         const auto following = std::upper_bound(decimal_starts.begin(),

@@ -50,6 +50,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -898,6 +899,49 @@ std::string parameter_json(const pfh::ParameterValue& value) {
         value);
 }
 
+std::shared_ptr<const pfh::PriceTickTable> parse_variable_tick_size(const pfh::detail::Json* raw) {
+    if (!raw || raw->kind == pfh::detail::Json::Kind::Null)
+        return nullptr;
+    const auto invalid = [](const std::string& why) {
+        return pfh::TypedHpoError<std::invalid_argument>(
+            "hpo_study_spec_invalid", {{"reason", "study"}}, "syminfo.variable_tick_size " + why);
+    };
+    if (raw->kind != pfh::detail::Json::Kind::String)
+        throw invalid("must be a string of numbers");
+
+    // Python str.split() includes the ASCII separators 0x1c..0x1f and Unicode whitespace.
+    const auto text = pfh::detail::symbol_numeric_unicode(raw->value, false);
+    constexpr auto whitespace = " \t\n\r\v\f\x1c\x1d\x1e\x1f";
+    std::vector<std::string_view> tokens;
+    for (auto start = text.find_first_not_of(whitespace); start != std::string::npos;) {
+        const auto end = text.find_first_of(whitespace, start);
+        tokens.push_back(std::string_view(text).substr(start, end - start));
+        start = text.find_first_not_of(whitespace, end);
+    }
+    if (tokens.size() < 3 || tokens.size() % 2 == 0)
+        throw invalid("must hold an odd count of at least 3 numbers, got " +
+                      std::to_string(tokens.size()));
+
+    std::vector<double> thresholds, ticks;
+    thresholds.reserve(tokens.size() / 2);
+    ticks.reserve(tokens.size() / 2 + 1);
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+        const auto token = tokens[i];
+        const auto point = token.find('.');
+        if (token.find_first_not_of("0123456789.") != std::string_view::npos ||
+            (point != std::string_view::npos &&
+             (point + 1 == token.size() || token.find('.', point + 1) != std::string_view::npos)))
+            throw invalid("number " + std::to_string(i + 1) + " is not a plain decimal number");
+        // Each token ends at whitespace or the string terminator. ERANGE alone is not
+        // a refusal: a decimal that rounds to a positive subnormal is a valid tick or edge.
+        const double value = std::strtod(token.data(), nullptr);
+        if (!std::isfinite(value))
+            throw invalid("number " + std::to_string(i + 1) + " is out of range");
+        (i % 2 ? thresholds : ticks).push_back(value);
+    }
+    return std::make_shared<const pfh::PriceTickTable>(std::move(thresholds), std::move(ticks));
+}
+
 pfh::SymbolInfo read_symbol_info(const std::filesystem::path& file) {
     std::ifstream input(file, std::ios::binary);
     if (!input)
@@ -1013,6 +1057,7 @@ pfh::SymbolInfo read_symbol_info(const std::filesystem::path& file) {
     info.series_origin_ms = series_origin();
     info.timezone = text("timezone");
     info.session = text("session");
+    info.variable_tick_size = parse_variable_tick_size(symbol.find("variable_tick_size"));
     return info;
 }
 
@@ -2625,14 +2670,19 @@ ContextSelector::ContextSelector(
         const auto& chart = context.identity;
         const auto& facts = chart.syminfo;
         const auto& info = settings.symbol_info;
+        const auto& table = facts.variable_tick_size;
+        const auto* requested = info ? info->variable_tick_size.get() : nullptr;
+        const bool different_table = requested && (!table || requested->ticks != table->ticks ||
+                                                   requested->thresholds != table->thresholds);
         if (settings.input_timeframe != chart.input_tf ||
             settings.script_timeframe != chart.script_tf ||
             settings.chart_timezone != chart.chart_timezone || !info ||
             info->mintick != facts.mintick || info->pointvalue != facts.pointvalue ||
             info->mincontract != facts.mincontract || info->timezone != facts.timezone ||
-            info->session != facts.session)
+            info->session != facts.session || different_table)
             pfh::detail::binding_error(
                 "backtest", "execution settings differ from admitted dataset " + chart.id);
+        settings.symbol_info->variable_tick_size = table;
         configurations_.push_back(std::move(settings));
     }
 }

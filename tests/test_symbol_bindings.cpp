@@ -246,6 +246,15 @@ void identity_changes(const std::filesystem::path& directory) {
     changed.syminfo.mintick = 0.5;
     require(digest({changed, second}, binding(), settings()) != expected,
             "changed facts were absent from context identity");
+    const auto band_digest = [&](double edge, double last_tick) {
+        auto banded = first;
+        banded.syminfo.variable_tick_size = std::make_shared<const pfh::PriceTickTable>(
+            std::vector<double>{edge}, std::vector<double>{0.25, last_tick});
+        return digest({banded, second}, binding(), settings());
+    };
+    const auto banded = band_digest(10, 0.5);
+    require(banded != expected && banded != band_digest(11, 0.5) && banded != band_digest(10, 1),
+            "tick table presence, edge or final tick was absent from context identity");
     auto config = settings();
     config.fixed_inputs["Count"] = std::int64_t(3);
     require(digest({first, second}, binding(), config) != expected,
