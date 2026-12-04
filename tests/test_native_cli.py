@@ -869,7 +869,115 @@ def syminfo_override_case(case: str, native: str, plugin: str, output: str) -> N
     print(f"PASS W2: {code}, syminfo_override_unsupported; {names}; no trial records")
 
 
+def feed_syminfo_override_case(case: str, native: str, plugin: str, output: str) -> None:
+    from test_jailed_profile_e2e import checked_path
+
+    native_path, library, csv, source = symbol_info_fixture(native, plugin, output)
+    symbol = "TEST:BOUND"
+    facts = {"mintick": 0.25}
+    marked = {
+        **facts,
+        "_pineforge_runner_syminfo": {
+            "type": "stock",
+            "strings": {
+                "ticker": "DEMO", "description": "", "prefix": None,
+                "currency": "USD", "type": "stock",
+            },
+        },
+    }
+    names = "type, ticker, currency"
+    diagnostic = f"pineforge-hpo does not apply syminfo key(s) of feed {symbol}: {names}"
+    warning = f"warning: {diagnostic}; the results do not apply them."
+    child_env = os.environ.copy()
+    child_env.pop("PINEFORGE_STRICT_METADATA", None)
+    if case == "strict":
+        child_env["PINEFORGE_STRICT_METADATA"] = "1"
+    if case == "strict_file":
+        child_env["PINEFORGE_STRICT_METADATA"] = "1"
+
+    def run(metadata, *extra):
+        index = {"symbols": {symbol: {"syminfo": metadata, "feeds": {"1": csv.name}}}}
+        if case == "strict":
+            option, document = "--symbol-feeds-spec", {"symbol_feeds": index}
+        else:
+            option, document = "--symbol-feeds", index
+        source.write_text(json.dumps(document), encoding="utf-8")
+        process = invoke(
+            native_path, library, csv, option, str(source), "--script-tf", "1", *extra,
+            max_trials=2, length_high=15, env=child_env,
+        )
+        try:
+            return process, json.loads(process.stdout)
+        except json.JSONDecodeError as error:
+            raise RuntimeError(
+                f"NOT COMPARED {case}: expected result JSON, "
+                f"got {process.stdout!r}: {process.stderr}"
+            ) from error
+
+    if case == "warn":
+
+        def successful_trials(metadata):
+            process, doc = run(metadata)
+            trials = doc.get("trials", [])
+            require(process.returncode == 0 and len(trials) == 2
+                    and all(trial["status"] == "ok" for trial in trials),
+                    f"NOT COMPARED W3: expected exit 0 and two successful trials, "
+                    f"got exit {process.returncode}, {trials}: {process.stderr}")
+            return trials, process.stderr.splitlines()
+
+        control, quiet = successful_trials(facts)
+        trials, lines = successful_trials(marked)
+        require(not quiet, f"FAIL W3: expected quiet control, got {quiet}")
+        require(trials == control, f"FAIL W3: expected trials {control}, got {trials}")
+        require(lines == [warning],
+                f"FAIL W3: expected one feed warning {warning!r}, got {lines!r}")
+        print(f"PASS W3: equal trials; {lines[0]}")
+        return
+
+    if case == "strict_file":
+        records = checked_path(source.with_name("trials.jsonl"))
+        records.write_bytes(b"")
+        process, doc = run(marked, "--trials-file", str(records))
+        failure = doc.get("failure", {})
+        code = failure.get("code")
+        require(process.returncode == 1 and code == "hpo_study_spec_invalid",
+                "FAIL W5: expected exit 1 and hpo_study_spec_invalid, "
+                f"got exit {process.returncode} and {code}")
+        require(doc.get("schema_version") == 1 and doc.get("ok") is False
+                and "trials" not in doc
+                and failure.get("origin") == "hpo" and failure.get("exit_code") == 1
+                and failure.get("args") == {"reason": "syminfo_override_unsupported"},
+                f"FAIL W5: unexpected initialization failure: {doc}")
+        require(diagnostic in process.stderr and warning not in process.stderr,
+                "FAIL W5: expected a refusal naming the feed and keys, "
+                f"got {process.stderr!r}")
+        require(records.read_bytes() == b"", "FAIL W5: strict refusal wrote trial records")
+        print(f"PASS W5: {code}; {diagnostic}; no trial records")
+        return
+
+    require(case == "strict", f"unknown feed syminfo override case {case}")
+    records = checked_path(source.with_name("trials.jsonl"))
+    records.write_bytes(b"")
+    process, doc = run(marked, "--trials-file", str(records))
+    failure = doc.get("failure", {})
+    code = failure.get("code")
+    require(process.returncode == 1 and code == "hpo_study_spec_invalid",
+            "FAIL W4: expected exit 1 and hpo_study_spec_invalid, "
+            f"got exit {process.returncode} and {code}")
+    require(doc.get("schema_version") == 1 and doc.get("ok") is False and "trials" not in doc
+            and failure.get("origin") == "hpo" and failure.get("exit_code") == 1
+            and failure.get("args") == {"reason": "syminfo_override_unsupported"},
+            f"FAIL W4: unexpected initialization failure: {doc}")
+    require(diagnostic in process.stderr and warning not in process.stderr,
+            f"FAIL W4: expected a refusal naming the feed and keys, got {process.stderr!r}")
+    require(records.read_bytes() == b"", "FAIL W4: strict refusal wrote trial records")
+    print(f"PASS W4: {code}; {diagnostic}; no trial records")
+
+
 def main() -> int:
+    if sys.argv[1:2] == ["--feed-syminfo-override"]:
+        feed_syminfo_override_case(*sys.argv[2:])
+        return 0
     if sys.argv[1:2] == ["--syminfo-override"]:
         syminfo_override_case(*sys.argv[2:])
         return 0
