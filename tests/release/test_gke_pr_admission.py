@@ -1289,6 +1289,69 @@ class AdmissionTests(unittest.TestCase):
             )
         )
 
+    def test_pr_native_timeouts_and_submodule_checkout(self):
+        name = ".github/workflows/gke-pr.yml"
+        original = yaml.load(self.sources[name], Loader=yaml.BaseLoader)
+        post = workflow("ci-post.yml")["jobs"]
+        job_ids = ("native", "native-macos")
+
+        def checkout(job):
+            return next(
+                step["with"]
+                for step in job["steps"]
+                if step.get("uses", "").startswith("actions/checkout@")
+            )
+
+        def sources(document):
+            return {
+                **self.sources,
+                name: yaml.safe_dump(document, sort_keys=False, width=1000),
+            }
+
+        # Keep the old main envelope as the fixture after the workflow switches.
+        legacy_submodules = "${{ github.event_name != 'pull_request_target' }}"
+        for job_id in job_ids:
+            job = original["jobs"][job_id]
+            job["timeout-minutes"] = str(self.policy.DEFAULT_TIMEOUT_MINUTES)
+            checkout(job)["submodules"] = legacy_submodules
+        trusted = sources(original)
+
+        for timeout, submodules in (
+            (False, False),
+            (True, False),
+            (False, True),
+            (True, True),
+        ):
+            head = copy.deepcopy(original)
+            for job_id in job_ids:
+                job = head["jobs"][job_id]
+                if timeout:
+                    job["timeout-minutes"] = post[job_id]["timeout-minutes"]
+                if submodules:
+                    checkout(job)["submodules"] = "true"
+            with self.subTest(post_timeout=timeout, submodules=submodules):
+                self.policy.check_sources(sources(head), trusted)
+
+        for job_id, other in (("native", "native-macos"), ("native-macos", "native")):
+            bad = copy.deepcopy(original)
+            bad["jobs"][job_id]["timeout-minutes"] = post[other]["timeout-minutes"]
+            with (
+                self.subTest(job=job_id, timeout_from=other),
+                self.assertRaisesRegex(ValueError, "timeout envelope"),
+            ):
+                self.policy.check_sources(sources(bad), trusted)
+            for inputs in (
+                {"submodules": "recursive"},
+                {"submodules": "true", "fetch-depth": "1"},
+            ):
+                bad = copy.deepcopy(original)
+                checkout(bad["jobs"][job_id]).update(inputs)
+                with (
+                    self.subTest(job=job_id, checkout=inputs),
+                    self.assertRaisesRegex(ValueError, "checkout envelope"),
+                ):
+                    self.policy.check_sources(sources(bad), trusted)
+
 
 if __name__ == "__main__":
     unittest.main()

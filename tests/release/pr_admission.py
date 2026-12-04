@@ -365,6 +365,12 @@ def check_pr_capabilities(data):
             raise ValueError("continue-on-error weakens the result envelope")
 
 
+def pr_native_timeout(name, job_id):
+    if name == ".github/workflows/gke-pr.yml" and job_id in ("native", "native-macos"):
+        return str(TIMEOUT_OVERRIDES[".github/workflows/ci-post.yml"][job_id])
+    return None
+
+
 def check_workflow_timeouts(name, data):
     jobs = data.get("jobs")
     if not isinstance(jobs, dict):
@@ -376,8 +382,10 @@ def check_workflow_timeouts(name, data):
     for job_id, job in jobs.items():
         if not isinstance(job, dict):
             raise ValueError("timeout envelope differs")
-        expected = str(overrides.get(job_id, DEFAULT_TIMEOUT_MINUTES))
-        if job.get("timeout-minutes") != expected:
+        allowed = [str(overrides.get(job_id, DEFAULT_TIMEOUT_MINUTES))]
+        if (native_timeout := pr_native_timeout(name, job_id)) is not None:
+            allowed.append(native_timeout)
+        if job.get("timeout-minutes") not in allowed:
             raise ValueError("timeout envelope differs")
         if sum(key == "timeout-minutes" for key, _ in walk(job)) != 1:
             raise ValueError("timeout envelope differs")
@@ -631,7 +639,11 @@ def check_sources(sources, trusted):
                 if frozen
                 else {key: value for key, value in old.items() if key != "steps"}
             )
-            if actual != expected:
+            native_timeout = pr_native_timeout(name, job_id)
+            if actual != expected and (
+                native_timeout is None
+                or actual != {**expected, "timeout-minutes": native_timeout}
+            ):
                 raise ValueError(f"{job_id}: job envelope differs from main")
             if not frozen:
                 old_checkouts = [
@@ -644,7 +656,15 @@ def check_sources(sources, trusted):
                     for step in job.get("steps", [])
                     if step.get("uses", "").startswith("actions/checkout@")
                 ]
-                if checkouts != old_checkouts:
+                allowed_checkouts = [old_checkouts]
+                if native_timeout is not None and len(old_checkouts) == 1:
+                    checkout = old_checkouts[0]
+                    with_submodules = {
+                        **checkout,
+                        "with": {**checkout["with"], "submodules": "true"},
+                    }
+                    allowed_checkouts.append([with_submodules])
+                if checkouts not in allowed_checkouts:
                     raise ValueError("checkout envelope differs from main")
             if admission:
                 for step in job.get("steps", []):

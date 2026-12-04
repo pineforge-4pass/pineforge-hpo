@@ -221,7 +221,7 @@ jobs:
     needs: [admit]
     if: ${{ needs.admit.outputs.allowed == 'true' && needs.admit.outputs.docs_only != 'true' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 52
     permissions: {contents: read}
     strategy:
       fail-fast: false
@@ -234,9 +234,16 @@ jobs:
         with:
           repository: ${{ github.repository }}
           ref: ${{ needs.admit.outputs.head_sha }}
-          submodules: ${{ github.event_name != 'pull_request_target' }}
+          submodules: true
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Create a private run root for the planner tests
+        if: runner.os == 'Linux' && github.event_name != 'pull_request'
+        run: |
+          run_root=$(mktemp -d /tmp/pfh-test-run-root.XXXXXXXX)
+          stat -c '%a %U %n' / /tmp "$run_root"
+          echo "PFH_TEST_RUN_ROOT=$run_root" >> "$GITHUB_ENV"
 
       - name: Install native dependencies (Linux)
         if: runner.os == 'Linux'
@@ -248,8 +255,39 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install eigen mpfr ninja
 
-      - name: Configure PR native core
-        if: github.event_name == 'pull_request_target'
+      - name: Configure PineForge Engine headers
+        if: github.event_name != 'pull_request'
+        run: >-
+          cmake -S external/pineforge-engine -B external/pineforge-engine/build -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DPINEFORGE_BUILD_TESTS=OFF
+          -DPINEFORGE_BUILD_TUTORIAL=OFF
+          -DPINEFORGE_BUILD_CORPUS_STRATEGIES=OFF
+          -DPINEFORGE_BUILD_BENCH_STRATEGIES=OFF
+          -DPINEFORGE_BUILD_SPEED_BENCH=OFF
+
+      - name: Build v0.12.0 native baseline
+        if: github.event_name != 'pull_request'
+        run: |
+          git worktree add --detach build/v012-baseline-source 4a3983986b58059d880103c580f7ebaab1bdc583
+          test "$(git -C build/v012-baseline-source rev-parse HEAD)" = 4a3983986b58059d880103c580f7ebaab1bdc583
+          prefix_args=()
+          if [ "${{ runner.os }}" = macOS ]; then
+            prefix_args+=("-DCMAKE_PREFIX_PATH=$(brew --prefix)")
+          fi
+          cmake -S build/v012-baseline-source -B build/v012-baseline -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DPINEFORGE_HPO_BUILD_TESTS=OFF \
+            -DPINEFORGE_HPO_BUILD_EXAMPLES=OFF \
+            -DPINEFORGE_HPO_BUILD_ENGINE_ADAPTER=ON \
+            -DPINEFORGE_HPO_BUILD_NATIVE_CLI=ON \
+            -DPINEFORGE_ENGINE_ROOT="${{ github.workspace }}/external/pineforge-engine" \
+            "${prefix_args[@]}"
+          cmake --build build/v012-baseline --target pineforge-hpo-native -j4
+          test -x build/v012-baseline/bin/pineforge-hpo-native
+
+      - name: Configure PineForge HPO
+        if: github.event_name != 'pull_request'
         run: |
           prefix_args=()
           if [ "${{ runner.os }}" = macOS ]; then
@@ -257,22 +295,39 @@ jobs:
           fi
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DPINEFORGE_HPO_BUILD_ENGINE_ADAPTER=OFF \
-            -DPINEFORGE_HPO_BUILD_NATIVE_CLI=OFF \
+            -DPINEFORGE_ENGINE_ROOT=${{ github.workspace }}/external/pineforge-engine \
+            -DPINEFORGE_HPO_V012_NATIVE="${{ github.workspace }}/build/v012-baseline/bin/pineforge-hpo-native" \
+            -DPINEFORGE_HPO_REQUIRE_V012_BASELINE=ON \
             -DPINEFORGE_HPO_BUILD_TESTS=ON \
             -DPINEFORGE_HPO_BUILD_EXAMPLES=ON \
             -DPINEFORGE_HPO_REQUIRE_SERIAL_GOLDEN=ON \
             -DPINEFORGE_HPO_REQUIRE_MPFR=ON "${prefix_args[@]}"
 
-      - name: Build PR native core
-        if: github.event_name == 'pull_request_target'
+      - name: Build PineForge window planner helper
+        if: github.event_name != 'pull_request'
+        run: |
+          cmake --build external/pineforge-engine/build --target pineforge_window_plan
+          case "${{ runner.os }}" in
+            Linux) planner_suffix=so ;;
+            macOS) planner_suffix=dylib ;;
+            *) echo "::error::unsupported planner helper platform"; exit 1 ;;
+          esac
+          planner_helper="${{ github.workspace }}/external/pineforge-engine/build/lib/libpineforge_window_plan.${planner_suffix}"
+          test -f "$planner_helper"
+          echo "PFH_WINDOW_PLAN_LIB=$planner_helper" >> "$GITHUB_ENV"
+
+      - name: Build
+        if: github.event_name != 'pull_request'
         run: cmake --build build -j4
 
       - name: Check failure catalog diff
         run: python3 scripts/gen_catalog_diff.py --check
 
-      - name: Test PR native core
-        if: github.event_name == 'pull_request_target'
+      - name: Test
+        if: github.event_name != 'pull_request'
+        env:
+          PFH_REQUIRE_WINDOW_PLAN: '1'
+          PFH_REQUIRE_RETURN_STATS_IDENTITY: ${{ runner.os == 'Linux' && '1' || '0' }}
         run: |
           ctest --test-dir build -V --no-tests=error \
             -R '^pineforge_hpo_(serial_golden|portable_math_accuracy|portable_math_contraction)$'
@@ -286,7 +341,7 @@ jobs:
     needs: [admit]
     if: ${{ needs.admit.outputs.allowed == 'true' && needs.admit.outputs.docs_only != 'true' }}
     runs-on: macos-latest
-    timeout-minutes: 15
+    timeout-minutes: 35
     permissions: {contents: read}
     strategy:
       fail-fast: false
@@ -299,9 +354,16 @@ jobs:
         with:
           repository: ${{ github.repository }}
           ref: ${{ needs.admit.outputs.head_sha }}
-          submodules: ${{ github.event_name != 'pull_request_target' }}
+          submodules: true
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Create a private run root for the planner tests
+        if: runner.os == 'Linux' && github.event_name != 'pull_request'
+        run: |
+          run_root=$(mktemp -d /tmp/pfh-test-run-root.XXXXXXXX)
+          stat -c '%a %U %n' / /tmp "$run_root"
+          echo "PFH_TEST_RUN_ROOT=$run_root" >> "$GITHUB_ENV"
 
       - name: Install native dependencies (Linux)
         if: runner.os == 'Linux'
@@ -313,8 +375,39 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install eigen mpfr ninja
 
-      - name: Configure PR native core
-        if: github.event_name == 'pull_request_target'
+      - name: Configure PineForge Engine headers
+        if: github.event_name != 'pull_request'
+        run: >-
+          cmake -S external/pineforge-engine -B external/pineforge-engine/build -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DPINEFORGE_BUILD_TESTS=OFF
+          -DPINEFORGE_BUILD_TUTORIAL=OFF
+          -DPINEFORGE_BUILD_CORPUS_STRATEGIES=OFF
+          -DPINEFORGE_BUILD_BENCH_STRATEGIES=OFF
+          -DPINEFORGE_BUILD_SPEED_BENCH=OFF
+
+      - name: Build v0.12.0 native baseline
+        if: github.event_name != 'pull_request'
+        run: |
+          git worktree add --detach build/v012-baseline-source 4a3983986b58059d880103c580f7ebaab1bdc583
+          test "$(git -C build/v012-baseline-source rev-parse HEAD)" = 4a3983986b58059d880103c580f7ebaab1bdc583
+          prefix_args=()
+          if [ "${{ runner.os }}" = macOS ]; then
+            prefix_args+=("-DCMAKE_PREFIX_PATH=$(brew --prefix)")
+          fi
+          cmake -S build/v012-baseline-source -B build/v012-baseline -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DPINEFORGE_HPO_BUILD_TESTS=OFF \
+            -DPINEFORGE_HPO_BUILD_EXAMPLES=OFF \
+            -DPINEFORGE_HPO_BUILD_ENGINE_ADAPTER=ON \
+            -DPINEFORGE_HPO_BUILD_NATIVE_CLI=ON \
+            -DPINEFORGE_ENGINE_ROOT="${{ github.workspace }}/external/pineforge-engine" \
+            "${prefix_args[@]}"
+          cmake --build build/v012-baseline --target pineforge-hpo-native -j4
+          test -x build/v012-baseline/bin/pineforge-hpo-native
+
+      - name: Configure PineForge HPO
+        if: github.event_name != 'pull_request'
         run: |
           prefix_args=()
           if [ "${{ runner.os }}" = macOS ]; then
@@ -322,22 +415,39 @@ jobs:
           fi
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DPINEFORGE_HPO_BUILD_ENGINE_ADAPTER=OFF \
-            -DPINEFORGE_HPO_BUILD_NATIVE_CLI=OFF \
+            -DPINEFORGE_ENGINE_ROOT=${{ github.workspace }}/external/pineforge-engine \
+            -DPINEFORGE_HPO_V012_NATIVE="${{ github.workspace }}/build/v012-baseline/bin/pineforge-hpo-native" \
+            -DPINEFORGE_HPO_REQUIRE_V012_BASELINE=ON \
             -DPINEFORGE_HPO_BUILD_TESTS=ON \
             -DPINEFORGE_HPO_BUILD_EXAMPLES=ON \
             -DPINEFORGE_HPO_REQUIRE_SERIAL_GOLDEN=ON \
             -DPINEFORGE_HPO_REQUIRE_MPFR=ON "${prefix_args[@]}"
 
-      - name: Build PR native core
-        if: github.event_name == 'pull_request_target'
+      - name: Build PineForge window planner helper
+        if: github.event_name != 'pull_request'
+        run: |
+          cmake --build external/pineforge-engine/build --target pineforge_window_plan
+          case "${{ runner.os }}" in
+            Linux) planner_suffix=so ;;
+            macOS) planner_suffix=dylib ;;
+            *) echo "::error::unsupported planner helper platform"; exit 1 ;;
+          esac
+          planner_helper="${{ github.workspace }}/external/pineforge-engine/build/lib/libpineforge_window_plan.${planner_suffix}"
+          test -f "$planner_helper"
+          echo "PFH_WINDOW_PLAN_LIB=$planner_helper" >> "$GITHUB_ENV"
+
+      - name: Build
+        if: github.event_name != 'pull_request'
         run: cmake --build build -j4
 
       - name: Check failure catalog diff
         run: python3 scripts/gen_catalog_diff.py --check
 
-      - name: Test PR native core
-        if: github.event_name == 'pull_request_target'
+      - name: Test
+        if: github.event_name != 'pull_request'
+        env:
+          PFH_REQUIRE_WINDOW_PLAN: '1'
+          PFH_REQUIRE_RETURN_STATS_IDENTITY: ${{ runner.os == 'Linux' && '1' || '0' }}
         run: |
           ctest --test-dir build -V --no-tests=error \
             -R '^pineforge_hpo_(serial_golden|portable_math_accuracy|portable_math_contraction)$'
