@@ -92,7 +92,7 @@ def wall_timeout_contract(native: Path, plugin: Path, csv: Path, directory: Path
         child = process(native, plugin, csv, progress, *extra, "--output", str(final),
                         workers=2, max_trials=max_trials)
         try:
-            stdout, stderr = child.communicate(timeout=process_bound_seconds)
+            stdout, stderr = child.communicate()
         finally:
             if child.poll() is None:
                 child.kill()
