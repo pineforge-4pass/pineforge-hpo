@@ -372,9 +372,9 @@ jobs:
           PFH_REQUIRE_WINDOW_PLAN: '1'
           PFH_REQUIRE_RETURN_STATS_IDENTITY: ${{ runner.os == 'Linux' && '1' || '0' }}
         run: |
-          ctest --test-dir build -V \
+          ctest --test-dir build -V --no-tests=error \
             -R '^pineforge_hpo_(serial_golden|portable_math_accuracy|portable_math_contraction)$'
-          ctest --test-dir build --output-on-failure
+          ctest --test-dir build --output-on-failure --no-tests=error
 
       - name: Report patience capability and skips
         if: always() && github.event_name != 'pull_request'
@@ -638,9 +638,9 @@ jobs:
           PFH_REQUIRE_WINDOW_PLAN: '1'
           PFH_REQUIRE_RETURN_STATS_IDENTITY: ${{ runner.os == 'Linux' && '1' || '0' }}
         run: |
-          ctest --test-dir build -V \
+          ctest --test-dir build -V --no-tests=error \
             -R '^pineforge_hpo_(serial_golden|portable_math_accuracy|portable_math_contraction)$'
-          ctest --test-dir build --output-on-failure
+          ctest --test-dir build --output-on-failure --no-tests=error
 
       - name: Report patience capability and skips
         if: always() && github.event_name != 'pull_request'
