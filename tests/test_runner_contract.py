@@ -186,9 +186,14 @@ def main() -> int:
                 if (isinstance(name, str) and name.startswith("strategy_set_syminfo_")
                         and name != "strategy_set_syminfo_metadata"):
                     setters.append(name)
+            # ast.walk is breadth-first: these are the setter mentions in walk order, not call order.
             require(setters == ["strategy_set_syminfo_mintick", "strategy_set_syminfo_pointvalue",
-                                "strategy_set_syminfo_timezone", "strategy_set_syminfo_session"],
-                    "pinned harness changed the four-setter order")
+                                "strategy_set_syminfo_timezone", "strategy_set_syminfo_session",
+                                "strategy_set_syminfo_type", "strategy_set_syminfo_tick_table",
+                                "strategy_set_syminfo_type", "strategy_set_syminfo_string",
+                                "strategy_set_syminfo_string", "strategy_set_syminfo_type",
+                                "strategy_set_syminfo_string"],
+                    "pinned harness changed its syminfo setter mentions")
             baseline = json.loads(invoke(native, plugin, csv).stdout)["trials"][0]
             # The fake adds 1000 * qty_step + 10 * mincontract when it sees the lot-grid metadata.
             lots = (("absent", {}, 0.0), ("null", {"mincontract": None}, 0.0),

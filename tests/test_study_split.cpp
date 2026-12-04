@@ -1023,11 +1023,41 @@ void suite(const Path& self, const Path& native, const Path& plugin, const Path&
 #endif
 }
 
+// Read the same symbol file as the native CLI and emit its C ABI fills at binary64 precision.
+void trade_prices(const Path& library, const Path& chart, const Path& symbol,
+                  const std::string& timeframe) {
+    files("trade prices", {library, chart, symbol});
+    const auto plugin = std::make_shared<const pfh::StrategyPlugin>(library);
+    const auto data = std::make_shared<const pfh::Dataset>(pfh::Dataset::load_csv(chart));
+    pfh::BacktestConfiguration config;
+    config.input_timeframe = config.script_timeframe = timeframe;
+    config.chart_timezone = "UTC";
+    config.symbol_info = cli::read_symbol_info(symbol);
+    config.capture_trades = true;
+    const auto trial = pfh::TrialExecutor(plugin, data, config).execute({});
+    require(trial.succeeded(), trial.error);
+    std::cout << std::setprecision(17) << '[';
+    const char* separator = "";
+    for (const auto& trade : trial.report.trades) {
+        std::cout << separator << "{\"entry_bar_index\":" << trade.entry_bar_index
+                  << ",\"exit_bar_index\":" << trade.exit_bar_index
+                  << ",\"open_at_end\":" << (trade.open_at_end ? "true" : "false")
+                  << ",\"entry_price\":" << trade.entry_price
+                  << ",\"exit_price\":" << trade.exit_price << '}';
+        separator = ",";
+    }
+    std::cout << "]\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     Path root;
     try {
+        if (argc == 6 && std::string(argv[1]) == "trade-prices") {
+            trade_prices(checked(argv[2]), checked(argv[3]), checked(argv[4]), argv[5]);
+            return 0;
+        }
         if (argc >= 2 && std::string(argv[1]) == "run") {
             guard_native_arguments(argc, argv);
             return pineforge_hpo_native_entry(argc, argv);

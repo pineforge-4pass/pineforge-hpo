@@ -37,6 +37,7 @@ struct FakeStrategy {
     int runs = 0;
     int syminfo_stage = 0;
     bool syminfo_order_error = false;
+    std::string syminfo_calls;
     double mintick = 0.01;
     double pointvalue = 1.0;
     std::string symbol_timezone;
@@ -190,6 +191,8 @@ PF_API void strategy_set_syminfo_metadata(pf_strategy_t strategy, const char* ke
     auto* state = fake(strategy);
     state->syminfo_order_error |= state->syminfo_stage != 0;
     state->metadata[key != nullptr ? key : ""] = value;
+    state->syminfo_calls += key != nullptr ? key : "";
+    state->syminfo_calls += ' ';
     char text[40];
     std::snprintf(text, sizeof(text), "=%.17g", value);
     const std::lock_guard<std::mutex> lock(metadata_mutex);
@@ -202,6 +205,7 @@ PF_API void strategy_set_syminfo_mintick(pf_strategy_t strategy, double value) {
     auto* state = fake(strategy);
     state->syminfo_order_error |= state->syminfo_stage != 0;
     state->syminfo_stage = 1;
+    state->syminfo_calls += "mintick ";
     state->mintick = value;
 }
 
@@ -209,6 +213,7 @@ PF_API void strategy_set_syminfo_pointvalue(pf_strategy_t strategy, double value
     auto* state = fake(strategy);
     state->syminfo_order_error |= state->syminfo_stage > 1;
     state->syminfo_stage = 2;
+    state->syminfo_calls += "pointvalue ";
     state->pointvalue = value;
 }
 
@@ -216,6 +221,7 @@ PF_API void strategy_set_syminfo_timezone(pf_strategy_t strategy, const char* va
     auto* state = fake(strategy);
     state->syminfo_order_error |= state->syminfo_stage > 2;
     state->syminfo_stage = 3;
+    state->syminfo_calls += "timezone ";
     state->symbol_timezone = value;
 }
 
@@ -223,10 +229,26 @@ PF_API void strategy_set_syminfo_session(pf_strategy_t strategy, const char* val
     auto* state = fake(strategy);
     state->syminfo_order_error |= state->syminfo_stage > 3;
     state->syminfo_stage = 4;
+    state->syminfo_calls += "session ";
     state->symbol_session = value;
 }
 
 #if !defined(PINEFORGE_HPO_FAKE_PLUGIN_NO_METADATA)
+PF_API int strategy_set_syminfo_tick_table(pf_strategy_t strategy, const double* thresholds,
+                                          const double* ticks, int count) {
+    if (!strategy || !thresholds || !ticks || count <= 0)
+        return -1;
+    auto* state = fake(strategy);
+    std::ostringstream call;
+    call.precision(17);
+    call << "tick_table";
+    for (int i = 0; i < count; ++i)
+        call << ' ' << ticks[i] << ' ' << thresholds[i];
+    call << ' ' << ticks[count];
+    state->syminfo_calls += call.str();
+    return state->inputs.count("RefuseTickTable") ? 7 : 0;
+}
+
 PF_API int strategy_set_symbol_facts(pf_strategy_t strategy, const char* key,
                                      const char* field, const char* value) {
     record_scratch("facts");
@@ -372,6 +394,11 @@ PF_API void run_backtest_full(pf_strategy_t strategy,
     }
     if (state->syminfo_order_error) {
         state->error = "symbol setters did not follow inputs/overrides and harness order";
+        return;
+    }
+    const auto expected = state->inputs.find("ExpectedSymbolCalls");
+    if (expected != state->inputs.end() && expected->second != state->syminfo_calls) {
+        state->error = "observed symbol calls: " + state->syminfo_calls;
         return;
     }
     if (state->inputs.count("GateAtLength") &&

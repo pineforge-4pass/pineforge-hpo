@@ -20,7 +20,7 @@ PREFIX = "hpo_fd6_"
 UINT64_MAX = (1 << 64) - 1
 IDS = (0, 17, (1 << 63) + 17, UINT64_MAX)
 LEGACY_CATALOG_SHA256 = (
-    "db143f09b7c4ee11b755fc943d9ebaf86f4cc217c85c5781f6fa8d48c6bcfc72"
+    "3e1bf229ab3209d26a5df633a7cd8a99ccab571be0488b7779b38fe4c0cb207e"
 )
 ID_MESSAGES = {
     "hpo_fd6_finalized": ("FD6 projector is finalized",),

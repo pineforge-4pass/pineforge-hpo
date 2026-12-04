@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <deque>
 #include <fstream>
+#include <iostream>
 #include <limits>
 #include <regex>
 #include <set>
@@ -188,7 +189,9 @@ inline bool symbol_csv_row(std::istream& input, std::vector<std::string>& cells,
     }
 }
 
-inline std::string symbol_numeric_unicode(std::string value) {
+// Normalize Unicode whitespace for Python-compatible number parsing. CSV cells also
+// translate decimal digits; a tick-table token must retain its original digit spelling.
+inline std::string symbol_numeric_unicode(std::string value, bool translate_digits = true) {
     if (std::none_of(value.begin(), value.end(), [](unsigned char character) {
             return character >= 128;
         }))
@@ -218,6 +221,10 @@ inline std::string symbol_numeric_unicode(std::string value) {
             (point >= 0x2000 && point <= 0x200a) || point == 0x2028 || point == 0x2029 ||
             point == 0x202f || point == 0x205f || point == 0x3000) {
             normalized += ' ';
+            continue;
+        }
+        if (!translate_digits) {
+            normalized.append(value, offset - tails - 1, tails + 1);
             continue;
         }
         const auto following = std::upper_bound(decimal_starts.begin(),
@@ -391,8 +398,50 @@ inline SymbolFeed load_symbol_feed(const std::filesystem::path& path,
     return feed;
 }
 
+inline bool runner_type_requested(const Json* value) {
+    using Kind = Json::Kind;
+    if (!value) return false;
+    if (value->kind == Kind::Bool) return value->value == "true";
+    if (value->kind == Kind::Number) return std::strtod(value->value.c_str(), nullptr) != 0.0;
+    return !value->value.empty() || !value->items.empty() || !value->members.empty();
+}
+
+inline void report_syminfo_overrides(const Json* runner, const JsonMemberOrder& order,
+                                    std::string_view feed = {}) {
+    using Kind = Json::Kind;
+    if (!runner || runner->kind != Kind::Object) return;
+    std::vector<std::string_view> keys;
+    const bool has_type = runner_type_requested(runner->find("type"));
+    if (has_type) keys.emplace_back("type");
+    if (const auto* strings = runner->find("strings"); strings && strings->kind == Kind::Object) {
+        JsonMemberOrder local;
+        if (order.empty()) // A directly constructed object only has its map order.
+            for (const auto& member : strings->members) local.push_back(&member);
+        for (const auto* member : order.empty() ? local : order) {
+            const auto& [key, value] = *member;
+            if (strings->find(key) == &value && !(has_type && key == "type") &&
+                value.kind != Kind::Null && !(value.kind == Kind::String && value.value.empty()))
+                keys.emplace_back(key);
+        }
+    }
+    if (keys.empty()) return;
+    std::string message = "pineforge-hpo does not apply syminfo key(s)";
+    if (!feed.empty()) message.append(" of feed ").append(feed);
+    message.append(": ").append(keys.front());
+    for (std::size_t i = 1; i < keys.size(); ++i)
+        message.append(", ").append(keys[i]);
+    if (const char* setting = std::getenv("PINEFORGE_STRICT_METADATA")) {
+        const std::string_view strict(setting);
+        if (strict == "1" || strict == "true" || strict == "yes" || strict == "on")
+            throw TypedHpoError<std::invalid_argument>(
+                "hpo_study_spec_invalid", {{"reason", "syminfo_override_unsupported"}}, message);
+    }
+    std::cerr << "warning: " << message << "; the results do not apply them.\n";
+}
+
 inline SymbolFeeds load_symbol_feeds(const Json& document, const std::filesystem::path& directory,
-                                     RequestFeedLimits limits = {}) {
+                                     RequestFeedLimits limits = {},
+                                     const JsonMemberOrder& order = {}) {
     const auto* symbols = document.kind == Json::Kind::Object ? document.find("symbols") : nullptr;
     if (!symbols || symbols->kind != Json::Kind::Object)
         symbol_feed_error("the index must be {\"symbols\": {...}}");
@@ -439,6 +488,7 @@ inline SymbolFeeds load_symbol_feeds(const Json& document, const std::filesystem
                         symbol_text(*value, symbol.symbol + ": syminfo." + name)});
                 }
             }
+            report_syminfo_overrides(info->find("_pineforge_runner_syminfo"), order, symbol.symbol);
         }
         const auto* feeds = entry.find("feeds");
         if (feeds) {
@@ -477,13 +527,14 @@ inline SymbolFeeds load_symbol_feeds(const std::filesystem::path& path,
         symbol_feed_error(path.string() + ": " + std::strerror(errno));
     std::ostringstream text;
     text << input.rdbuf();
+    JsonMemberOrder order;
     Json document;
     try {
-        document = parse_json(text.str(), std::numeric_limits<std::size_t>::max());
+        document = JsonParser(text.str(), std::numeric_limits<std::size_t>::max()).run(&order);
     } catch (const std::exception& error) {
         symbol_feed_error(path.string() + " is not JSON: " + error.what());
     }
-    return load_symbol_feeds(document, path.parent_path(), limits);
+    return load_symbol_feeds(document, path.parent_path(), limits, order);
 }
 
 inline Json symbol_feeds_record(const SymbolFeeds& symbols) {
@@ -520,28 +571,33 @@ inline Json symbol_feeds_record(const SymbolFeeds& symbols) {
 
 inline SymbolFeeds symbol_feeds_from_spec(const Json& document,
                                          const std::filesystem::path& spec,
-                                         RequestFeedLimits limits = {}) {
+                                         RequestFeedLimits limits = {},
+                                         const JsonMemberOrder& order = {}) {
     if (const auto* source = document.find("symbol_feeds"); source &&
         source->kind != Json::Kind::Null) {
         return source->kind == Json::Kind::String ?
             load_symbol_feeds(spec.parent_path() / source->value, limits) :
-            load_symbol_feeds(*source, spec.parent_path(), limits);
+            load_symbol_feeds(*source, spec.parent_path(), limits, order);
     }
     return {};
 }
 
 inline SymbolFeeds load_symbol_feeds_spec(const std::filesystem::path& spec,
                                           RequestFeedLimits limits = {}) {
-    return symbol_feeds_from_spec(parse_json(read_document(spec), 256 * 1024 * 1024), spec, limits);
+    JsonMemberOrder order;
+    const auto document = JsonParser(read_document(spec), 256 * 1024 * 1024).run(&order);
+    return symbol_feeds_from_spec(document, spec, limits, order);
 }
 
 inline Json space_with_symbol_feeds(const std::filesystem::path& spec,
                                    const std::filesystem::path& override_index = {},
                                    RequestFeedLimits limits = {}) {
-    const auto document = parse_json(read_document(spec), 256 * 1024 * 1024);
+    JsonMemberOrder order;
+    const auto document = JsonParser(read_document(spec), 256 * 1024 * 1024).run(&order);
     auto recorded = space_from_spec(document);
-    const auto symbols = override_index.empty() ? symbol_feeds_from_spec(document, spec, limits) :
-                                                 load_symbol_feeds(override_index, limits);
+    const auto symbols = override_index.empty()
+        ? symbol_feeds_from_spec(document, spec, limits, order)
+        : load_symbol_feeds(override_index, limits);
     if (!symbols.empty())
         recorded.members["symbol_feeds"] = symbol_feeds_record(symbols);
     return recorded;

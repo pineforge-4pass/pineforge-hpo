@@ -365,7 +365,8 @@
             "sampler",
             "search_space",
             "study",
-            "symbol_feeds"
+            "symbol_feeds",
+            "syminfo_override_unsupported"
           ]
         }
       },

@@ -31,6 +31,7 @@ def invoke(
     length_low: int = 14,
     length_high: int = 14,
     ohlcv_option: str = "--ohlcv",
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     command = [
         str(native),
@@ -66,7 +67,7 @@ def invoke(
         "1",
         *extra,
     ]
-    return subprocess.run(command, text=True, capture_output=True, check=False)
+    return subprocess.run(command, text=True, capture_output=True, check=False, env=env)
 
 
 def test_binary_chart(native: Path, plugin: Path, csv: Path) -> None:
@@ -688,7 +689,325 @@ def test_recorded_space_bound_wrapper(native: Path, plugin: Path, csv: Path) -> 
         )
 
 
+def symbol_info_fixture(native: str, plugin: str, output: str) -> tuple[Path, Path, Path, Path]:
+    from test_jailed_profile_e2e import checked_path
+
+    directory = checked_path(output)
+    native_path, library = checked_path(native), checked_path(plugin)
+    for name in ("manifest.json", "provenance.json"):
+        checked_path(library.parent / name)
+    csv = checked_path(directory / "bars.csv")
+    symbol = checked_path(directory / "symbol.json")
+    directory.mkdir(parents=True, exist_ok=True)
+    csv.write_text(
+        "timestamp,open,high,low,close,volume\n"
+        "1700000000000,100,102,99,101,10\n1700000060000,101,103,100,102,11\n"
+    )
+    return native_path, library, csv, symbol
+
+
+def tick_table_case(case: str, native: str, plugin: str, output: str) -> None:
+    native_path, library, csv, symbol = symbol_info_fixture(native, plugin, output)
+
+    def run(facts, *extra):
+        symbol.write_text(json.dumps(facts))
+        process = invoke(native_path, library, csv, "--syminfo", str(symbol), *extra)
+        require(bool(process.stdout), f"NOT COMPARED {case}: expected JSON, got {process.stderr}")
+        return process, json.loads(process.stdout)
+
+    def single_trial(doc):
+        trials = doc.get("trials", [])
+        require(len(trials) == 1, f"NOT COMPARED {case}: expected one trial, got {doc}")
+        return trials[0]
+
+    malformed = {
+        "type": (3, "must be a string"),
+        "short": ("1", "odd count"),
+        "even": ("1 2 3 4", "odd count"),
+        "exponent": ("1 2 1e1", "not a plain decimal"),
+        "sign": ("+1 2 3", "not a plain decimal"),
+        "trailing_point": ("1. 2 3", "not a plain decimal"),
+        "unicode_digit": ("１ 2 3", "not a plain decimal"),
+        "overflow": ("9" * 400 + " 2 3", "out of range"),
+        "tick": ("1 2 0", "tick 2 must be positive"),
+        "threshold": ("1 0 3", "threshold 1 must be positive"),
+        "equal": ("1 2 3 2 5", "threshold 2 must be above"),
+        "descending": ("1 2 3 1 5", "threshold 2 must be above"),
+    }
+    if case in malformed:
+        value, message = malformed[case]
+        process, doc = run({"variable_tick_size": value})
+        failure = doc.get("failure", {})
+        require(process.returncode == 1 and doc["ok"] is False
+                and failure.get("code") == "hpo_study_spec_invalid"
+                and "syminfo.variable_tick_size" in process.stderr and message in process.stderr,
+                f"FAIL T4 {case}: expected hpo_study_spec_invalid ({message}), "
+                f"got exit {process.returncode}, code {failure.get('code')}: {process.stderr}")
+        print(f"PASS T4 {case}: hpo_study_spec_invalid ({message})")
+        return
+
+    if case == "legacy":
+        rows = []
+        for facts in ({"mintick": 0.25},
+                      {"syminfo": {"mintick": 0.25, "variable_tick_size": None}}):
+            process, doc = run(facts, "--fixed-input", "ExpectedSymbolCalls", "mintick ")
+            trial = single_trial(doc)
+            require(process.returncode == 0 and trial["status"] == "ok",
+                    f"FAIL T2: expected one successful trial, got {doc}")
+            rows.append(trial)
+        require(rows[0] == rows[1], f"FAIL T2: absent {rows[0]}, null {rows[1]}")
+        print("PASS T2: absent and null tables run on the legacy plugin")
+        return
+
+    facts = {"variable_tick_size": ".25 10 2"}
+    if case == "order":
+        # The last decimal rounds to a positive subnormal. Python split also accepts
+        # these whitespace characters; only the digits themselves must be ASCII.
+        facts.update(variable_tick_size=".25\u00a0010\t2\u200350\x1c." + "0" * 323 + "5",
+                     mincontract=1, series_origin_ms=1234, mintick=0.25, pointvalue=2,
+                     timezone="UTC", session="24x7")
+        expected = ("qty_step mincontract series_origin_ms mintick pointvalue timezone session "
+                    "tick_table 0.25 10 2 50 4.9406564584124654e-324")
+        process, doc = run({"syminfo": facts}, "--fixed-input", "ExpectedSymbolCalls", expected)
+        trial = single_trial(doc)
+        require(process.returncode == 0 and trial["status"] == "ok",
+                f"FAIL T6: expected {expected}; {trial['error']}")
+        print(f"PASS T6: {expected}")
+        return
+
+    require(case in ("missing", "status"), f"unknown tick table case {case}")
+    extra = ("--fixed-input", "RefuseTickTable", "1") if case == "status" else ()
+    process, doc = run(facts, *extra)
+    trial = single_trial(doc)
+    code, args = trial["failure_code"], trial["failure_args"]
+    missing = case == "missing"
+    label = "T3 setter_missing" if missing else "T5 setter returned 7"
+    cause = (args == {"reason": "setter_missing"} if missing else
+             args != {"reason": "setter_missing"} and "status 7" in trial["error"])
+    require(process.returncode == 2 and trial["status"] == "trial_error"
+            and code == "hpo_plugin_invalid" and trial["failure_origin"] == "hpo"
+            and "strategy_set_syminfo_tick_table" in trial["error"] and cause,
+            f"FAIL {label}: expected hpo_plugin_invalid, got exit {process.returncode}, "
+            f"{trial['status']}, {code}, {args}: {trial['error']}")
+    print(f"PASS {label}: {code}")
+
+
+def syminfo_override_case(case: str, native: str, plugin: str, output: str) -> None:
+    from test_jailed_profile_e2e import checked_path
+
+    native_path, library, csv, symbol = symbol_info_fixture(native, plugin, output)
+    facts = {"mintick": 0.25}
+    override = {
+        "type": "stock",
+        "strings": {
+            "ticker": "DEMO", "description": "", "prefix": None, "currency": "USD", "type": "stock"
+        },
+    }
+    names = "type, ticker, currency"
+    warning = (
+        f"warning: pineforge-hpo does not apply syminfo key(s): {names}; "
+        "the results do not apply them."
+    )
+    child_env = os.environ.copy()
+    child_env.pop("PINEFORGE_STRICT_METADATA", None)
+    if case == "strict":
+        child_env["PINEFORGE_STRICT_METADATA"] = "1"
+
+    def run(metadata, *extra):
+        symbol.write_text(json.dumps({"syminfo": metadata}), encoding="utf-8")
+        process = invoke(
+            native_path, library, csv, "--syminfo", str(symbol),
+            "--fixed-input", "ExpectedSymbolCalls", "mintick ", *extra,
+            env=child_env,
+        )
+        try:
+            doc = json.loads(process.stdout)
+        except json.JSONDecodeError as error:
+            raise RuntimeError(
+                f"NOT COMPARED {case}: expected result JSON, got {process.stdout!r} "
+                f"(exit {process.returncode}: {process.stderr})"
+            ) from error
+        return process, doc
+
+    marked = {**facts, "_pineforge_runner_syminfo": override}
+    if case == "warn":
+
+        def successful_trial(metadata):
+            process, doc = run(metadata)
+            require(process.returncode == 0,
+                    f"NOT COMPARED W1: expected exit 0, got {process.returncode}: {process.stderr}")
+            trials = doc.get("trials", [])
+            require(len(trials) == 1 and trials[0]["status"] == "ok",
+                    f"NOT COMPARED W1: expected one successful trial, got {trials}")
+            return trials[0], process.stderr.splitlines()
+
+        control, control_lines = successful_trial(facts)
+        trial, lines = successful_trial(marked)
+        require(trial == control, f"FAIL W1: expected trial {control}, got {trial}")
+        require(not control_lines,
+                f"FAIL W1: expected quiet stderr without overrides, got {control_lines}")
+        require(lines == [warning], f"FAIL W1: expected one warning {warning!r}, got {lines!r}")
+        print(f"PASS W1: equal trials; {lines[0]}")
+        return
+
+    require(case == "strict", f"unknown syminfo override case {case}")
+    records = checked_path(symbol.with_name("trials.jsonl"))
+    records.write_bytes(b"")
+    process, doc = run(marked, "--trials-file", str(records))
+    failure = doc.get("failure", {})
+    code = failure.get("code")
+    require(process.returncode == 1 and code == "hpo_study_spec_invalid",
+            "FAIL W2: expected exit 1 and hpo_study_spec_invalid, "
+            f"got exit {process.returncode} and {code}")
+    require(doc.get("schema_version") == 1 and doc.get("ok") is False and "trials" not in doc
+            and failure.get("origin") == "hpo" and failure.get("exit_code") == 1
+            and failure.get("args") == {"reason": "syminfo_override_unsupported"},
+            f"FAIL W2: unexpected initialization failure: {doc}")
+    require(names in process.stderr and warning not in process.stderr,
+            f"FAIL W2: expected a refusal naming {names}, got {process.stderr!r}")
+    require(records.read_bytes() == b"", "FAIL W2: strict refusal wrote trial records")
+    print(f"PASS W2: {code}, syminfo_override_unsupported; {names}; no trial records")
+
+
+def feed_syminfo_override_case(case: str, native: str, plugin: str, output: str) -> None:
+    from test_jailed_profile_e2e import checked_path
+
+    native_path, library, csv, source = symbol_info_fixture(native, plugin, output)
+    symbol = "TEST:BOUND"
+    facts = {"mintick": 0.25}
+    marked = {
+        **facts,
+        "_pineforge_runner_syminfo": {
+            "type": "stock",
+            "strings": {
+                "ticker": "DEMO", "description": "", "prefix": None,
+                "currency": "USD", "type": "stock",
+            },
+        },
+    }
+    names = "type, ticker, currency"
+    diagnostic = f"pineforge-hpo does not apply syminfo key(s) of feed {symbol}: {names}"
+    warning = f"warning: {diagnostic}; the results do not apply them."
+    child_env = os.environ.copy()
+    child_env.pop("PINEFORGE_STRICT_METADATA", None)
+    if case == "strict":
+        child_env["PINEFORGE_STRICT_METADATA"] = "1"
+    if case in ("strict_file", "space_strict"):
+        child_env["PINEFORGE_STRICT_METADATA"] = "1"
+
+    def run(metadata, *extra):
+        index = {"symbols": {symbol: {"syminfo": metadata, "feeds": {"1": csv.name}}}}
+        if case == "strict":
+            option, document = "--symbol-feeds-spec", {"symbol_feeds": index}
+        else:
+            option, document = "--symbol-feeds", index
+        source.write_text(json.dumps(document), encoding="utf-8")
+        process = invoke(
+            native_path, library, csv, option, str(source), "--script-tf", "1", *extra,
+            max_trials=2, length_high=15, env=child_env,
+        )
+        try:
+            return process, json.loads(process.stdout)
+        except json.JSONDecodeError as error:
+            raise RuntimeError(
+                f"NOT COMPARED {case}: expected result JSON, "
+                f"got {process.stdout!r}: {process.stderr}"
+            ) from error
+
+    if case in ("space_warn", "space_strict"):
+        spec = checked_path(source.with_name("space-spec.json"))
+        spec.write_text(json.dumps({
+            "strategies": [{"search_space": {"Length": {"kind": "integer", "low": 2, "high": 15}}}],
+            "objective": {"kind": "expression", "expression": "metrics.all.net_profit",
+                          "direction": "maximize"},
+        }), encoding="utf-8")
+        index = {"symbols": {symbol: {"syminfo": marked, "feeds": {"1": csv.name}}}}
+        source.write_text(json.dumps(index), encoding="utf-8")
+        process = subprocess.run(
+            [str(native_path), "space-info", "--spec", str(spec), "--symbol-feeds", str(source)],
+            text=True, capture_output=True, check=False, env=child_env,
+        )
+        output = process.stdout + process.stderr
+        if case == "space_warn":
+            require(process.returncode == 0 and process.stderr.splitlines() == [warning],
+                    f"FAIL RF5b warn: exit {process.returncode}, {output!r}")
+        else:
+            require(process.returncode == 1 and "syminfo_override_unsupported" in output
+                    and diagnostic in output and warning not in output,
+                    f"FAIL RF5b strict: exit {process.returncode}, {output!r}")
+        print(f"PASS RF5b {case}: exit {process.returncode}")
+        return
+
+    if case == "warn":
+
+        def successful_trials(metadata):
+            process, doc = run(metadata)
+            trials = doc.get("trials", [])
+            require(process.returncode == 0 and len(trials) == 2
+                    and all(trial["status"] == "ok" for trial in trials),
+                    f"NOT COMPARED W3: expected exit 0 and two successful trials, "
+                    f"got exit {process.returncode}, {trials}: {process.stderr}")
+            return trials, process.stderr.splitlines()
+
+        control, quiet = successful_trials(facts)
+        trials, lines = successful_trials(marked)
+        require(not quiet, f"FAIL W3: expected quiet control, got {quiet}")
+        require(trials == control, f"FAIL W3: expected trials {control}, got {trials}")
+        require(lines == [warning],
+                f"FAIL W3: expected one feed warning {warning!r}, got {lines!r}")
+        print(f"PASS W3: equal trials; {lines[0]}")
+        return
+
+    if case == "strict_file":
+        records = checked_path(source.with_name("trials.jsonl"))
+        records.write_bytes(b"")
+        process, doc = run(marked, "--trials-file", str(records))
+        failure = doc.get("failure", {})
+        code = failure.get("code")
+        require(process.returncode == 1 and code == "hpo_study_spec_invalid",
+                "FAIL W5: expected exit 1 and hpo_study_spec_invalid, "
+                f"got exit {process.returncode} and {code}")
+        require(doc.get("schema_version") == 1 and doc.get("ok") is False
+                and "trials" not in doc
+                and failure.get("origin") == "hpo" and failure.get("exit_code") == 1
+                and failure.get("args") == {"reason": "syminfo_override_unsupported"},
+                f"FAIL W5: unexpected initialization failure: {doc}")
+        require(diagnostic in process.stderr and warning not in process.stderr,
+                "FAIL W5: expected a refusal naming the feed and keys, "
+                f"got {process.stderr!r}")
+        require(records.read_bytes() == b"", "FAIL W5: strict refusal wrote trial records")
+        print(f"PASS W5: {code}; {diagnostic}; no trial records")
+        return
+
+    require(case == "strict", f"unknown feed syminfo override case {case}")
+    records = checked_path(source.with_name("trials.jsonl"))
+    records.write_bytes(b"")
+    process, doc = run(marked, "--trials-file", str(records))
+    failure = doc.get("failure", {})
+    code = failure.get("code")
+    require(process.returncode == 1 and code == "hpo_study_spec_invalid",
+            "FAIL W4: expected exit 1 and hpo_study_spec_invalid, "
+            f"got exit {process.returncode} and {code}")
+    require(doc.get("schema_version") == 1 and doc.get("ok") is False and "trials" not in doc
+            and failure.get("origin") == "hpo" and failure.get("exit_code") == 1
+            and failure.get("args") == {"reason": "syminfo_override_unsupported"},
+            f"FAIL W4: unexpected initialization failure: {doc}")
+    require(diagnostic in process.stderr and warning not in process.stderr,
+            f"FAIL W4: expected a refusal naming the feed and keys, got {process.stderr!r}")
+    require(records.read_bytes() == b"", "FAIL W4: strict refusal wrote trial records")
+    print(f"PASS W4: {code}; {diagnostic}; no trial records")
+
+
 def main() -> int:
+    if sys.argv[1:2] == ["--feed-syminfo-override"]:
+        feed_syminfo_override_case(*sys.argv[2:])
+        return 0
+    if sys.argv[1:2] == ["--syminfo-override"]:
+        syminfo_override_case(*sys.argv[2:])
+        return 0
+    if sys.argv[1:2] == ["--tick-table"]:
+        tick_table_case(*sys.argv[2:])
+        return 0
     native = Path(sys.argv[1]).resolve()
     plugin = Path(sys.argv[2]).resolve()
     with tempfile.TemporaryDirectory() as directory:

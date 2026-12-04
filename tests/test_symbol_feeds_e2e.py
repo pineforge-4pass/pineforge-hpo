@@ -612,6 +612,90 @@ if selected <= open
     )
 
 
+def tick_table_parity(args, directory, chart, document):
+    from pineforge_hpo.cli import prepare_run
+    from test_jailed_profile_e2e import checked_path
+
+    source = checked_path(directory / "tick-bands.pine")
+    source.write_text("""//@version=6
+strategy("Price bands", initial_capital=100000, default_qty_type=strategy.fixed, default_qty_value=1)
+start = input.int(0, "Entry bar")
+if bar_index == start
+    strategy.entry("Long", strategy.long, limit=math.round_to_mintick(97.62))
+if strategy.position_size > 0
+    strategy.exit("Exit", "Long", profit=24)
+""")
+    work = copy.deepcopy(document)
+    work["strategies"][0].update(
+        source=str(source),
+        search_space={"Entry bar": {"kind": "integer", "low": 0, "high": 0, "step": 1}},
+    )
+    work["datasets"][0].update(ohlcv=str(chart), input_tf="240", script_tf="240")
+    work["objective"].update(expression="metrics.all.net_profit", constraints=[])
+    work["sampler"]["trials"] = 1
+    work["execution"]["workers"] = 1
+    spec = checked_path(directory / "tick-bands.json")
+    spec.write_text(json.dumps(work))
+    command, artifact = prepare_run(
+        spec, checked_path(ROOT / "external/pineforge-engine"), checked_path(directory / "cache"),
+        native=args.native,
+    )
+    plugin = checked_path(artifact["plugin"])
+    below, edge, above = 0.25, 100, 1
+    table = f"{below} {edge} {above}"
+
+    def run_json(argv, result_path):
+        process = subprocess.run(argv, capture_output=True, text=True)
+        checked_path(result_path).write_text(process.stdout)
+        require(process.returncode == 0,
+                f"{result_path}: expected exit 0, got {process.returncode}: {process.stderr}")
+        require(process.stdout.strip(), f"NOT COMPARED {result_path}: expected JSON, got no output")
+        return json.loads(process.stdout)
+
+    def reference(name, facts):
+        symbol = checked_path(directory / f"{name}.json")
+        symbol.write_text(json.dumps({"syminfo": facts}))
+        report = run_json(
+            [sys.executable, __file__, "--oracle-probe", args.harness, checked_path(directory / name),
+             "--so", plugin, "--ohlcv", chart, "--input-tf", "240", "--script-tf", "240",
+             "--chart-tz", "UTC", "--syminfo", symbol],
+            directory / f"{name}-report.json",
+        )
+        trades = report["trades"]
+        require(len(trades) == 1 and not trades[0]["open_at_end"],
+                f"NOT COMPARED {name}: expected one closed trade, got {trades}")
+        return symbol, trades[0], report["metrics"]["all"]["net_profit"]
+
+    def prices(trade):
+        return trade["entry_price"], trade["exit_price"]
+
+    _, fixed, _ = reference("fixed-tick", {"mintick": 0.125})
+    symbol, banded, profit = reference(
+        "variable-tick", {"mintick": 0.125, "variable_tick_size": table}
+    )
+    entry, exit_price = prices(banded)
+    require(entry < edge < exit_price,
+            f"NOT COMPARED T1: harness prices {prices(banded)} do not cross {edge}")
+    require(prices(fixed) != prices(banded),
+            f"NOT COMPARED T1: fixed {prices(fixed)} and variable {prices(banded)} coincide")
+    trades = run_json([args.trade_probe, "trade-prices", plugin, chart, symbol, "240"],
+                      directory / "tick-trades.json")
+    study = run_json([*command, "--syminfo", str(symbol)], directory / "tick-study.json")
+    require(len(study["trials"]) == 1,
+            f"NOT COMPARED T1: expected one trial, got {len(study['trials'])}")
+    trial = study["trials"][0]
+    require(trial["status"] == "ok" and trial["total_trades"] == len(trades) == 1,
+            f"NOT COMPARED T1: expected one closed trade, CLI {trial}, adapter {trades}")
+    alignment = ("entry_bar_index", "exit_bar_index", "open_at_end")
+    require(all(trades[0][field] == banded[field] for field in alignment),
+            f"NOT COMPARED T1: trade bars/closure differ: adapter {trades[0]}, harness {banded}")
+    detail = (f"HPO {prices(trades[0])}, harness {prices(banded)}, fixed {prices(fixed)}, "
+              f"edge {edge}, ticks {below}/{above}, net profit {trial['objective']}/{profit}")
+    require(prices(trades[0]) == prices(banded) and trial["objective"] == profit,
+            f"FAIL T1 trade prices: {detail}")
+    print(f"PASS T1 trade prices: {detail}", flush=True)
+
+
 def main():
     from pineforge_hpo.cli import prepare_run
     from test_jailed_profile_e2e import checked_path
@@ -619,11 +703,16 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--native", type=Path, required=True)
     parser.add_argument("--probe", type=Path, required=True)
+    parser.add_argument("--trade-probe", type=Path)
+    parser.add_argument("--tick-table-only", action="store_true")
     parser.add_argument("--harness", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     args.native = checked_path(args.native)
     args.probe = checked_path(args.probe)
+    args.trade_probe = checked_path(
+        args.trade_probe or args.probe.with_name("pineforge_hpo_test_study_split")
+    )
     args.harness = checked_path(args.harness)
     args.output = checked_path(args.output)
     module = importlib.util.spec_from_file_location("release_abi", args.harness)
@@ -635,18 +724,23 @@ def main():
     directory.mkdir(parents=True, exist_ok=True)
     first = 1704067200000
 
-    def write_csv(name, count, milliseconds, price):
-        path = directory / name
+    def write_csv(name, count, milliseconds, price, width=5):
+        path = checked_path(directory / name)
         rows = ["timestamp,open,high,low,close,volume"]
         for index in range(count):
             close = price(index)
             rows.append(
-                f"{first + index * milliseconds},{close - 2},{close + 5},"
-                f"{close - 5},{close},100"
+                f"{first + index * milliseconds},{close - 2},{close + width},"
+                f"{close - width},{close},100"
             )
         path.write_text("\n".join(rows) + "\n")
         return path
 
+    document = json.loads(checked_path(ROOT / "examples/single_strategy/study.json").read_text())
+    tick_chart = write_csv("btcusdt-bands-240.csv", 6, 14400000, lambda _: 100, width=20)
+    tick_table_parity(args, directory, tick_chart, document)
+    if args.tick_table_only:
+        return
     chart = write_csv(
         "btcusdt-240.csv",
         1440,
@@ -699,7 +793,6 @@ if eth4 > threshold and eth4 > ethD
 if eth4 < threshold or eth4 <= ethD
     strategy.close("Long")
 """)
-    document = json.loads((ROOT / "examples/single_strategy/study.json").read_text())
     document["strategies"][0].update(
         source=str(source),
         fixed_inputs={"Other": "BINANCE:ETHUSDT"},

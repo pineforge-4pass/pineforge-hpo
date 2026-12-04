@@ -2,6 +2,7 @@
 
 #include <pineforge/hpo/dataset.hpp>
 #include <pineforge/hpo/error.hpp>
+#include <pineforge/hpo/strategy_plugin.hpp>
 
 #include "continuation.hpp"
 #include "sha256.hpp"
@@ -52,6 +53,7 @@ struct ChartSymbolFacts final {
     double mincontract;
     std::string timezone;
     std::string session;
+    std::shared_ptr<const PriceTickTable> variable_tick_size = nullptr;
 };
 
 struct ChartDataDeclaration final {
@@ -264,6 +266,15 @@ inline Json context_facts(const ChartSymbolFacts& facts) {
         {"session", Json::string(facts.session)}, {"tickerid", Json::string(facts.tickerid)},
         {"timezone", Json::string(facts.timezone)}, {"type", Json::string(facts.type)},
     };
+    if (const auto& table = facts.variable_tick_size) {
+        auto bands = array_json();
+        for (std::size_t i = 0; i < table->thresholds.size(); ++i) {
+            bands.items.push_back(context_real(table->ticks[i]));
+            bands.items.push_back(context_real(table->thresholds[i]));
+        }
+        bands.items.push_back(context_real(table->ticks.back()));
+        result.members["variable_tick_size"] = std::move(bands);
+    }
     return result;
 }
 
