@@ -461,16 +461,16 @@ class PrTierWorkflowTests(unittest.TestCase):
             checkout = job_step(native, "Check out PineForge HPO")["with"]
             self.assertEqual(checkout["ref"], "${{ needs.admit.outputs.head_sha }}")
             self.assertEqual(checkout["persist-credentials"], "false")
-            self.assertEqual(
-                checkout["submodules"],
-                "${{ github.event_name != 'pull_request_target' }}",
-            )
-            for name in PR_CORE_STEPS:
-                actual = job_step(native, name)
-                self.assertEqual(
-                    actual["if"], "github.event_name == 'pull_request_target'"
-                )
-                self.assertEqual(actual["run"], job_step(jobs[job_id], name)["run"])
+            post = copy.deepcopy(jobs[job_id])
+            post_checkout = job_step(post, "Check out PineForge HPO")
+            post_checkout["with"].update(ref=checkout["ref"], submodules="true")
+            test = job_step(post, "Test")  # Keep --no-tests=error on both PR commands.
+            test["run"] = job_step(post, "Test PR native core")["run"]
+            prefix = post["steps"][: post["steps"].index(test) + 1]
+            expected = [step for step in prefix if step["name"] not in PR_CORE_STEPS]
+            expected.append(job_step(post, "Run public C++ API example"))
+            self.assertEqual(native["steps"], expected)
+            self.assertEqual(native["timeout-minutes"], post["timeout-minutes"])
             for name in ("Check failure catalog diff", "Run public C++ API example"):
                 self.assertEqual(job_step(native, name), job_step(jobs[job_id], name))
 
