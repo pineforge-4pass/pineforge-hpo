@@ -434,12 +434,26 @@ def main() -> int:
                     pipes.callback(os.close, write_fd)
                     return read_fd, write_fd
 
+                # Entered-pipe write ends belong to the child once it is spawned.
+                parent_writes: list[int] = []
+
+                def close_parent_writes() -> None:
+                    while parent_writes:
+                        os.close(parent_writes.pop())
+
+                def entered_pipe() -> tuple[int, int]:
+                    read_fd, write_fd = os.pipe()
+                    pipes.callback(os.close, read_fd)
+                    parent_writes.append(write_fd)
+                    return read_fd, write_fd
+
+                pipes.callback(close_parent_writes)
                 progress_read, progress_write = os.pipe()
                 pipes.callback(os.close, progress_write)
                 os.close(progress_read)
-                gate_entered_read, gate_entered_write = gate_pipe()
+                gate_entered_read, gate_entered_write = entered_pipe()
                 gate_release_read, gate_release_write = gate_pipe()
-                gate2_entered_read, gate2_entered_write = gate_pipe()
+                gate2_entered_read, gate2_entered_write = entered_pipe()
                 gate2_release_read, gate2_release_write = gate_pipe()
                 gate_fds = (gate_entered_write, gate_release_read,
                             gate2_entered_write, gate2_release_read)
@@ -456,18 +470,16 @@ def main() -> int:
                     "--output", str(final),
                     workers=2, inherited_fds=gate_fds)
                 try:
+                    close_parent_writes()
                     # Both trials must begin before the progress write can cancel the study.
-                    enter_deadline = time.monotonic() + 10.0
                     for length, entered_fd in ((14, gate_entered_read), (15, gate2_entered_read)):
-                        remaining = max(0.0, enter_deadline - time.monotonic())
-                        ready, _, _ = select.select([entered_fd], [], [], remaining)
-                        require(bool(ready) and os.read(entered_fd, 1) == b"G",
+                        require(os.read(entered_fd, 1) == b"G",
                                 f"length {length} did not enter its gate")
                     require(os.write(gate2_release_write, b"G") == 1,
                             "length 15 gate release failed")
                     require(os.write(gate_release_write, b"G") == 1,
                             "length 14 gate release failed")
-                    stdout, stderr = child.communicate(timeout=10)
+                    stdout, stderr = child.communicate()
                 finally:
                     if child.poll() is None:
                         child.kill()
