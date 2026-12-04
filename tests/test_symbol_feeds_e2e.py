@@ -618,7 +618,7 @@ def tick_table_parity(args, directory, chart, document):
 
     source = checked_path(directory / "tick-bands.pine")
     source.write_text("""//@version=6
-strategy("Price bands", initial_capital=100000)
+strategy("Price bands", initial_capital=100000, default_qty_type=strategy.fixed, default_qty_value=1)
 start = input.int(0, "Entry bar")
 if bar_index == start
     strategy.entry("Long", strategy.long, limit=math.round_to_mintick(97.62))
