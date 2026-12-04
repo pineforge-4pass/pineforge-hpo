@@ -839,7 +839,7 @@ class PrTierWorkflowTests(unittest.TestCase):
         main_test = commands(steps["Test"]["run"])
         pr_test = commands(steps["Test PR native core"]["run"])
         self.assertEqual(tuple(pr_test), PR_CORE_TEST)
-        self.assertEqual(pr_test[1], main_test[1] + " --no-tests=error")
+        self.assertEqual(tuple(main_test), PR_CORE_TEST)
         self.assertEqual(steps["Build"]["run"].strip(), "cmake --build build -j4")
         planner = steps["Build PineForge window planner helper"]["run"]
         self.assertIn(
