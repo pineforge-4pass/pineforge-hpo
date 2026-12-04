@@ -31,6 +31,7 @@ def invoke(
     length_low: int = 14,
     length_high: int = 14,
     ohlcv_option: str = "--ohlcv",
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     command = [
         str(native),
@@ -66,7 +67,7 @@ def invoke(
         "1",
         *extra,
     ]
-    return subprocess.run(command, text=True, capture_output=True, check=False)
+    return subprocess.run(command, text=True, capture_output=True, check=False, env=env)
 
 
 def test_binary_chart(native: Path, plugin: Path, csv: Path) -> None:
@@ -688,7 +689,7 @@ def test_recorded_space_bound_wrapper(native: Path, plugin: Path, csv: Path) -> 
         )
 
 
-def tick_table_case(case: str, native: str, plugin: str, output: str) -> None:
+def symbol_info_fixture(native: str, plugin: str, output: str) -> tuple[Path, Path, Path, Path]:
     from test_jailed_profile_e2e import checked_path
 
     directory = checked_path(output)
@@ -702,6 +703,11 @@ def tick_table_case(case: str, native: str, plugin: str, output: str) -> None:
         "timestamp,open,high,low,close,volume\n"
         "1700000000000,100,102,99,101,10\n1700000060000,101,103,100,102,11\n"
     )
+    return native_path, library, csv, symbol
+
+
+def tick_table_case(case: str, native: str, plugin: str, output: str) -> None:
+    native_path, library, csv, symbol = symbol_info_fixture(native, plugin, output)
 
     def run(facts, *extra):
         symbol.write_text(json.dumps(facts))
@@ -786,7 +792,87 @@ def tick_table_case(case: str, native: str, plugin: str, output: str) -> None:
     print(f"PASS {label}: {code}")
 
 
+def syminfo_override_case(case: str, native: str, plugin: str, output: str) -> None:
+    from test_jailed_profile_e2e import checked_path
+
+    native_path, library, csv, symbol = symbol_info_fixture(native, plugin, output)
+    facts = {"mintick": 0.25}
+    override = {
+        "type": "stock",
+        "strings": {
+            "ticker": "DEMO", "description": "", "prefix": None, "currency": "USD", "type": "stock"
+        },
+    }
+    names = "type, ticker, currency"
+    warning = (
+        f"warning: pineforge-hpo does not apply syminfo key(s): {names}; "
+        "the results do not apply them."
+    )
+    child_env = os.environ.copy()
+    child_env.pop("PINEFORGE_STRICT_METADATA", None)
+    if case == "strict":
+        child_env["PINEFORGE_STRICT_METADATA"] = "1"
+
+    def run(metadata, *extra):
+        symbol.write_text(json.dumps({"syminfo": metadata}), encoding="utf-8")
+        process = invoke(
+            native_path, library, csv, "--syminfo", str(symbol),
+            "--fixed-input", "ExpectedSymbolCalls", "mintick ", *extra,
+            env=child_env,
+        )
+        try:
+            doc = json.loads(process.stdout)
+        except json.JSONDecodeError as error:
+            raise RuntimeError(
+                f"NOT COMPARED {case}: expected result JSON, got {process.stdout!r} "
+                f"(exit {process.returncode}: {process.stderr})"
+            ) from error
+        return process, doc
+
+    marked = {**facts, "_pineforge_runner_syminfo": override}
+    if case == "warn":
+
+        def successful_trial(metadata):
+            process, doc = run(metadata)
+            require(process.returncode == 0,
+                    f"NOT COMPARED W1: expected exit 0, got {process.returncode}: {process.stderr}")
+            trials = doc.get("trials", [])
+            require(len(trials) == 1 and trials[0]["status"] == "ok",
+                    f"NOT COMPARED W1: expected one successful trial, got {trials}")
+            return trials[0], process.stderr.splitlines()
+
+        control, control_lines = successful_trial(facts)
+        trial, lines = successful_trial(marked)
+        require(trial == control, f"FAIL W1: expected trial {control}, got {trial}")
+        require(not control_lines,
+                f"FAIL W1: expected quiet stderr without overrides, got {control_lines}")
+        require(lines == [warning], f"FAIL W1: expected one warning {warning!r}, got {lines!r}")
+        print(f"PASS W1: equal trials; {lines[0]}")
+        return
+
+    require(case == "strict", f"unknown syminfo override case {case}")
+    records = checked_path(symbol.with_name("trials.jsonl"))
+    records.write_bytes(b"")
+    process, doc = run(marked, "--trials-file", str(records))
+    failure = doc.get("failure", {})
+    code = failure.get("code")
+    require(process.returncode == 1 and code == "hpo_study_spec_invalid",
+            "FAIL W2: expected exit 1 and hpo_study_spec_invalid, "
+            f"got exit {process.returncode} and {code}")
+    require(doc.get("schema_version") == 1 and doc.get("ok") is False and "trials" not in doc
+            and failure.get("origin") == "hpo" and failure.get("exit_code") == 1
+            and failure.get("args") == {"reason": "syminfo_override_unsupported"},
+            f"FAIL W2: unexpected initialization failure: {doc}")
+    require(names in process.stderr and warning not in process.stderr,
+            f"FAIL W2: expected a refusal naming {names}, got {process.stderr!r}")
+    require(records.read_bytes() == b"", "FAIL W2: strict refusal wrote trial records")
+    print(f"PASS W2: {code}, syminfo_override_unsupported; {names}; no trial records")
+
+
 def main() -> int:
+    if sys.argv[1:2] == ["--syminfo-override"]:
+        syminfo_override_case(*sys.argv[2:])
+        return 0
     if sys.argv[1:2] == ["--tick-table"]:
         tick_table_case(*sys.argv[2:])
         return 0

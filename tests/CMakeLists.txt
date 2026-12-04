@@ -983,6 +983,13 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t* bars, int bar_co
                     --tick-table "${tick_case}" $<TARGET_FILE:pineforge-hpo-native>
                     $<TARGET_FILE:${tick_plugin}> "${CMAKE_CURRENT_BINARY_DIR}/tick-${tick_case}")
         endforeach()
+        foreach(override_case warn strict)
+            add_test(NAME pineforge_hpo_syminfo_override_${override_case}
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_native_cli.py"
+                    --syminfo-override "${override_case}" $<TARGET_FILE:pineforge-hpo-native>
+                    $<TARGET_FILE:pineforge_hpo_fake_strategy>
+                    "${CMAKE_CURRENT_BINARY_DIR}/syminfo-override-${override_case}")
+        endforeach()
         set(PFH_SECCOMP_BUILD_PROBES OFF)
         set(PFH_SECCOMP_UNAVAILABLE_REASON platform)
         if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

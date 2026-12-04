@@ -70,6 +70,10 @@ struct Json {
     }
 };
 
+// Members reached through objects (not through arrays), in input order among siblings.
+// The map entries remain valid while the returned document is alive and unmodified.
+using JsonMemberOrder = std::vector<const std::map<std::string, Json>::value_type*>;
+
 class JsonParser {
     std::string_view input_;
     std::size_t position_ = 0;
@@ -205,7 +209,7 @@ class JsonParser {
         }
         fail();
     }
-    Json parse(unsigned depth) {
+    Json parse(std::size_t depth, JsonMemberOrder* member_order) {
         if (depth >= 32)
             fail();
         skip_whitespace();
@@ -225,12 +229,15 @@ class JsonParser {
                 skip_whitespace();
                 if (!take(':'))
                     fail();
-                auto value = parse(depth + 1);
-                if (!json.members.emplace(key, std::move(value)).second)
+                auto value = parse(depth + 1, member_order);
+                const auto [member, inserted] = json.members.emplace(key, std::move(value));
+                if (!inserted)
                     throw TypedHpoError<std::invalid_argument>("hpo_input_file_invalid", {},
                                                                "invalid JSON at byte " +
                                                                    std::to_string(position_) +
                                                                    " (duplicate key " + key + ")");
+                if (member_order)
+                    member_order->push_back(&*member);
                 skip_whitespace();
                 if (take('}'))
                     return json;
@@ -244,7 +251,7 @@ class JsonParser {
             if (take(']'))
                 return json;
             do {
-                json.items.push_back(parse(depth + 1));
+                json.items.push_back(parse(depth + 1, nullptr));
                 skip_whitespace();
                 if (take(']'))
                     return json;
@@ -296,8 +303,8 @@ public:
                 "hpo_input_file_invalid", {},
                 "JSON frame exceeds " + std::to_string(limit) + " bytes");
     }
-    Json run() {
-        auto json = parse(0);
+    Json run(JsonMemberOrder* member_order = nullptr) {
+        auto json = parse(0, member_order);
         skip_whitespace();
         if (position_ != input_.size())
             fail();

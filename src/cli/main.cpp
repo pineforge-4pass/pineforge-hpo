@@ -942,6 +942,56 @@ std::shared_ptr<const pfh::PriceTickTable> parse_variable_tick_size(const pfh::d
     return std::make_shared<const pfh::PriceTickTable>(std::move(thresholds), std::move(ticks));
 }
 
+bool runner_type_requested(const pfh::detail::Json* value) {
+    using Kind = pfh::detail::Json::Kind;
+    if (!value)
+        return false;
+    switch (value->kind) {
+    case Kind::Null:   return false;
+    case Kind::Bool:   return value->value == "true";
+    case Kind::Number: return std::strtod(value->value.c_str(), nullptr) != 0.0;
+    case Kind::String: return !value->value.empty();
+    case Kind::Array:  return !value->items.empty();
+    case Kind::Object: return !value->members.empty();
+    }
+    return false;
+}
+
+void report_syminfo_overrides(const pfh::detail::Json* runner,
+                              const pfh::detail::JsonMemberOrder& member_order) {
+    using Kind = pfh::detail::Json::Kind;
+    if (!runner || runner->kind != Kind::Object)
+        return;
+    std::vector<std::string_view> keys;
+    const bool has_type = runner_type_requested(runner->find("type"));
+    if (has_type)
+        keys.emplace_back("type");
+    const auto* strings = runner->find("strings");
+    if (strings && strings->kind == Kind::Object) {
+        for (const auto* member : member_order) {
+            const auto& [key, value] = *member;
+            // Ignore names from other objects, even when they have the same spelling.
+            if (strings->find(key) != &value || (has_type && key == "type") ||
+                value.kind == Kind::Null || (value.kind == Kind::String && value.value.empty()))
+                continue;
+            keys.emplace_back(key);
+        }
+    }
+    if (keys.empty())
+        return;
+    std::string message = "pineforge-hpo does not apply syminfo key(s): ";
+    message += keys.front();
+    for (std::size_t i = 1; i < keys.size(); ++i)
+        message.append(", ").append(keys[i]);
+    if (const char* setting = std::getenv("PINEFORGE_STRICT_METADATA")) {
+        const std::string_view strict(setting);
+        if (strict == "1" || strict == "true" || strict == "yes" || strict == "on")
+            throw pfh::TypedHpoError<std::invalid_argument>(
+                "hpo_study_spec_invalid", {{"reason", "syminfo_override_unsupported"}}, message);
+    }
+    std::cerr << "warning: " << message << "; the results do not apply them.\n";
+}
+
 pfh::SymbolInfo read_symbol_info(const std::filesystem::path& file) {
     std::ifstream input(file, std::ios::binary);
     if (!input)
@@ -958,7 +1008,8 @@ pfh::SymbolInfo read_symbol_info(const std::filesystem::path& file) {
     if (input.bad())
         throw pfh::TypedHpoError<std::invalid_argument>(
             "hpo_input_file_invalid", {}, "cannot read symbol info: " + file.string());
-    const auto document = pfh::detail::parse_json(content);
+    pfh::detail::JsonMemberOrder member_order;
+    const auto document = pfh::detail::JsonParser(content).run(&member_order);
     const auto* wrapped = document.find("syminfo");
     const auto& symbol = wrapped ? *wrapped : document;
     pfh::SymbolInfo info;
@@ -1058,6 +1109,7 @@ pfh::SymbolInfo read_symbol_info(const std::filesystem::path& file) {
     info.timezone = text("timezone");
     info.session = text("session");
     info.variable_tick_size = parse_variable_tick_size(symbol.find("variable_tick_size"));
+    report_syminfo_overrides(symbol.find("_pineforge_runner_syminfo"), member_order);
     return info;
 }
 
