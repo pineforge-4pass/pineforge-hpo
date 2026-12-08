@@ -428,20 +428,30 @@ def main() -> int:
         elif case == "wall_timeout":
             wall_timeout_contract(native, plugin, csv, directory)
         elif case == "timeout_progress_error":
+            # One worker runs trial 0 (Length 14) to completion before trial 1 (Length 15, hangs)
+            # starts. The test fills the progress pipe before the start and never reads it, so
+            # the first progress write stalls; after trial 1 times out, the runner fails the
+            # stalled write with hpo_output_io_failed. The order needs no timing window (#154).
             read_fd, write_fd = os.pipe()
-            os.close(read_fd)
+            os.set_blocking(write_fd, False)
+            for size in (4096, 1):
+                try:
+                    while True:
+                        os.write(write_fd, b"x" * size)
+                except BlockingIOError:
+                    pass
             final = directory / "timeout-progress-error.json"
             child = process(native, plugin, csv, write_fd, "--fixed-input", "HangAtLength", "15",
-                            "--fixed-input", "DelayMs", "50", "--trial-timeout-seconds", "0.2",
-                            "--output", str(final),
-                            workers=2)
+                            "--trial-timeout-seconds", "0.2", "--output", str(final),
+                            workers=1)
             os.close(write_fd)
             try:
-                stdout, stderr = child.communicate()
+                stdout, stderr = child.communicate(timeout=60)
             finally:
                 if child.poll() is None:
                     child.kill()
                     child.wait()
+                os.close(read_fd)
             require(child.returncode == 3, f"progress I/O disabled the watchdog: {stderr}")
             result = json.loads(stdout)
             require(result["failure"]["code"] == "hpo_output_io_failed",
@@ -456,6 +466,38 @@ def main() -> int:
             require(any(trial["status"] == "ok" for trial in result["trials"]),
                     "progress I/O discarded completed trials before timeout")
             require(result == json.loads(final.read_text()), "timeout output file differs")
+        elif case == "timeout_capacity_wait":
+            # Trial 0 (Length 14) hangs, so the ordered progress stream cannot pass it before the
+            # timeout. The rolling schedule keeps the second worker busy: trials 1 to 4 fill the
+            # progress queue (capacity 2 * workers = 4) and trial 5 completes into a capacity
+            # wait that only the timeout of trial 0 ends. The runner must keep trial 5 (#154).
+            final = directory / "timeout-capacity-wait.json"
+            with (directory / "capacity-progress.jsonl").open("w+") as progress:
+                child = process(native, plugin, csv, progress.fileno(),
+                                "--fixed-input", "HangAtLength", "14", "--schedule", "rolling",
+                                "--trial-timeout-seconds", "10", "--output", str(final),
+                                workers=2, max_trials=6)
+                try:
+                    stdout, stderr = child.communicate(timeout=120)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    stdout, stderr = child.communicate()
+                    require(False, f"runner did not publish the trial timeout: {stderr}")
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                        child.wait()
+                require(child.returncode == 3, f"hung trial did not exit 3: {stderr}")
+                result = json.loads(stdout)
+                require(result == json.loads(final.read_text()), "capacity timeout file differs")
+                require(result["stop_reason"] == "trial_timeout", "wrong timeout stop reason")
+                statuses = [trial["status"] for trial in result["trials"]]
+                require(statuses.count("trial_timeout") == 1,
+                        "watchdog did not record exactly one timed-out trial")
+                require(statuses.count("ok") == 5,
+                        "timeout dropped a trial finished while waiting for capacity")
+                progress.seek(0)
+                check_progress(result, [json.loads(line) for line in progress])
         else:
             raise RuntimeError(f"unknown test case: {case}")
     print(f"PASS native runner {case}")
