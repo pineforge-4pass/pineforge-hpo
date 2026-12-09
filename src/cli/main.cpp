@@ -1475,11 +1475,27 @@ public:
         return true;
     }
 
+    // Counts a finisher from the moment it leaves active_ until its record is archived and
+    // queued; the watch thread publishes a timeout result only when no finisher is counted.
+    // Constructed and destroyed with mutex_ held.
+    class FinishScope {
+    public:
+        explicit FinishScope(RunState& state) : state_(state) { ++state_.finishing_; }
+        ~FinishScope() {
+            --state_.finishing_;
+            state_.changed_.notify_all();
+        }
+
+    private:
+        RunState& state_;
+    };
+
     void finish(const TrialRecord& record) {
         std::unique_lock<std::mutex> lock(mutex_);
         if (timed_out_)
             return;
         active_.erase(record.trial_id);
+        FinishScope finish_scope(*this);
         if (streaming() && !progress_failed_) {
             const auto limit = 2 * (options_.batch_size ? options_.batch_size : options_.workers);
             changed_.wait(lock, [&] {
@@ -1487,8 +1503,8 @@ public:
                        record.trial_id == next_progress_id_;
             });
         }
-        if (timed_out_)
-            return;
+        // This trial completed before the timeout: a timeout during the capacity wait does not
+        // drop it. It is archived and queued below, ahead of the timeout result.
         try {
             archive_.add(record);
         } catch (...) {
@@ -1703,6 +1719,12 @@ private:
                     continue;
                 }
                 if (timed_out_) {
+                    // A finisher that left active_ before the timeout still queues its record;
+                    // write it (or fail through hpo_output_io_failed) before the result.
+                    if (finishing_ != 0) {
+                        changed_.wait(lock, [&] { return finishing_ == 0; });
+                        continue;
+                    }
                     auto trials = archive_.retained();
                     lock.unlock();
                     timeout_result_(trials, stop_reason(), error_exception_);
@@ -1740,6 +1762,7 @@ private:
     std::condition_variable changed_;
     std::map<std::uint64_t, ActiveTrial> active_;
     std::map<std::uint64_t, std::string> pending_;
+    std::size_t finishing_ = 0;
     std::uint64_t next_progress_id_ = 0;
     std::ofstream trials_file_;
     std::unique_ptr<StudyOutputFile> study_trials_file_;
