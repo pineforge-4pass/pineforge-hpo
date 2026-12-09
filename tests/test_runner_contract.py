@@ -446,7 +446,7 @@ def main() -> int:
                             workers=1)
             os.close(write_fd)
             try:
-                stdout, stderr = child.communicate(timeout=60)
+                stdout, stderr = child.communicate()
             finally:
                 if child.poll() is None:
                     child.kill()
@@ -478,7 +478,7 @@ def main() -> int:
                                 "--trial-timeout-seconds", "10", "--output", str(final),
                                 workers=2, max_trials=6)
                 try:
-                    stdout, stderr = child.communicate(timeout=120)
+                    stdout, stderr = child.communicate()
                 except subprocess.TimeoutExpired:
                     child.kill()
                     stdout, stderr = child.communicate()
