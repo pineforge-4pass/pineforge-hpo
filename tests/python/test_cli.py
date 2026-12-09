@@ -1560,6 +1560,171 @@ class CliTests(unittest.TestCase):
                         self.assertNotIn("--symbol-feeds", command)
                         self.assertNotIn("--symbol-feeds-spec", command)
 
+    def _run_arguments(self, *options: str) -> list[str]:
+        return [
+            "run",
+            str(self.study_path),
+            "--engine-root",
+            str(self.root),
+            "--native",
+            str(self.native),
+            "--cache-dir",
+            str(self.root / "cache"),
+            *options,
+        ]
+
+    def _run_argv(self, run: mock.Mock, *options: str) -> list[str]:
+        run.reset_mock()
+        run.side_effect = native_completion(
+            subprocess.CompletedProcess(
+                [], 0, stdout='{"ok":true,"trials":[]}', stderr=""
+            )
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(self._run_arguments(*options)), 0)
+        run.assert_called_once()
+        return list(run.call_args.args[0])
+
+    def _todays_argv(self) -> list[str]:
+        return _native_command(
+            load_study_spec(self.study_path, require_files=True),
+            native=self.native.resolve(),
+            plugin=self._artifact().plugin_path,
+            artifact_key="a" * 64,
+        )
+
+    def _session_calendar(self) -> Path:
+        calendar = self.root / "calendar.json"
+        calendar.write_text(
+            json.dumps(
+                {
+                    "schema": "pineforge-symbol-calendar/v1",
+                    "symbol": "TESTX:ALPHA1",
+                    "sessions": [
+                        [1893594600000, 1893618000000],
+                        [1893681000000, 1893691800000],
+                        [1894026600000, 1894050000000],
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        return calendar
+
+    def _tree_bytes(self) -> dict[str, bytes]:
+        return {
+            path.relative_to(self.root).as_posix(): path.read_bytes()
+            for path in sorted(self.root.rglob("*"))
+            if path.is_file()
+        }
+
+    @mock.patch("pineforge_hpo.cli._run_native")
+    @mock.patch("pineforge_hpo.cli.ArtifactBuilder")
+    def test_run_forwards_chart_symbol_metadata_to_native(
+        self, builder_type: mock.Mock, run: mock.Mock
+    ) -> None:
+        builder_type.return_value.build.return_value = self._artifact()
+        # Without --session-calendar the file goes to the native run unread, with the
+        # symbol_calendar_ keys it holds, valid or not.
+        document = {
+            "syminfo": {
+                "tickerid": "TESTX:ALPHA1",
+                "mintick": 0.01,
+                "pointvalue": 1.0,
+                "timezone": "America/New_York",
+                "session": "0930-1600",
+                "symbol_calendar_days": 1,
+                "symbol_calendar_open:0": 1893594600000,
+                "symbol_calendar_close:0": 1893618000000,
+                "symbol_calendar_note": "not a calendar key",
+            }
+        }
+        syminfo = self.root / "symbol.json"
+        syminfo.write_text(json.dumps(document), encoding="utf-8")
+        before = self._tree_bytes()
+        command = self._run_argv(run, "--syminfo", str(syminfo))
+        self.assertEqual(
+            command, [*self._todays_argv(), "--syminfo", str(syminfo.resolve())]
+        )
+        self.assertEqual(self._tree_bytes(), before)
+
+    @mock.patch("pineforge_hpo.cli._run_native")
+    @mock.patch("pineforge_hpo.cli.ArtifactBuilder")
+    def test_run_forwards_session_calendar_to_native(
+        self, builder_type: mock.Mock, run: mock.Mock
+    ) -> None:
+        builder_type.return_value.build.return_value = self._artifact()
+        calendar = self._session_calendar()
+        syminfo = self.root / "symbol.json"
+        syminfo.write_text(
+            json.dumps({"syminfo": {"tickerid": "TESTX:ALPHA1", "mintick": 0.01}}),
+            encoding="utf-8",
+        )
+        syminfo_options = ["--syminfo", str(syminfo.resolve())]
+        calendar_options = ["--session-calendar", str(calendar.resolve())]
+        before = self._tree_bytes()
+        for options, tail in (
+            (syminfo_options, [*syminfo_options, *calendar_options]),
+            ([], calendar_options),
+        ):
+            with self.subTest(options=options):
+                command = self._run_argv(
+                    run, *options, "--session-calendar", str(calendar)
+                )
+                self.assertEqual(command, [*self._todays_argv(), *tail])
+                self.assertEqual(self._tree_bytes(), before)
+
+    @mock.patch("pineforge_hpo.cli._run_native")
+    @mock.patch("pineforge_hpo.cli.ArtifactBuilder")
+    def test_run_refuses_session_calendar_beside_syminfo_calendar_keys(
+        self, builder_type: mock.Mock, run: mock.Mock
+    ) -> None:
+        builder_type.return_value.build.return_value = self._artifact()
+        calendar = self._session_calendar()
+        syminfo = self.root / "symbol.json"
+        syminfo.write_text(
+            json.dumps({"syminfo": {"mintick": 0.01, "symbol_calendar_days": 0}}),
+            encoding="utf-8",
+        )
+        before = self._tree_bytes()
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            returned = main(
+                self._run_arguments(
+                    "--syminfo", str(syminfo), "--session-calendar", str(calendar)
+                )
+            )
+        message = (
+            f"--session-calendar cannot be combined with --syminfo {syminfo.resolve()}"
+            ", which already holds symbol_calendar_ keys"
+        )
+        self.assertEqual(returned, 1)
+        self.assertEqual(
+            json.loads(stdout.getvalue())["failure"],
+            {"origin": "hpo", "code": "hpo_cli_usage", "args": {}, "exit_code": 1},
+        )
+        self.assertEqual(stderr.getvalue().count(message), 1)
+        builder_type.return_value.build.assert_not_called()
+        run.assert_not_called()
+        self.assertEqual(self._tree_bytes(), before)
+
+    @mock.patch("pineforge_hpo.cli._run_native")
+    @mock.patch("pineforge_hpo.cli.ArtifactBuilder")
+    def test_run_without_session_calendar_keeps_todays_argv_and_files(
+        self, builder_type: mock.Mock, run: mock.Mock
+    ) -> None:
+        builder_type.return_value.build.return_value = self._artifact()
+        before = self._tree_bytes()
+        command = self._run_argv(run)
+        expected = _native_command(
+            load_study_spec(self.study_path, require_files=True),
+            native=self.native.resolve(),
+            plugin=self._artifact().plugin_path,
+            artifact_key="a" * 64,
+        )
+        self.assertEqual(command, expected)
+        self.assertEqual(self._tree_bytes(), before)
+
     @mock.patch("pineforge_hpo.cli._run_native")
     def test_streamed_run_keeps_exhaustive_continuation(self, run: mock.Mock) -> None:
         from pineforge_hpo.continuation import recorded_space
