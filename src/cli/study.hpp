@@ -102,6 +102,7 @@ struct Options {
     std::optional<std::uint64_t> max_recorded_space_bytes = 0;
     std::uint64_t best_k = 10;
     std::filesystem::path syminfo;
+    std::filesystem::path session_calendar;
     std::filesystem::path symbol_feeds_path;
     std::filesystem::path symbol_feeds_spec;
     std::shared_ptr<const SymbolFeeds> symbol_feeds;

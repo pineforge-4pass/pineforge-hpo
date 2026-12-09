@@ -416,6 +416,7 @@ void print_help() {
               << "  --ohlcv-bin FILE            read-only mapped pf_bar_t/v1 chart + .json sidecar\n"
               << "  --verify-bin full|sidecar    binary digest verification (default: full)\n"
               << "  --syminfo FILE              flat or wrapped instrument JSON\n"
+              << "  --session-calendar FILE     engine session calendar JSON\n"
               << "  --input-tf TF --script-tf TF --chart-timezone TZ\n"
               << "  --bar-magnifier true|false --magnifier-samples N\n"
               << "  --magnifier-distribution "
@@ -483,6 +484,8 @@ Options parse_options(int argc, char** argv) {
             out.artifact_key = require_value(argc, argv, i, option);
         } else if (option == "--syminfo") {
             out.syminfo = require_value(argc, argv, i, option);
+        } else if (option == "--session-calendar") {
+            out.session_calendar = require_value(argc, argv, i, option);
         } else if (option == "--symbol-feeds") {
             out.symbol_feeds_path = require_value(argc, argv, i, option);
         } else if (option == "--symbol-feeds-spec") {
@@ -942,7 +945,80 @@ std::shared_ptr<const pfh::PriceTickTable> parse_variable_tick_size(const pfh::d
     return std::make_shared<const pfh::PriceTickTable>(std::move(thresholds), std::move(ticks));
 }
 
-pfh::SymbolInfo read_symbol_info(const std::filesystem::path& file) {
+// The integer a JSON number spells without a fraction or an exponent, below 2^53 in magnitude:
+// the numbers a JSON reader takes as integers. nullopt for any other value.
+std::optional<std::int64_t> plain_json_integer(const pfh::detail::Json& value) {
+    if (value.kind != pfh::detail::Json::Kind::Number ||
+        value.value.find_first_of(".eE") != std::string::npos)
+        return std::nullopt;
+    // The parser admits only -?(0|[1-9][0-9]*) here, and 2^53 has sixteen digits.
+    const std::size_t sign = value.value.front() == '-' ? 1 : 0;
+    if (value.value.size() - sign > 16)
+        return std::nullopt;
+    const auto parsed = std::stoll(value.value);
+    if (parsed <= -9007199254740992LL || parsed >= 9007199254740992LL)
+        return std::nullopt;
+    return parsed;
+}
+
+// The engine's session calendar file (schema `pineforge-symbol-calendar/v1`): a non-empty
+// `sessions` list of [open_ms, close_ms] pairs in epoch milliseconds, one per trading day, each
+// closing after it opens and opening no earlier than the previous day closes. Its other
+// members, such as `symbol` and `source`, are not read.
+std::vector<std::pair<std::int64_t, std::int64_t>> read_session_calendar(
+    const std::filesystem::path& file) {
+    constexpr std::size_t limit = 16 * 1024 * 1024;
+    std::ifstream input(file, std::ios::binary);
+    if (!input)
+        throw pfh::TypedHpoError<std::invalid_argument>(
+            "hpo_input_file_invalid", {}, "cannot open session calendar: " + file.string());
+    std::string content;
+    char buffer[4096];
+    while (input.read(buffer, sizeof(buffer)) || input.gcount() != 0) {
+        content.append(buffer, static_cast<std::size_t>(input.gcount()));
+        if (content.size() > limit)
+            throw pfh::TypedHpoError<std::invalid_argument>("hpo_input_file_invalid", {},
+                                                            "session calendar exceeds 16 MiB");
+    }
+    if (input.bad())
+        throw pfh::TypedHpoError<std::invalid_argument>(
+            "hpo_input_file_invalid", {}, "cannot read session calendar: " + file.string());
+    const auto document = pfh::detail::JsonParser(content, limit).run();
+    const auto invalid = [&](const std::string& why) {
+        return pfh::TypedHpoError<std::invalid_argument>(
+            "hpo_study_spec_invalid", {{"reason", "study"}},
+            "session calendar " + file.string() + " " + why);
+    };
+    using Kind = pfh::detail::Json::Kind;
+    const auto* schema = document.kind == Kind::Object ? document.find("schema") : nullptr;
+    if (!schema || schema->kind != Kind::String ||
+        schema->value != "pineforge-symbol-calendar/v1")
+        throw invalid("must have schema pineforge-symbol-calendar/v1");
+    const auto* sessions = document.find("sessions");
+    if (!sessions || sessions->kind != Kind::Array || sessions->items.empty())
+        throw invalid("must list its sessions as [open_ms, close_ms] pairs");
+    std::vector<std::pair<std::int64_t, std::int64_t>> calendar;
+    for (std::size_t index = 0; index < sessions->items.size(); ++index) {
+        const auto& day = sessions->items[index];
+        const auto at = "sessions[" + std::to_string(index) + "]";
+        std::optional<std::int64_t> open;
+        std::optional<std::int64_t> close;
+        if (day.kind == Kind::Array && day.items.size() == 2) {
+            open = plain_json_integer(day.items[0]);
+            close = plain_json_integer(day.items[1]);
+        }
+        if (!open || !close)
+            throw invalid(at + " must hold two integers below 2^53");
+        if (*close <= *open)
+            throw invalid(at + " must close after it opens");
+        if (!calendar.empty() && *open < calendar.back().second)
+            throw invalid(at + " opens before the previous day closes");
+        calendar.emplace_back(*open, *close);
+    }
+    return calendar;
+}
+
+pfh::SymbolInfo read_symbol_info(const std::filesystem::path& file, bool calendar_named = false) {
     std::ifstream input(file, std::ios::binary);
     if (!input)
         throw pfh::TypedHpoError<std::invalid_argument>(
@@ -962,6 +1038,17 @@ pfh::SymbolInfo read_symbol_info(const std::filesystem::path& file) {
     const auto document = pfh::detail::JsonParser(content).run(&member_order);
     const auto* wrapped = document.find("syminfo");
     const auto& symbol = wrapped ? *wrapped : document;
+    // The engine's `symbol_calendar_` members are not read from this file: without
+    // --session-calendar they are ignored, and beside it they would be a second calendar.
+    if (calendar_named) {
+        const std::string family = "symbol_calendar_";
+        for (const auto& member : symbol.members)
+            if (member.first.compare(0, family.size(), family) == 0)
+                throw pfh::TypedHpoError<std::invalid_argument>(
+                    "hpo_cli_usage", {},
+                    "--session-calendar cannot be combined with --syminfo " + file.string() +
+                        ", which already holds symbol_calendar_ keys");
+    }
     pfh::SymbolInfo info;
     const auto number = [&](const char* name) -> std::optional<double> {
         const auto* value = symbol.find(name);
@@ -2631,7 +2718,8 @@ void validate_study_outputs(const StudyOutputs& outputs, const Options& admitted
     const std::filesystem::path reserved[] = {
         admitted.trials_file, admitted.output, admitted.scheduler_stats, admitted.strategy,
         admitted.ohlcv, admitted.ohlcv_bin, admitted.warm_start, admitted.candidates,
-        admitted.syminfo, admitted.symbol_feeds_path, admitted.symbol_feeds_spec,
+        admitted.syminfo, admitted.session_calendar, admitted.symbol_feeds_path,
+        admitted.symbol_feeds_spec,
 #ifdef PINEFORGE_HPO_PROOF_CURVES
         admitted.proof_curves,
 #endif
@@ -2953,7 +3041,14 @@ PreparedStudy prepare(Options options) {
     configuration.pbo_blocks = options.pbo_blocks;
     configuration.symbol_feeds = options.symbol_feeds;
     if (!options.syminfo.empty())
-        configuration.symbol_info = read_symbol_info(options.syminfo);
+        configuration.symbol_info =
+            read_symbol_info(options.syminfo, !options.session_calendar.empty());
+    if (!options.session_calendar.empty()) {
+        if (!configuration.symbol_info)
+            configuration.symbol_info.emplace();
+        configuration.symbol_info->session_calendar =
+            read_session_calendar(options.session_calendar);
+    }
     const auto context_selector = options.context_selector;
     return {std::move(options), std::move(space), finite_cardinality, std::move(pruner),
             std::move(objective), std::move(constraints), std::move(recorded_metrics),

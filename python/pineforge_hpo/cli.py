@@ -1166,6 +1166,128 @@ def _compile(
     return 0
 
 
+_SESSION_CALENDAR_SCHEMA = "pineforge-symbol-calendar/v1"
+_SESSION_CALENDAR_KEY_PREFIX = "symbol_calendar_"
+_EXACT_INTEGER_BOUND = 1 << 53
+
+
+def _read_json_input(path: Path, label: str) -> Any:
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        document: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in document:
+                raise ValueError(f"duplicate key {key!r}")
+            document[key] = value
+        return document
+
+    def constant(name: str) -> Any:
+        raise ValueError(f"non-finite number {name}")
+
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as error:
+        raise _cli_error(
+            "hpo_input_file_invalid", {}, f"cannot read {label} {path}: {error}"
+        ) from error
+    try:
+        return json.loads(text, object_pairs_hook=unique, parse_constant=constant)
+    except (ValueError, RecursionError) as error:
+        raise _cli_error(
+            "hpo_input_file_invalid", {}, f"{label} {path} is not valid JSON: {error}"
+        ) from error
+
+
+def _session_calendar_symbol(path: Path) -> str:
+    """Check a session calendar file and return the symbol it names, if any.
+
+    The file is the engine's per-symbol calendar: a non-empty ``sessions`` list of
+    ``[open_ms, close_ms]`` pairs, each closing after it opens and opening no earlier
+    than the previous day closes. The native run reads the same file.
+    """
+    document = _read_json_input(path, "session calendar")
+
+    def invalid(why: str) -> CliError:
+        return _cli_error(
+            "hpo_study_spec_invalid",
+            {"reason": "study"},
+            f"session calendar {path} {why}",
+        )
+
+    schema = document.get("schema") if isinstance(document, dict) else None
+    if schema != _SESSION_CALENDAR_SCHEMA:
+        raise invalid(f"must have schema {_SESSION_CALENDAR_SCHEMA}")
+    sessions = document.get("sessions")
+    if not isinstance(sessions, list) or not sessions:
+        raise invalid("must list its sessions as [open_ms, close_ms] pairs")
+    previous_close: int | None = None
+    for index, day in enumerate(sessions):
+        if not (
+            isinstance(day, list)
+            and len(day) == 2
+            and all(
+                type(bound) is int and abs(bound) < _EXACT_INTEGER_BOUND
+                for bound in day
+            )
+        ):
+            raise invalid(f"sessions[{index}] must hold two integers below 2^53")
+        open_ms, close_ms = day
+        if close_ms <= open_ms:
+            raise invalid(f"sessions[{index}] must close after it opens")
+        if previous_close is not None and open_ms < previous_close:
+            raise invalid(f"sessions[{index}] opens before the previous day closes")
+        previous_close = close_ms
+    return str(document.get("symbol") or "")
+
+
+def _symbol_options(
+    syminfo: str | Path | None, session_calendar: str | Path | None
+) -> list[str]:
+    """Return the native options for chart symbol metadata and a session calendar.
+
+    Without a session calendar the syminfo file is forwarded unread, as the native
+    ``--syminfo``. With one, the calendar is checked and forwarded as the native
+    ``--session-calendar``, and a syminfo file that already holds ``symbol_calendar_``
+    keys is refused: it would be a second calendar.
+    """
+    options: list[str] = []
+    syminfo_path = None if syminfo is None else Path(syminfo).expanduser().resolve()
+    if syminfo_path is not None:
+        options.extend(("--syminfo", str(syminfo_path)))
+    if session_calendar is None:
+        return options
+    calendar_path = Path(session_calendar).expanduser().resolve()
+    members: dict[str, Any] = {}
+    if syminfo_path is not None:
+        document = _read_json_input(syminfo_path, "syminfo")
+        if isinstance(document, dict) and "syminfo" in document:
+            document = document["syminfo"]
+        if not isinstance(document, dict):
+            raise _cli_error(
+                "hpo_input_file_invalid",
+                {},
+                f"syminfo {syminfo_path} is not an object",
+            )
+        members = document
+        if any(key.startswith(_SESSION_CALENDAR_KEY_PREFIX) for key in members):
+            raise _cli_error(
+                "hpo_cli_usage",
+                {},
+                f"--session-calendar cannot be combined with --syminfo {syminfo_path}, "
+                "which already holds symbol_calendar_ keys",
+            )
+    symbol = _session_calendar_symbol(calendar_path)
+    tickerid = members.get("tickerid")
+    if symbol and isinstance(tickerid, str) and tickerid and tickerid != symbol:
+        raise _cli_error(
+            "hpo_study_spec_invalid",
+            {"reason": "study"},
+            f"session calendar {calendar_path} is for {symbol}, "
+            f"not the syminfo tickerid {tickerid}",
+        )
+    options.extend(("--session-calendar", str(calendar_path)))
+    return options
+
+
 def prepare_run(
     study_path: str | Path,
     engine_root: str | Path | None = None,
@@ -1176,6 +1298,8 @@ def prepare_run(
     eigen_include: str | Path | None = None,
     warm_start: str | Path | None = None,
     symbol_feeds: str | Path | None = None,
+    syminfo: str | Path | None = None,
+    session_calendar: str | Path | None = None,
     wrapper_launched: bool = False,
     producer_values_sink: Callable[[ProducerValues], None] | None = None,
     producer_identity_sink: Callable[[bytes], None] | None = None,
@@ -1187,6 +1311,10 @@ def prepare_run(
     Optional sinks receive local producer values or canonical producer evidence
     bytes after native argv preparation. They share one observation and add no
     fields to the artifact JSON or cache records.
+    ``syminfo`` names chart symbol metadata, forwarded unread as the native
+    ``--syminfo``. ``session_calendar`` names an engine session calendar file,
+    checked and forwarded as the native ``--session-calendar``; a ``syminfo`` file
+    that already holds ``symbol_calendar_`` keys cannot be combined with it.
     """
     if type(wrapper_launched) is not bool:
         raise CliError("wrapper_launched must be a bool")
@@ -1237,6 +1365,7 @@ def prepare_run(
     study = load_study_spec(
         study_path, require_files=True, continuation=warm_start is not None
     )
+    symbol_options = _symbol_options(syminfo, session_calendar)
     artifact: dict[str, Any]
     if study.strategy.source is not None:
         source_path = study.strategy.source
@@ -1311,6 +1440,7 @@ def prepare_run(
         )
     if warm_start is not None:
         command.extend(("--warm-start", str(Path(warm_start).expanduser().resolve())))
+    command.extend(symbol_options)
     if producer_values_sink is not None or producer_identity_sink is not None:
         from .native_identity import (
             prepare_producer_values,
@@ -1810,6 +1940,8 @@ def _run(
         eigen_include=args.eigen_include,
         warm_start=args.warm_start,
         symbol_feeds=args.symbol_feeds,
+        syminfo=args.syminfo,
+        session_calendar=args.session_calendar,
     )
     if args.progress_fd is not None:
         command.extend(("--progress-fd", str(args.progress_fd)))
@@ -2068,6 +2200,14 @@ def _parser() -> argparse.ArgumentParser:
     run_parser.add_argument(
         "--symbol-feeds",
         help="other-symbol CSV index (overrides work.json symbol_feeds)",
+    )
+    run_parser.add_argument(
+        "--syminfo",
+        help="chart symbol metadata JSON passed to the native run",
+    )
+    run_parser.add_argument(
+        "--session-calendar",
+        help="engine session calendar JSON (pineforge-symbol-calendar/v1)",
     )
     run_parser.add_argument(
         "--warm-start",

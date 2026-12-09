@@ -1092,6 +1092,13 @@ The native executable accepts additional flags without extending StudySpec v1:
   the key, and the run exits 2 because no trial is feasible.
   Missing fields and empty strings keep engine defaults; other catalog keys are ignored.
   Symbol and chart timezones are distinct.
+- `--session-calendar FILE`: an engine session calendar file
+  (`pineforge-symbol-calendar/v1`), applied as `symbol_calendar_days`, then
+  `symbol_calendar_open:I` and `symbol_calendar_close:I` for each day I, after
+  `series_origin_ms` and before `mintick` (rules in [API](api.md)). It works with or
+  without `--syminfo`, but not beside a `--syminfo` file that already holds
+  `symbol_calendar_` keys (exit 1, `hpo_cli_usage`). Without this flag such keys in a
+  `--syminfo` file are ignored like the other catalog keys.
 - `--progress-fd N`: inherited writable descriptor for one flushed terminal-trial
   JSON object per line. One writer prevents interleaving. Each object equals its
   final `trials[]` entry; drain pipes concurrently and do not assume completion
@@ -1201,7 +1208,8 @@ The public Python preparation
 API `prepare_run(study_path, engine_root, cache_dir)` returns native argv and
 artifact JSON without launching, so callers may append the controls and execute
 the native process directly. Optional `native`, `compiler`, and `eigen_include`
-keywords preserve CLI overrides. `timeout_seconds` remains a rejected reserved
+keywords preserve CLI overrides; `syminfo` and `session_calendar` match the Python
+`run --syminfo` and `--session-calendar` options. `timeout_seconds` remains a rejected reserved
 StudySpec field; it is not an alias for either native wall cap.
 
 ## Coverage and result provenance

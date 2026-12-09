@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- `pineforge-hpo run` gains `--syminfo FILE`, forwarded unread to the native run, and
+  `--session-calendar FILE`, an engine session calendar (`pineforge-symbol-calendar/v1`)
+  whose trading days are sent as the engine's `symbol_calendar_days`,
+  `symbol_calendar_open:I` and `symbol_calendar_close:I` syminfo keys; `prepare_run`
+  accepts `syminfo=` and `session_calendar=` (#157).
+- The native runner gains the same `--session-calendar FILE` and applies the days through
+  `strategy_set_syminfo_metadata` after `series_origin_ms` and before `mintick`;
+  C++ consumers set `SymbolInfo::session_calendar`. Runs without `--session-calendar` are
+  unchanged, including `--syminfo` files that hold `symbol_calendar_` keys. Giving
+  `--session-calendar` beside such a file is refused before any trial (exit 1,
+  `hpo_cli_usage`).
+
 ## 1.16.0 (2026-12-10)
 
 - Targets engine v1.16.0 and codegen v1.16.0; engine ABI version moved from 6 to 7.
