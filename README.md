@@ -68,9 +68,9 @@ git submodule update --init \
 The Python distribution exported by `pineforge-codegen-oss` is named
 `pineforge-codegen`; its import module is `pineforge_codegen`.
 
-The gitlinks pin the releases this HPO revision targets: engine v1.15.0
-(`f8ae926571a54890699209d3dfd67ba466d04e32`, C ABI 6) and codegen v1.15.0
-(`679a524a10557c50526d991068939d89070712b7`). Linux CI gates the nine-trial example, real
+The gitlinks pin the releases this HPO revision targets: engine v1.16.0
+(`3c492b1139e4f709e3f23d7ad69842650038997f`, C ABI 7) and codegen v1.16.0
+(`b6561907b8481c77caa15677ed89f4e5d6c1ef51`). Linux CI gates the nine-trial example, real
 multi-symbol C-ABI equality and real-artifact D7 refusal; both native CI runners require
 the independently pinned serial golden rather than silently skipping it. From 1.0.0 on,
 codegen X.Y.Z is supported only with engine vX.Y.Z: a mismatched pair may still compile,
@@ -79,11 +79,11 @@ same behavior. An enum input's categorical choice is accepted in either form a S
 may carry: the manifest tag (for example `Side.long`) or the member's ordinal, so a study
 written for either form runs against a codegen 1.4.0 or later artifact. The optional
 `transpile` extra requires `pineforge-codegen` >= 1.1.0 and < 2, so install the release
-that matches your engine (`pineforge-codegen==1.15.0` for the release pair). The native adapter
+that matches your engine (`pineforge-codegen==1.16.0` for the release pair). The native adapter
 reads the equity statistics by their engine 1.0 names, so it needs engine headers >= 1.1.0
 (including the checked-settings API). Regenerate a precompiled plugin referenced from a
-StudySpec with codegen 1.15.0 and rebuild it against engine v1.15.0. With ABI 6,
-plugins from engine v1.14.x or earlier (ABI 5 or lower) are refused with an ABI
+StudySpec with codegen 1.16.0 and rebuild it against engine v1.16.0. With ABI 7,
+plugins from engine v1.15.x or earlier (ABI 6 or lower) are refused with an ABI
 mismatch. Plugins from older releases or development builds may load if they report
 the same ABI, but that does not establish compatibility with the target pair.
 C++ code that reads `ReportSnapshot::metrics.equity.sharpe_tv` or `sortino_tv` must use
@@ -237,7 +237,7 @@ sufficient history; there is no network fetching. Initialization validates/hashe
 then every fresh trial installs facts/bars/closes through the public C ABI with no file I/O.
 Index/CSV/setter refusal is exit 1 with `--symbol-feeds:`, before any terminal trial output.
 **`input.symbol` search dimensions are refused (D7)**; such inputs may be fixed only.
-This requires engine/codegen **>= 1.1.0** (the optional submodules target v1.15.0).
+This requires engine/codegen **>= 1.1.0** (the optional submodules target v1.16.0).
 Direct native artifact users must keep the adjacent codegen `manifest.json` when searching
 string-valued inputs. `input.source` and `input.enum` dimensions are supported; only a
 `type: "string"` input requires the manifest's explicit `"input_kind_schema": 1` marker.

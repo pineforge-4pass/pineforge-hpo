@@ -1,12 +1,12 @@
 {
   "schema": "pineforge-hpo-failure-catalog-diff/v1",
   "from": {
-    "version": "1.13.0",
-    "tag": "v1.13.0",
-    "catalogSha256": "c667dc3627cef99bfdbaf3782beb07adfd110b2bbd2f175223a878fda313a7f3"
+    "version": "1.15.0",
+    "tag": "v1.15.0",
+    "catalogSha256": "9fae09b7d86e9155c2711f94875e8650d2e6c6be8baa81a63dd478e5c030445a"
   },
   "to": {
-    "version": "1.15.0",
+    "version": "1.16.0",
     "catalogSha256": "9fae09b7d86e9155c2711f94875e8650d2e6c6be8baa81a63dd478e5c030445a"
   },
   "catalogSchema": {
@@ -15,46 +15,7 @@
   },
   "metadataChanges": [],
   "added": [],
-  "changed": [
-    {
-      "code": "hpo_study_spec_invalid",
-      "collection": "codes",
-      "fields": [
-        {
-          "path": "args.reason.values",
-          "beforePresent": true,
-          "afterPresent": true,
-          "before": [
-            "artifact_metadata",
-            "backtest",
-            "input",
-            "input_symbol",
-            "objective",
-            "overrides",
-            "pruner",
-            "sampler",
-            "search_space",
-            "study",
-            "symbol_feeds"
-          ],
-          "after": [
-            "artifact_metadata",
-            "backtest",
-            "input",
-            "input_symbol",
-            "objective",
-            "overrides",
-            "pruner",
-            "sampler",
-            "search_space",
-            "study",
-            "symbol_feeds",
-            "syminfo_override_unsupported"
-          ]
-        }
-      ]
-    }
-  ],
+  "changed": [],
   "removed": [],
   "deprecated": []
 }

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 1.16.0 (2026-12-10)
+
+- Targets engine v1.16.0 and codegen v1.16.0; engine ABI version moved from 6 to 7.
+  Modules built against the earlier ABI must be rebuilt.
+  Pins: `external/pineforge-engine` (`3c492b1139e4f709e3f23d7ad69842650038997f`)
+  and `external/pineforge-codegen-oss` (`b6561907b8481c77caa15677ed89f4e5d6c1ef51`).
+
 ## 1.15.0 (2026-12-04)
 
 - Targets engine v1.15.0 and codegen v1.15.0; engine ABI version moved from 5 to 6.
