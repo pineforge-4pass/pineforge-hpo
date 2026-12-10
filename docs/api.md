@@ -54,7 +54,8 @@ The `pineforge_hpo` package provides the control-plane API:
 - `pineforge_hpo.prepare_run(study_path, engine_root, cache_dir)` returns
   `(native_argv, artifact_json)` after the same artifact and manifest validation
   used by the CLI, without starting a native child. Optional keyword-only
-  `native`, `compiler`, and `eigen_include` select existing CLI overrides.
+  `native`, `compiler`, and `eigen_include` select existing CLI overrides;
+  `syminfo` and `session_calendar` match `run --syminfo` and `--session-calendar`.
 
 `ArtifactBuilder` exposes these keyword-only execution budgets:
 
@@ -133,7 +134,8 @@ The following native `run` flags are not StudySpec fields or Python CLI pass-thr
 | Flag | Semantics |
 | --- | --- |
 | `--seccomp` | Opt-in Linux process/exec denylist, off by default. Sets no-new-privs and installs before plugin `dlopen`, covering static initializers and later workers. Denies exec, process creation, `ptrace`, `process_vm_readv` and `process_vm_writev`; threads, files and sockets remain allowed. Unsupported platforms or failed installation refuse with `hpo_seccomp_unavailable`. Other cross-process reads (for example `/proc/<pid>/mem`) remain the outer jail's responsibility, along with filesystem, network, IPC and resource limits; see [the jailed profile](jailed-profile.md). |
-| `--syminfo FILE` | Flat or wrapped instrument JSON. Apply optional `mincontract`, `series_origin_ms`, positive finite `mintick`/`pointvalue`, and NUL-free `timezone`/`session` strings after inputs and overrides, in that order. Empty strings keep defaults; unrelated catalog keys are ignored. |
+| `--syminfo FILE` | Flat or wrapped instrument JSON. Apply optional `mincontract`, `series_origin_ms`, positive finite `mintick`/`pointvalue`, and NUL-free `timezone`/`session` strings after inputs and overrides, in that order. Empty strings keep defaults; unrelated catalog keys are ignored. The Python `run` forwards `--syminfo FILE` unread. |
+| `--session-calendar FILE` | Engine session calendar JSON (`pineforge-symbol-calendar/v1`), applied as the engine's `symbol_calendar_*` metadata keys after `series_origin_ms` and before `mintick`; rules below. The Python `run` checks and forwards `--session-calendar FILE`. |
 | `--symbol-feeds FILE` | Release-harness JSON index for fixed other-symbol reads. CSV paths are relative to the index; values are validated/hashed once and installed into each fresh trial. Also accepted by `space-info` and `warm-encode`; overrides work.json's `symbol_feeds`. String-input search requires engine/codegen >= 1.1.0 metadata; `input.symbol` dimensions are refused (D7). |
 | `--progress-fd N` | An inherited writable descriptor receives one complete, flushed JSONL object per terminal trial, serialized by one writer in increasing trial-ID order. Objects use the unchanged terminal-trial schema regardless of final retention mode. Consumers must drain a pipe concurrently. |
 | `--max-wall-seconds S` | Positive finite study wall cap, measured from native initialization. Stops new worker claims and adaptive batches at S with `stop_reason: "deadline"`; `--wall-grace-seconds` bounds the drain after the wall cap. SIGTERM/SIGINT also stop new work; without a wall cap or per-trial timeout, a hung trial has no bound. |
@@ -166,6 +168,32 @@ it as the `series_origin_ms` metadata key through `strategy_set_syminfo_metadata
 unchanged runs. Other values fail initialization (exit 1) with
 `syminfo.series_origin_ms must be a positive integer`, using failure code
 `hpo_study_spec_invalid` and arguments `{"reason":"study"}`.
+
+`--session-calendar FILE` names a session calendar in the engine's per-symbol format, as
+the engine's `scripts/symbol_calendar.py` writes it: `schema`
+`pineforge-symbol-calendar/v1`, the `symbol`, and a non-empty `sessions` list of
+`[open_ms, close_ms]` pairs in epoch milliseconds, one per trading day, oldest first. Each
+value must be a JSON integer (no fraction or exponent) below 2^53 in magnitude; a day must
+close after it opens and must not open before the previous day closes. Its days are
+TradingView's own session days for that symbol, checked against the exchange's official
+holiday calendar before use; hpo never infers trading days from gaps in bar data. The
+adapter applies the calendar through `strategy_set_syminfo_metadata` with the engine's own
+metadata keys, after `series_origin_ms` and before `mintick`: `symbol_calendar_days`, the
+number of days D, then `symbol_calendar_open:I` and `symbol_calendar_close:I` for each day
+index I from 0 through D - 1. A calendar that breaks these rules fails initialization
+(exit 1, failure code `hpo_study_spec_invalid`, arguments `{"reason":"study"}`, a message
+naming the file and the rule); an unreadable file, invalid JSON or a file above 16 MiB
+fails with `hpo_input_file_invalid`. A plugin without `strategy_set_syminfo_metadata`
+fails each trial with a `trial_error` naming `syminfo.symbol_calendar_days`.
+
+The calendar comes only from `--session-calendar`. Without it, `symbol_calendar_` keys in
+a `--syminfo` file are ignored like the other unrelated catalog keys, so those runs are
+unchanged. With it, a `--syminfo` file that already holds `symbol_calendar_` keys is
+refused before any trial (exit 1, failure code `hpo_cli_usage`). The Python
+`pineforge-hpo run` forwards `--syminfo FILE` unread and `--session-calendar FILE` after
+checking the calendar rules and that refusal, before the artifact build; it also refuses
+a calendar whose `symbol` differs from a non-empty `tickerid` in `--syminfo`. Without
+either option, the native argv is unchanged.
 
 Each trial's `backtest` object additionally contains
 `magnifier_sample_ticks_total`, copied from the detached report or zero when

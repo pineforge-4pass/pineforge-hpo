@@ -983,6 +983,18 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t* bars, int bar_co
                     --tick-table "${tick_case}" $<TARGET_FILE:pineforge-hpo-native>
                     $<TARGET_FILE:${tick_plugin}> "${CMAKE_CURRENT_BINARY_DIR}/tick-${tick_case}")
         endforeach()
+        foreach(calendar_case forwarded passthrough conflict legacy bad_schema no_sessions
+                              not_integer reversed_day overlap)
+            set(calendar_plugin pineforge_hpo_fake_strategy)
+            if(calendar_case STREQUAL "legacy")
+                set(calendar_plugin pineforge_hpo_fake_strategy_no_metadata)
+            endif()
+            add_test(NAME pineforge_hpo_session_calendar_${calendar_case}
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_native_cli.py"
+                    --session-calendar "${calendar_case}" $<TARGET_FILE:pineforge-hpo-native>
+                    $<TARGET_FILE:${calendar_plugin}>
+                    "${CMAKE_CURRENT_BINARY_DIR}/session-calendar-${calendar_case}")
+        endforeach()
         foreach(override_case warn strict)
             add_test(NAME pineforge_hpo_syminfo_override_${override_case}
                 COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_native_cli.py"

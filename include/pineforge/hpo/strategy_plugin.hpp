@@ -11,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace pineforge {
@@ -70,6 +71,13 @@ struct SymbolInfo {
     std::optional<std::int64_t> series_origin_ms = std::nullopt;
     /// Optional price bands from `syminfo.variable_tick_size`; null uses the ordinary tick.
     std::shared_ptr<const PriceTickTable> variable_tick_size = nullptr;
+    /// Trading days of the symbol's session calendar, oldest first: one pair of open and
+    /// close epoch milliseconds per day, each below 2^53 in magnitude. A day closes after it
+    /// opens and opens no earlier than the previous day closes. Applied as the metadata key
+    /// `symbol_calendar_days` (the day count), then per day the keys `symbol_calendar_open:`
+    /// and `symbol_calendar_close:` suffixed with the zero-based day index; empty means
+    /// nothing is applied.
+    std::vector<std::pair<std::int64_t, std::int64_t>> session_calendar;
 };
 
 /// @brief RAII wrapper around one compiled PineForge strategy plugin.
@@ -126,12 +134,12 @@ public:
     void set_chart_timezone(pf_strategy_t strategy, const std::string& timezone) const;
 
     /// Applies the lot grid (metadata keys `qty_step`, then `mincontract`) first, then the
-    /// metadata key `series_origin_ms`, mintick, pointvalue, exchange timezone, session,
-    /// and finally the variable tick table when present.
+    /// metadata key `series_origin_ms`, the session calendar metadata keys, mintick,
+    /// pointvalue, exchange timezone, session, and finally the variable tick table when present.
     /// @throws std::runtime_error when a requested optional setter is unavailable or the
     ///         plugin refuses a tick table.
     /// @throws std::invalid_argument for a null handle, non-positive numbers, an origin at or
-    ///         above 2^53, or embedded NUL.
+    ///         above 2^53, a session calendar day out of range or out of order, or embedded NUL.
     void set_symbol_info(pf_strategy_t strategy, const SymbolInfo& info) const;
 
     /// Installs fixed other-symbol facts and bars into a fresh strategy handle.

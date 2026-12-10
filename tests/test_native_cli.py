@@ -792,6 +792,117 @@ def tick_table_case(case: str, native: str, plugin: str, output: str) -> None:
     print(f"PASS {label}: {code}")
 
 
+def session_calendar_case(case: str, native: str, plugin: str, output: str) -> None:
+    from test_jailed_profile_e2e import checked_path
+
+    native_path, library, csv, symbol = symbol_info_fixture(native, plugin, output)
+    calendar = checked_path(symbol.parent / "calendar.json")
+    days = [[1893594600000, 1893618000000], [1893681000000, 1893691800000]]
+    day_keys: dict[str, object] = {"symbol_calendar_days": len(days)}
+    for index, (open_ms, close_ms) in enumerate(days):
+        day_keys[f"symbol_calendar_open:{index}"] = open_ms
+        day_keys[f"symbol_calendar_close:{index}"] = close_ms
+    day_calls = "".join(f"{key} " for key in day_keys)
+
+    def sessions(listed):
+        return {"schema": "pineforge-symbol-calendar/v1", "symbol": "TESTX:ALPHA1",
+                "source": "test fixture", "sessions": listed}
+
+    def run(facts, document, *extra):
+        options = []
+        if facts is not None:
+            symbol.write_text(json.dumps({"syminfo": facts}), encoding="utf-8")
+            options += ["--syminfo", str(symbol)]
+        if document is not None:
+            calendar.write_text(json.dumps(document), encoding="utf-8")
+            options += ["--session-calendar", str(calendar)]
+        process = invoke(native_path, library, csv, *options, *extra)
+        try:
+            return process, json.loads(process.stdout)
+        except json.JSONDecodeError as error:
+            raise RuntimeError(
+                f"NOT COMPARED {case}: expected result JSON, got {process.stdout!r} "
+                f"(exit {process.returncode}: {process.stderr})"
+            ) from error
+
+    def ok_trial(label, facts, document, expected):
+        process, doc = run(facts, document, "--fixed-input", "ExpectedSymbolCalls", expected)
+        trials = doc.get("trials", [])
+        require(process.returncode == 0 and len(trials) == 1 and trials[0]["status"] == "ok",
+                f"FAIL {label}: expected symbol calls {expected!r}, got exit "
+                f"{process.returncode}: {trials} {process.stderr}")
+        print(f"PASS {label}: {expected}")
+
+    if case == "forwarded":
+        # The days follow series_origin_ms and precede mintick, one key per call; without
+        # --syminfo they are the only symbol calls.
+        ok_trial("C1", {"series_origin_ms": 1893456000000, "mintick": 0.25}, sessions(days),
+                 "series_origin_ms " + day_calls + "mintick ")
+        ok_trial("C1 calendar only", None, sessions(days), day_calls)
+        return
+
+    if case == "passthrough":
+        # Without --session-calendar the symbol_calendar_ keys of a --syminfo file are not
+        # read, as before: whole days, a stray key and a malformed day count alike.
+        known = {"series_origin_ms": 1893456000000, "mintick": 0.25}
+        for label, keys in (("whole days and a stray key",
+                             {**day_keys, "symbol_calendar_note": "stray"}),
+                            ("malformed day count", {"symbol_calendar_days": "two"})):
+            ok_trial(f"C4 {label}", {**known, **keys}, None, "series_origin_ms mintick ")
+        return
+
+    if case == "conflict":
+        message = (f"--session-calendar cannot be combined with --syminfo {symbol}, "
+                   "which already holds symbol_calendar_ keys")
+        process, doc = run({"mintick": 0.25, "symbol_calendar_days": 0}, sessions(days))
+        failure = doc.get("failure", {})
+        require(process.returncode == 1 and doc.get("ok") is False and "trials" not in doc
+                and failure.get("code") == "hpo_cli_usage" and failure.get("args") == {}
+                and process.stderr.count(message) == 1,
+                f"FAIL C5: expected hpo_cli_usage ({message}), got exit "
+                f"{process.returncode}, {failure}: {process.stderr}")
+        print(f"PASS C5: hpo_cli_usage ({message})")
+        return
+
+    if case == "legacy":
+        process, doc = run({"mintick": 0.25}, sessions(days))
+        trials = doc.get("trials", [])
+        require(len(trials) == 1, f"NOT COMPARED {case}: expected one trial, got {doc}")
+        trial = trials[0]
+        error = trial.get("error", "")
+        require(process.returncode == 2 and trial["status"] == "trial_error"
+                and trial.get("failure_code") == "hpo_plugin_invalid"
+                and trial.get("failure_args") == {"reason": "setter_missing"}
+                and "symbol_calendar_days" in error and "strategy_set_syminfo_metadata" in error,
+                f"FAIL C2: expected hpo_plugin_invalid setter_missing, got exit "
+                f"{process.returncode}: {trial}")
+        print("PASS C2: hpo_plugin_invalid setter_missing")
+        return
+
+    invalid = {
+        "bad_schema": ({**sessions(days), "schema": "pineforge-symbol-calendar/v0"},
+                       "must have schema pineforge-symbol-calendar/v1"),
+        "no_sessions": (sessions([]), "must list its sessions as [open_ms, close_ms] pairs"),
+        "not_integer": (sessions([days[0], [days[1][0] + 0.5, days[1][1]]]),
+                        "sessions[1] must hold two integers below 2^53"),
+        "reversed_day": (sessions([days[0][::-1], days[1]]),
+                         "sessions[0] must close after it opens"),
+        "overlap": (sessions([days[0], [days[0][1] - 1, days[1][1]]]),
+                    "sessions[1] opens before the previous day closes"),
+    }
+    require(case in invalid, f"unknown session calendar case {case}")
+    document, why = invalid[case]
+    message = f"session calendar {calendar} {why}"
+    process, doc = run(None, document)
+    failure = doc.get("failure", {})
+    require(process.returncode == 1 and doc.get("ok") is False and "trials" not in doc
+            and failure.get("code") == "hpo_study_spec_invalid"
+            and failure.get("args") == {"reason": "study"} and message in process.stderr,
+            f"FAIL C3 {case}: expected hpo_study_spec_invalid ({message}), got exit "
+            f"{process.returncode}, {failure}: {process.stderr}")
+    print(f"PASS C3 {case}: hpo_study_spec_invalid ({message})")
+
+
 def syminfo_override_case(case: str, native: str, plugin: str, output: str) -> None:
     from test_jailed_profile_e2e import checked_path
 
@@ -1007,6 +1118,9 @@ def main() -> int:
         return 0
     if sys.argv[1:2] == ["--tick-table"]:
         tick_table_case(*sys.argv[2:])
+        return 0
+    if sys.argv[1:2] == ["--session-calendar"]:
+        session_calendar_case(*sys.argv[2:])
         return 0
     native = Path(sys.argv[1]).resolve()
     plugin = Path(sys.argv[2]).resolve()

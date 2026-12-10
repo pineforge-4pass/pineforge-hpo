@@ -1508,6 +1508,66 @@ void test_series_origin_metadata(const std::filesystem::path& plugin_path) {
     require(counters.lifetime_violations() == 0, "series-origin trials broke teardown ordering");
 }
 
+void test_session_calendar_metadata(const std::filesystem::path& plugin_path) {
+    using Days = std::vector<std::pair<std::int64_t, std::int64_t>>;
+    auto plugin = std::make_shared<const StrategyPlugin>(plugin_path);
+    FakeCounters counters(plugin_path);
+    // Invented days; the second closes early. The fake rejects metadata after mintick.
+    pineforge::hpo::SymbolInfo info;
+    info.series_origin_ms = 1893456000000;
+    info.session_calendar = {{1893594600000, 1893618000000}, {1893681000000, 1893691800000}};
+    info.mintick = 0.5;
+    counters.reset_metadata();
+    TrialExecutor declared(plugin, test_dataset(), lot_grid_configuration(info));
+    const auto result = declared.execute({{"Length", "14"}});
+    require(result.succeeded(), "session-calendar trial failed: " + result.error);
+    require(counters.metadata() ==
+                std::vector<std::string>{"series_origin_ms=1893456000000",
+                                         "symbol_calendar_days=2",
+                                         "symbol_calendar_open:0=1893594600000",
+                                         "symbol_calendar_close:0=1893618000000",
+                                         "symbol_calendar_open:1=1893681000000",
+                                         "symbol_calendar_close:1=1893691800000"},
+            "session calendar days did not follow series_origin_ms with their exact values");
+
+    // A day may open at the previous close, and days before 1970 are negative.
+    pineforge::hpo::SymbolInfo edges;
+    edges.session_calendar = {{-86400000, 0}, {0, 86400000}};
+    counters.reset_metadata();
+    TrialExecutor adjacent(plugin, test_dataset(), lot_grid_configuration(edges));
+    const auto touching = adjacent.execute({{"Length", "14"}});
+    require(touching.succeeded(), "adjacent session days were refused: " + touching.error);
+    require(counters.metadata() == std::vector<std::string>{"symbol_calendar_days=2",
+                                                            "symbol_calendar_open:0=-86400000",
+                                                            "symbol_calendar_close:0=0",
+                                                            "symbol_calendar_open:1=0",
+                                                            "symbol_calendar_close:1=86400000"},
+            "adjacent session days were not forwarded with their exact values");
+
+    const std::array<std::pair<Days, std::string>, 4> invalid_calendars{{
+        {{{-9007199254740992, 0}},
+         "syminfo.symbol_calendar_open:0 must be an integer below 2^53 in magnitude"},
+        {{{0, 9007199254740992}},
+         "syminfo.symbol_calendar_close:0 must be an integer below 2^53 in magnitude"},
+        {{{1893618000000, 1893618000000}},
+         "syminfo.symbol_calendar_close:0 must be after syminfo.symbol_calendar_open:0"},
+        {{{1893594600000, 1893618000000}, {1893617999999, 1893691800000}},
+         "syminfo.symbol_calendar_open:1 must not be before syminfo.symbol_calendar_close:0"},
+    }};
+    for (const auto& calendar : invalid_calendars) {
+        pineforge::hpo::SymbolInfo invalid = info;
+        invalid.session_calendar = calendar.first;
+        counters.reset_metadata();
+        TrialExecutor rejected(plugin, test_dataset(), lot_grid_configuration(invalid));
+        require_throws_containing([&] { (void)rejected.execute({{"Length", "14"}}); },
+                                  calendar.second, "an invalid session calendar was accepted");
+        require(counters.metadata().empty(), "an invalid session calendar reached the plugin");
+    }
+    require(counters.active_handles() == 0, "session-calendar trials leaked a strategy handle");
+    require(counters.lifetime_violations() == 0,
+            "session-calendar trials broke teardown ordering");
+}
+
 void test_optional_failure_symbols(const std::filesystem::path& legacy_path,
                                    const std::filesystem::path& coded_path,
                                    const std::filesystem::path& status_path) {
@@ -1777,6 +1837,7 @@ int main(int argc, char** argv) {
         test_return_blocks_snapshot(argv[1]);
         test_lot_grid_metadata(argv[1]);
         test_series_origin_metadata(argv[1]);
+        test_session_calendar_metadata(argv[1]);
         test_missing_timezone_symbol(argv[2]);
         test_missing_metadata_symbol(argv[3]);
         test_optional_failure_symbols(argv[1], argv[4], argv[5]);

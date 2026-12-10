@@ -542,6 +542,33 @@ void StrategyPlugin::set_symbol_info(pf_strategy_t strategy, const SymbolInfo& i
             "hpo_study_spec_invalid", {{"reason", "study"}},
             "syminfo.series_origin_ms must be a positive integer");
     }
+    const auto& calendar = info.session_calendar;
+    if (!calendar.empty()) {
+        const auto invalid = [](const std::string& why) {
+            return TypedHpoError<std::invalid_argument>(
+                "hpo_study_spec_invalid", {{"reason", "study"}}, "syminfo." + why);
+        };
+        const auto key = [](const char* side, std::size_t day) {
+            return std::string("symbol_calendar_") + side + ':' + std::to_string(day);
+        };
+        // The engine reads at most nine index digits; doubles hold integers below 2^53 exactly.
+        constexpr std::int64_t limit = std::int64_t{1} << 53;
+        if (calendar.size() > 999999999)
+            throw invalid("symbol_calendar_days must be a positive integer below 1000000000");
+        for (std::size_t day = 0; day < calendar.size(); ++day) {
+            const auto open = calendar[day].first;
+            const auto close = calendar[day].second;
+            if (open <= -limit || open >= limit)
+                throw invalid(key("open", day) + " must be an integer below 2^53 in magnitude");
+            if (close <= -limit || close >= limit)
+                throw invalid(key("close", day) + " must be an integer below 2^53 in magnitude");
+            if (close <= open)
+                throw invalid(key("close", day) + " must be after syminfo." + key("open", day));
+            if (day > 0 && open < calendar[day - 1].second)
+                throw invalid(key("open", day) + " must not be before syminfo." +
+                              key("close", day - 1));
+        }
+    }
     reject_embedded_null(info.timezone, "symbol timezone");
     reject_embedded_null(info.session, "symbol session");
     if (info.mincontract && !strategy_set_syminfo_metadata_) {
@@ -555,6 +582,12 @@ void StrategyPlugin::set_symbol_info(pf_strategy_t strategy, const SymbolInfo& i
             "hpo_plugin_invalid", {{"reason", "setter_missing"}},
             "strategy plugin does not support requested symbol info: syminfo.series_origin_ms "
             "needs strategy_set_syminfo_metadata");
+    }
+    if (!calendar.empty() && !strategy_set_syminfo_metadata_) {
+        throw TypedHpoError<std::runtime_error>(
+            "hpo_plugin_invalid", {{"reason", "setter_missing"}},
+            "strategy plugin does not support requested symbol info: "
+            "syminfo.symbol_calendar_days needs strategy_set_syminfo_metadata");
     }
     if ((info.mintick && !strategy_set_syminfo_mintick_) ||
         (info.pointvalue && !strategy_set_syminfo_pointvalue_) ||
@@ -576,6 +609,17 @@ void StrategyPlugin::set_symbol_info(pf_strategy_t strategy, const SymbolInfo& i
     if (info.series_origin_ms) {
         strategy_set_syminfo_metadata_(strategy, "series_origin_ms",
                                       static_cast<double>(*info.series_origin_ms));
+    }
+    if (!calendar.empty()) {
+        strategy_set_syminfo_metadata_(strategy, "symbol_calendar_days",
+                                      static_cast<double>(calendar.size()));
+        for (std::size_t day = 0; day < calendar.size(); ++day) {
+            const auto index = std::to_string(day);
+            strategy_set_syminfo_metadata_(strategy, ("symbol_calendar_open:" + index).c_str(),
+                                          static_cast<double>(calendar[day].first));
+            strategy_set_syminfo_metadata_(strategy, ("symbol_calendar_close:" + index).c_str(),
+                                          static_cast<double>(calendar[day].second));
+        }
     }
     if (info.mintick)
         strategy_set_syminfo_mintick_(strategy, *info.mintick);
