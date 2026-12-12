@@ -33,7 +33,7 @@ struct EngineVersion {
 
 /// Parses and cross-checks embedded metadata without loading a plugin or consulting build headers.
 ///
-/// Requires stable engine 1.x at least 1.6.2. Parses `X.Y.Z[-rc.N][-D-gSHA][-dirty]`;
+/// Requires a stable engine version of 1.6.2 or later. Parses `X.Y.Z[-rc.N][-D-gSHA][-dirty]`;
 /// dirty suffixes are admitted with or without git distance, but release candidates are refused.
 /// A supplied manifest version must match the full embedded string exactly.
 /// Missing, malformed, unsupported and mismatched identities raise

@@ -14,6 +14,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -144,10 +145,10 @@ EngineVersion validate_selected_engine_version(
         version.patch != static_cast<std::uint32_t>(numbers->patch))
         selected_unavailable("engine_version_invalid",
                              "pf_version_get disagrees with pf_version_string");
-    if (version.major != 1 || version.minor < 6 ||
-        (version.minor == 6 && version.patch < 2) || match[4].matched)
+    if (std::tie(version.major, version.minor, version.patch) < std::tuple{1u, 6u, 2u} ||
+        match[4].matched)
         selected_unavailable("engine_revision",
-                             "selected execution requires stable engine 1.x >= 1.6.2: " + *full);
+                             "selected execution requires stable engine >= 1.6.2: " + *full);
     if (expected_manifest_version && *expected_manifest_version != *full)
         selected_unavailable("engine_identity",
                              "embedded engine version differs from the expected manifest version");

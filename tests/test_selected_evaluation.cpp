@@ -609,9 +609,11 @@ void test_version_parser() {
              {{1, 6, 2, ""}, "1.6.2"}, {{1, 6, 12, ""}, "1.6.12"}, {{1, 7, 0, ""}, "1.7.0"},
              {{1, 10, 0, ""}, "1.10.0"}, {{1, 6, 2, ""}, "1.6.2-dirty"},
              {{1, 7, 0, ""}, "1.7.0-dirty"}, {{1, 7, 0, "abc"}, "1.7.0-2-gabc"},
-             {{1, 7, 0, "abc"}, "1.7.0-2-gabc-dirty"}}) {
+             {{1, 7, 0, "abc"}, "1.7.0-2-gabc-dirty"}, {{1, 16, 0, ""}, "1.16.0"},
+             {{2, 0, 0, ""}, "2.0.0"}, {{3, 0, 0, ""}, "3.0.0"}}) {
         const auto result = validate_selected_engine_version(row.first, row.second, row.second);
-        require(result.major == 1 && result.minor == static_cast<std::uint32_t>(row.first.minor) &&
+        require(result.major == static_cast<std::uint32_t>(row.first.major) &&
+                    result.minor == static_cast<std::uint32_t>(row.first.minor) &&
                     result.patch == static_cast<std::uint32_t>(row.first.patch) &&
                     result.full == row.second && result.commit_sha == row.first.commit_sha,
                 "accepted version was not parsed numerically");
@@ -620,6 +622,7 @@ void test_version_parser() {
         expect_failure([&] { (void)validate_selected_engine_version(numbers, full); },
                        "hpo_walkforward_unavailable", reason);
     };
+    refused({0, 99, 99, ""}, "0.99.99", "engine_revision");
     refused({1, 6, 1, ""}, "1.6.1", "engine_revision");
     refused({1, 6, 1, ""}, "1.6.1-dirty", "engine_revision");
     refused({1, 5, 999, ""}, "1.5.999", "engine_revision");
@@ -629,7 +632,7 @@ void test_version_parser() {
     refused({1, 7, 0, ""}, "1.7.0-rc.1-dirty", "engine_revision");
     refused({1, 7, 0, ""}, "1.7.0-rc.1-2-gabc", "engine_revision");
     refused({1, 7, 0, ""}, "1.7.0-rc.1-2-gabc-dirty", "engine_revision");
-    refused({2, 0, 0, ""}, "2.0.0", "engine_revision");
+    refused({2, 0, 0, ""}, "2.0.0-rc.1", "engine_revision");
     refused({1, 7, 1, ""}, "1.7.0", "engine_version_invalid");
     refused({-1, 7, 0, ""}, "1.7.0", "engine_version_invalid");
     for (const char* text : {"", "v1.7.0", "1.07.0", "1.7", "1.7.0extra", "1.7.0-rc.",
@@ -638,6 +641,9 @@ void test_version_parser() {
         refused({1, 7, 0, ""}, text, "engine_version_invalid");
     expect_failure([] {
         (void)validate_selected_engine_version(pf_version_t{1, 7, 0, ""}, "1.7.0", "1.6.2");
+    }, "hpo_walkforward_unavailable", "engine_identity");
+    expect_failure([] {
+        (void)validate_selected_engine_version(pf_version_t{2, 0, 0, ""}, "2.0.0", "1.16.0");
     }, "hpo_walkforward_unavailable", "engine_identity");
     expect_failure([] {
         (void)validate_selected_engine_version(
