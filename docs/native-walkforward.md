@@ -156,7 +156,7 @@ execution and native count/trade parity remain separate gates.
 exports. Ordinary execution requires none of them. Selected execution refuses the first missing
 export in protocol order and lists all missing exports in its diagnostic, then checks both wire
 versions are 1. It next reads `pf_version_get` and `pf_version_string` from the loaded plugin:
-numeric components must agree, the runtime must be stable engine 1.x at least 1.6.2, and any
+numeric components must agree, the engine version must be stable and at least 1.6.2, and any
 supplied expected manifest version must exactly match the full embedded version. Release
 candidates are refused, including dirty release candidates. Git-describe versions use
 `X.Y.Z[-rc.N][-D-gSHA][-dirty]`: dirty trees are admitted with or without a distance/SHA suffix,

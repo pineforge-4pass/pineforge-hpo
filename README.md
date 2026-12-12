@@ -78,7 +78,7 @@ but equal `PF_ABI_VERSION` values do not guarantee a compatible C++ source layou
 same behavior. An enum input's categorical choice is accepted in either form a StudySpec
 may carry: the manifest tag (for example `Side.long`) or the member's ordinal, so a study
 written for either form runs against a codegen 1.4.0 or later artifact. The optional
-`transpile` extra requires `pineforge-codegen` >= 1.1.0 and < 2, so install the release
+`transpile` extra requires `pineforge-codegen` >= 1.1.0 and < 3, so install the release
 that matches your engine (`pineforge-codegen==1.16.0` for the release pair). The native adapter
 reads the equity statistics by their engine 1.0 names, so it needs engine headers >= 1.1.0
 (including the checked-settings API). Regenerate a precompiled plugin referenced from a

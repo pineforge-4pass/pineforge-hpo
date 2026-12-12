@@ -13,6 +13,7 @@
   unchanged, including `--syminfo` files that hold `symbol_calendar_` keys. Giving
   `--session-calendar` beside such a file is refused before any trial (exit 1,
   `hpo_cli_usage`).
+- Selected windows accept stable engines from 1.6.2 on; the `transpile` extra allows codegen 2.x.
 
 ## 1.16.0 (2026-12-10)
 

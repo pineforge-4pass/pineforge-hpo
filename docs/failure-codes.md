@@ -195,7 +195,7 @@ and every other refusal is `hpo_invariant`:
 | `selected_window_contract`, `execution_observer_contract` | The plugin refused the selected-window or observer setter with status -2 (unsupported contract). |
 | `engine_version_missing` | The plugin lacks `pf_version_get` or `pf_version_string`, or the string is null. |
 | `engine_version_invalid` | The embedded version string is malformed (grammar `X.Y.Z[-rc.N][-D-gSHA][-dirty]`) or disagrees numerically with `pf_version_get`. |
-| `engine_revision` | The embedded engine is not a stable 1.x release at least 1.6.2 (any release candidate is refused, dirty or not). |
+| `engine_revision` | The embedded engine is older than 1.6.2 or is a release candidate (dirty or not). |
 | `engine_identity` | The full embedded version string differs from the expected manifest version. |
 
 The Python checks do not load the helper. Diagnostics name affected fields or files;
