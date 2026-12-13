@@ -10,6 +10,7 @@ from importlib import metadata
 from pathlib import Path
 import re
 import subprocess
+import tomllib
 import unittest
 
 
@@ -221,6 +222,24 @@ class RepositoryReleasePinTests(unittest.TestCase):
         self.assertEqual(
             errors["README.md pin sentence"], "expected one pin sentence, found 0"
         )
+
+    def test_pypi_readme_documents_transpile_requirement(self):
+        with (ROOT / "pyproject.toml").open("rb") as config:
+            project = tomllib.load(config)["project"]
+        (requirement,) = project["optional-dependencies"]["transpile"]
+        description = (ROOT / project["readme"]).read_text(encoding="utf-8")
+        self.assertIn(f"`{requirement}`", description)
+
+    def test_setup_instructions_do_not_duplicate_release_pins(self):
+        # Catch stale pins after a bump too, without matching minimum versions.
+        pin = re.compile(
+            r"\b(?:pineforge-codegen==|with codegen\s+v?|"
+            rf"(?:submodules|pins)\s+target\s+v){VERSION_PATTERN.pattern}"
+        )
+        for path in ("README.md", "PYPI_README.md", "docs/study-spec.md"):
+            with self.subTest(document=path):
+                text = (ROOT / path).read_text(encoding="utf-8")
+                self.assertEqual([match[0] for match in pin.finditer(text)], [])
 
 
 class ReleasePinTests(RepositoryReleasePinTests):
