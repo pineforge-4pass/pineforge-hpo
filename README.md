@@ -79,10 +79,10 @@ same behavior. An enum input's categorical choice is accepted in either form a S
 may carry: the manifest tag (for example `Side.long`) or the member's ordinal, so a study
 written for either form runs against a codegen 1.4.0 or later artifact. The optional
 `transpile` extra requires `pineforge-codegen` >= 1.1.0 and < 3, so install the release
-that matches your engine (`pineforge-codegen==1.16.0` for the release pair). The native adapter
-reads the equity statistics by their engine 1.0 names, so it needs engine headers >= 1.1.0
-(including the checked-settings API). Regenerate a precompiled plugin referenced from a
-StudySpec with codegen 1.16.0 and rebuild it against engine v1.16.0. With ABI 7,
+that matches your engine. The native adapter reads equity statistics by their engine
+1.0 names, so it needs engine headers >= 1.1.0 (including the checked-settings API).
+If your StudySpec references a precompiled plugin, regenerate it with the pinned
+codegen and rebuild it against the pinned engine. With ABI 7,
 plugins from engine v1.15.x or earlier (ABI 6 or lower) are refused with an ABI
 mismatch. Plugins from older releases or development builds may load if they report
 the same ABI, but that does not establish compatibility with the target pair.
@@ -238,7 +238,7 @@ sufficient history; there is no network fetching. Initialization validates/hashe
 then every fresh trial installs facts/bars/closes through the public C ABI with no file I/O.
 Index/CSV/setter refusal is exit 1 with `--symbol-feeds:`, before any terminal trial output.
 **`input.symbol` search dimensions are refused (D7)**; such inputs may be fixed only.
-This requires engine/codegen **>= 1.1.0** (the optional submodules target v1.16.0).
+This requires engine/codegen **>= 1.1.0**. The pinned submodules meet this requirement.
 Direct native artifact users must keep the adjacent codegen `manifest.json` when searching
 string-valued inputs. `input.source` and `input.enum` dimensions are supported; only a
 `type: "string"` input requires the manifest's explicit `"input_kind_schema": 1` marker.
