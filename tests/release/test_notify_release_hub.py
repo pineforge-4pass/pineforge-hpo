@@ -10,6 +10,7 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -403,6 +404,58 @@ class WorkflowWiringTests(unittest.TestCase):
         self.workflow = yaml.load(
             (ROOT / ".github/workflows/release.yml").read_text(), Loader=yaml.BaseLoader
         )
+
+    def test_publish_downloads_and_verifies_staged_packages_without_building(self):
+        steps = self.workflow["jobs"]["package"]["steps"]
+        commands = "\n".join(step.get("run", "") for step in steps)
+        self.assertNotRegex(commands, r"-m\s+build\b|\bpip\s+wheel\b")
+        download = commands.index("gh release download")
+        verify = commands.index("sha256sum")
+        upload = commands.index("uploads.github.com")
+        self.assertIn("hpo-stage-$commit", commands[:verify])
+        self.assertIn("--dir staged", commands[download:verify])
+        self.assertLess(download, verify)
+        self.assertLess(verify, upload)
+        self.assertIn('Path("dist").iterdir()', commands[verify:upload])
+
+    def test_only_complete_verified_packages_reach_the_upload_directory(self):
+        steps = self.workflow["jobs"]["package"]["steps"]
+        checks = [step for step in steps if "sha256sum" in step.get("run", "")]
+        self.assertEqual(len(checks), 1)
+        self.assertEqual(checks[0]["shell"], "bash")
+        wheel = "pineforge_hpo-1.6.0-py3-none-any.whl"
+        sdist = "pineforge_hpo-1.6.0.tar.gz"
+        packages = {wheel: b"staged wheel", sdist: b"staged sdist"}
+        sums = [f"{hashlib.sha256(b).hexdigest()}  {n}\n" for n, b in packages.items()]
+        for fault in (None, wheel, sdist, "SHA256SUMS", "truncated", "changed"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "VERSION").write_text("1.6.0\n")
+                staged = root / "staged"
+                staged.mkdir()
+                for name, payload in packages.items():
+                    if name != fault:
+                        (staged / name).write_bytes(payload)
+                if fault != "SHA256SUMS":
+                    manifest = sums[:1] if fault == "truncated" else sums
+                    (staged / "SHA256SUMS").write_text("".join(manifest))
+                if fault == "changed":
+                    (staged / sdist).write_bytes(b"other bytes")
+                result = subprocess.run(
+                    ["bash", "-eo", "pipefail", "-c", checks[0]["run"]],
+                    cwd=root,
+                    capture_output=True,
+                    text=True,
+                )
+                dist = root / "dist"
+                if fault:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(dist.exists())
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(
+                        {p.name: p.read_bytes() for p in dist.iterdir()}, packages
+                    )
 
     def test_release_and_replay_use_one_notifier_after_the_correct_prerequisite(self):
         self.assertEqual(self.workflow["on"]["release"]["types"], ["published"])
