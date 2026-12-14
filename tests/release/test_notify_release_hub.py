@@ -457,6 +457,41 @@ class WorkflowWiringTests(unittest.TestCase):
                         {p.name: p.read_bytes() for p in dist.iterdir()}, packages
                     )
 
+    def test_manual_stage_uses_release_toolchain_and_requested_commit(self):
+        path = ROOT / ".github/workflows/stage.yml"
+        self.assertTrue(path.is_file())
+        stage = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
+        self.assertEqual(set(stage["on"]), {"workflow_dispatch"})
+        inputs = stage["on"]["workflow_dispatch"]["inputs"]
+        self.assertEqual(set(inputs), {"commit"})
+        self.assertEqual(inputs["commit"]["required"], "true")
+        self.assertEqual(inputs["commit"]["type"], "string")
+        self.assertEqual(stage["permissions"], {"contents": "read"})
+        self.assertIn("${{ inputs.commit }}", stage["concurrency"]["group"])
+        self.assertEqual(stage["concurrency"]["cancel-in-progress"], "false")
+
+        package = self.workflow["jobs"]["package"]
+        (job,) = stage["jobs"].values()
+        self.assertEqual(job["runs-on"], package["runs-on"])
+        self.assertEqual(job["timeout-minutes"], package["timeout-minutes"])
+        self.assertEqual(job["permissions"], {"contents": "write"})
+        tools = {
+            step["uses"].partition("@")[0]: step
+            for step in package["steps"]
+            if "uses" in step
+        }
+        checkout, python, run = job["steps"]
+        self.assertEqual(checkout["uses"], tools["actions/checkout"]["uses"])
+        self.assertEqual(checkout["with"]["fetch-depth"], "0")
+        setup = tools["actions/setup-python"]
+        self.assertEqual(python["uses"], setup["uses"])
+        self.assertEqual(
+            python["with"]["python-version"], setup["with"]["python-version"]
+        )
+        self.assertEqual(run["env"]["COMMIT"], "${{ inputs.commit }}")
+        self.assertEqual(run["env"]["GH_TOKEN"], "${{ github.token }}")
+        self.assertEqual(run["run"], 'bash scripts/stage_release.sh "$COMMIT"')
+
     def test_release_and_replay_use_one_notifier_after_the_correct_prerequisite(self):
         self.assertEqual(self.workflow["on"]["release"]["types"], ["published"])
         self.assertEqual(
