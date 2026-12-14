@@ -1,0 +1,39 @@
+name: Stage release assets
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: 'Full commit SHA to stage before creating the release tag'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stage-release-assets-${{ inputs.commit }}
+  cancel-in-progress: false
+
+jobs:
+  stage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Check out full history and release tags
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.14'
+
+      - name: Stage wheel and sdist on a draft prerelease
+        env:
+          COMMIT: ${{ inputs.commit }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/stage_release.sh "$COMMIT"
