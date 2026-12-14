@@ -51,10 +51,45 @@ jobs:
           python scripts/gen_catalog_diff.py --release-version "${RELEASE_TAG#v}"
           python scripts/gen_catalog_diff.py --check --release-version "${RELEASE_TAG#v}"
 
-      - name: Build Python package and catalog assets
+      - name: Download staged distributions for the tagged commit
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          python -m pip install build
-          python -m build
+          commit=$(git rev-parse HEAD)
+          stage="hpo-stage-$commit"
+          if ! target=$(gh release view "$stage" --json isDraft,isPrerelease,targetCommitish \
+            --jq 'select(.isDraft and .isPrerelease) | .targetCommitish'); then
+            echo "::error::NOT COMPARED: expected $stage, got no readable release"
+            exit 1
+          fi
+          if [[ "$target" != "$commit" ]]; then
+            echo "::error::NOT COMPARED: expected draft prerelease for $commit, got ${target:-none}"
+            exit 1
+          fi
+          if ! gh release download "$stage" --dir staged; then
+            echo "::error::NOT COMPARED: expected assets from $stage, download failed"
+            exit 1
+          fi
+
+      - name: Verify staged wheel and sdist before upload
+        shell: bash
+        run: |
+          version=$(<VERSION)
+          cd staged
+          packages=("pineforge_hpo-$version-py3-none-any.whl" "pineforge_hpo-$version.tar.gz")
+          for file in "${packages[@]}" SHA256SUMS; do
+            if [[ ! -s "$file" ]]; then
+              echo "::error::NOT COMPARED: expected nonempty $file, got missing or empty file"
+              exit 1
+            fi
+          done
+          # Recompute both rows: a truncated manifest must not leave a package unchecked.
+          sha256sum "${packages[@]}" | diff -u SHA256SUMS -
+          mkdir ../dist
+          cp "${packages[@]}" ../dist/
+
+      - name: Check release catalog assets
+        run: |
           cp python/pineforge_hpo/hpo_failure_codes*.json dist/
           python - <<'PY'
           import json
