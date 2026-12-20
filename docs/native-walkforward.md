@@ -28,8 +28,9 @@ and the actual snapshot path for runtime provenance.
 `window_plan_changed` is safe to retry. A `noexec` run directory fails `dlopen` with
 `reason:window_plan_load`.
 
-The helper binds `pf_selected_plan_version` and `pf_plan_selected_primary_v1`, requires version 1,
-and executes the frozen `selected-plan-utc-six-hours/v1` self-test once before returning. Every
+The helper binds `pf_selected_plan_version` and `pf_plan_selected_primary_v1` using the
+export names from the planner header. It requires planner version 1 and executes the
+frozen `selected-plan-utc-six-hours/v1` self-test once before returning. Every
 expected field is a literal from the engine v1.7.0 fixture; the loader does not obtain expected
 values from the helper or a manifest. A later engine planner behavior change must bump this
 self-test identifier and its frozen expectations. Hash equality and this one fixture establish
@@ -152,9 +153,10 @@ execution and native count/trade parity remain separate gates.
 
 ## Selected-window plugin binding and OOS evaluation
 
-`StrategyPlugin` optionally binds the engine's six selected-window and execution-observer
-exports. Ordinary execution requires none of them. Selected execution refuses the first missing
-export in protocol order and lists all missing exports in its diagnostic, then checks both wire
+After checking `pf_abi_version()`, `StrategyPlugin` optionally binds the engine's six
+selected-window and execution-observer exports. Ordinary execution requires none of them.
+Selected execution refuses the first missing export in protocol order and lists all
+missing exports in its diagnostic, then checks both wire
 versions are 1. It next reads `pf_version_get` and `pf_version_string` from the loaded plugin:
 numeric components must agree, the engine version must be stable and at least 1.6.2, and any
 supplied expected manifest version must exactly match the full embedded version. Release
@@ -164,10 +166,11 @@ including an exactly tagged dirty tree such as `1.7.0-dirty`. The exact full str
 attribution recorded in the manifest and compared by `engine_identity`. This release gate does
 not attest a custom build's provenance or replace real-plugin parity evidence.
 
-The six exports, in admission order, are `pf_selected_window_version`,
-`strategy_set_selected_window_v1`, `strategy_selected_window_counts_v1`,
-`pf_execution_observer_version`, `strategy_set_execution_observer_v1`, and
-`strategy_execution_observation_v1`. Missing exports, incompatible wire versions, contract
+The six ABI 10 exports, in admission order, are `pf_abi10_pf_selected_window_version`,
+`pf_abi10_strategy_set_selected_window_v1`, `pf_abi10_strategy_selected_window_counts_v1`,
+`pf_abi10_pf_execution_observer_version`, `pf_abi10_strategy_set_execution_observer_v1`, and
+`pf_abi10_strategy_execution_observation_v1`. The version probes `pf_version_get` and
+`pf_version_string` keep their public names. Missing exports, incompatible wire versions, contract
 refusals and engine-identity refusals use `hpo_walkforward_unavailable` with distinct reasons.
 Setter allocation refusal (-4) is engine `out_of_memory`. Other setter refusals, getter
 refusals, mutated headers and post-run correlation failures use `hpo_invariant`; a setter's -2

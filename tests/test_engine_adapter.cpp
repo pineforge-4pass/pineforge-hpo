@@ -279,7 +279,10 @@ PF_API int strategy_set_symbol_feed(pf_strategy_t strategy, const char* key, con
 }
 #endif
 
-PF_API void run_backtest_full(pf_strategy_t strategy,
+#ifndef PFH_FAKE_BACKTEST
+#define PFH_FAKE_BACKTEST run_backtest_full
+#endif
+PF_API void PFH_FAKE_BACKTEST(pf_strategy_t strategy,
                               pf_bar_t* bars,
                               int bar_count,
                               const char* input_timeframe,
@@ -864,6 +867,40 @@ void require_near(double actual, double expected, const std::string& message) {
         throw std::runtime_error(message + ": expected " + std::to_string(expected) + ", got " +
                                  std::to_string(actual));
     }
+}
+
+void test_plugin_entries(const std::string& mode, const std::filesystem::path& path) {
+    if (mode == "tagged") {
+        StrategyPlugin plugin(path);
+        pineforge::hpo::detail::TrialResources trial(plugin, plugin.create_strategy());
+        pf_bar_t bar{};
+        plugin.run_backtest_full(trial.strategy(), &bar, 1, "1", "1", false, 0, {},
+                                 &trial.report);
+        require(plugin.last_error(trial.strategy()).empty(), "tagged backtest failed");
+        require(trial.report.total_trades == 38, "backtest did not use the created handle");
+        return;
+    }
+
+    require(mode == "old" || mode == "missing", "unknown plugin test");
+    const bool old = mode == "old";
+    const auto abi = std::to_string(PF_ABI_VERSION);
+    const auto expected = old ? "has PineForge ABI version 7, expected " + abi
+                              : "missing required symbol 'pf_abi" + abi + "_report_free'";
+    try {
+        StrategyPlugin plugin(path);
+    } catch (const pineforge::hpo::HpoError& error) {
+        const auto reason = error.args().find("reason");
+        const std::string message = error.what();
+        require(error.code() == "hpo_plugin_invalid" && reason != error.args().end() &&
+                    std::get<std::string>(reason->second.value()) == (old ? "abi" : "symbols"),
+                "wrong plugin refusal: " + message);
+        require(message.find(expected) != std::string::npos, "wrong diagnostic: " + message);
+        if (old)
+            require(message.find("missing required symbol") == std::string::npos,
+                    "looked past the ABI probe");
+        return;
+    }
+    throw std::runtime_error("accepted an incompatible plugin");
 }
 
 void require_metric(const pineforge::hpo::ReportSnapshot& report,
@@ -1824,6 +1861,12 @@ void test_jailed_handle_preparation(const std::filesystem::path& path,
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 3) {
+            std::cout << "will follow fixture: " << argv[2] << std::endl;
+            refuse_fixture_path(argv[2]);
+            test_plugin_entries(argv[1], argv[2]);
+            return 0;
+        }
         require(argc == 11, "usage: test_engine_adapter <legacy> <no-timezone> <no-metadata> "
                             "<coded> <status> <checked-no-getters> <bad-abi> "
                             "<scratch> <scratch-no-tables> <scratch-no-arena>");

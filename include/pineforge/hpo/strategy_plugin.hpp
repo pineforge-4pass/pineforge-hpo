@@ -87,7 +87,8 @@ struct SymbolInfo {
 /// and strategy handles must be released through this wrapper before the plugin is destroyed.
 class StrategyPlugin final {
 public:
-    /// Loads @p path and resolves the required PineForge strategy symbols.
+    /// Loads @p path and checks `pf_abi_version` before resolving ABI-tagged strategy entries.
+    /// The `pf_version_get` and `pf_version_string` probes also keep their public names.
     /// @throws std::invalid_argument when the path is empty.
     /// @throws std::runtime_error when loading, symbol resolution, or ABI validation fails.
     explicit StrategyPlugin(std::filesystem::path path);
@@ -128,7 +129,7 @@ public:
     /// Sets the chart timezone when non-empty and supported by the plugin.
     ///
     /// An empty timezone is a no-op. A non-empty value requires the optional
-    /// `strategy_set_chart_timezone` symbol.
+    /// `strategy_set_chart_timezone` entry (`pf_abi10_strategy_set_chart_timezone` for ABI 10).
     /// @throws std::invalid_argument for a null handle or embedded NUL.
     /// @throws std::runtime_error when the loaded plugin lacks timezone support.
     void set_chart_timezone(pf_strategy_t strategy, const std::string& timezone) const;

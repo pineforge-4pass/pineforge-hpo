@@ -68,8 +68,11 @@ git submodule update --init \
 The Python distribution exported by `pineforge-codegen-oss` is named
 `pineforge-codegen`; its import module is `pineforge_codegen`.
 
-The gitlinks pin the releases this HPO revision targets: engine v1.16.0
-(`3c492b1139e4f709e3f23d7ad69842650038997f`, C ABI 7) and codegen v1.16.0
+The target versions below require the 2.0.0 dependency update. The commit hashes
+still identify the 1.16.0 checkout, which lacks the ABI 10 headers.
+
+The gitlinks pin the releases this HPO revision targets: engine v2.0.0
+(`3c492b1139e4f709e3f23d7ad69842650038997f`, C ABI 10) and codegen v2.0.0
 (`b6561907b8481c77caa15677ed89f4e5d6c1ef51`). Linux CI gates the nine-trial example, real
 multi-symbol C-ABI equality and real-artifact D7 refusal; both native CI runners require
 the independently pinned serial golden rather than silently skipping it. From 1.0.0 on,
@@ -79,13 +82,12 @@ same behavior. An enum input's categorical choice is accepted in either form a S
 may carry: the manifest tag (for example `Side.long`) or the member's ordinal, so a study
 written for either form runs against a codegen 1.4.0 or later artifact. The optional
 `transpile` extra requires `pineforge-codegen` >= 1.1.0 and < 3, so install the release
-that matches your engine. The native adapter reads equity statistics by their engine
-1.0 names, so it needs engine headers >= 1.1.0 (including the checked-settings API).
+that matches your engine. The native adapter needs the engine 2.0.0 headers that
+map C entry names to their ABI-tagged exports.
 If your StudySpec references a precompiled plugin, regenerate it with the pinned
-codegen and rebuild it against the pinned engine. With ABI 7,
-plugins from engine v1.15.x or earlier (ABI 6 or lower) are refused with an ABI
-mismatch. Plugins from older releases or development builds may load if they report
-the same ABI, but that does not establish compatibility with the target pair.
+codegen and rebuild it against the pinned engine. The loader checks `pf_abi_version()`
+before looking up any strategy entry. It refuses an engine v1.16.0 plugin (ABI 7)
+with an ABI mismatch before looking for names such as `pf_abi10_strategy_create`.
 C++ code that reads `ReportSnapshot::metrics.equity.sharpe_tv` or `sortino_tv` must use
 `sharpe_monthly` or `sortino_monthly`.
 

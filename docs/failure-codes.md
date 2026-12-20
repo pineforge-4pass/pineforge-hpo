@@ -34,15 +34,15 @@ metrics, and objectives.
 
 ## Optional engine extensions
 
-`strategy_get_last_error_code`, `strategy_get_last_error_args`, and
-`strategy_last_run_status` are optional dynamic symbols. Missing extensions do not
-prevent loading an older plugin. Exact `pf_abi_version` matching is still required;
-this extension does not relax the ABI check.
+The adapter checks the public `pf_abi_version` probe first. For ABI 10 the optional
+dynamic symbols are `pf_abi10_strategy_get_last_error_code`,
+`pf_abi10_strategy_get_last_error_args`, and `pf_abi10_strategy_last_run_status`.
+Missing extensions do not prevent loading a plugin with a matching ABI.
 
-The adapter prefers `strategy_create_checked`, `strategy_set_input_checked`, and
-`strategy_set_override_checked` when each symbol is available. An absent symbol
-uses its legacy counterpart. Checked failures throw rather than silently dropping
-an unknown title, override key, invalid enum, or unparseable value. Setter refusals
+The adapter prefers `pf_abi10_strategy_create_checked`, `pf_abi10_strategy_set_input_checked`,
+and `pf_abi10_strategy_set_override_checked` when each symbol is available. An absent
+checked entry uses its tagged unchecked counterpart. Checked failures throw rather than
+silently dropping an unknown title, override key, invalid enum, or unparseable value. Setter refusals
 carry engine-owned `setting_rejected` metadata, using the engine's closed
 `entrypoint` and `reason` vocabularies. When the engine supplies a more specific
 code/argument object, HPO forwards it unchanged apart from argument normalization.
@@ -311,13 +311,14 @@ when reviewing compiler custody or wrapper admission.
 (stage `plugin_validation`, also `HpoError` and `RuntimeError`). A refusal that the
 builder or its default validator raises itself has the non-retryable code
 `hpo_plugin_invalid` and one closed string argument, `reason`. The reason is taken from
-the step that actually failed, never from diagnostic text. The default validator runs
-three steps in order, load, then symbols, then ABI, and reports the first that fails:
+the step that actually failed, never from diagnostic text. The default validator loads
+the library, checks `pf_abi_version()` and only then looks up the strategy entries.
+An ABI mismatch takes precedence over missing strategy entries.
 
 | Reason | Where the Python code reports it |
 | --- | --- |
 | `load` | `ctypes.CDLL` raised `OSError` for the plugin file. That `OSError` is the exception's cause and the diagnostic keeps its text. |
-| `symbols` | The loaded library lacks one or more of the eight required exports; the diagnostic lists the missing names in required order. |
+| `symbols` | The library lacks `pf_abi_version` or, after a matching probe, one or more required entries. The diagnostic lists missing exports in required order, with the `pf_abi10_` prefix for ABI 10 strategy entries. |
 | `abi` | The default validator read `pf_abi_version()` from the loaded library and it differs from the engine ABI; the diagnostic carries both numbers. |
 | `validation` | Any other `plugin_validation` refusal, for example an untyped exception raised by a supplied validator, a result of a supplied validator that `dict()` rejects or whose `abi_version` does not confirm the expected engine ABI, a validated plugin that differs from its cache metadata or lacks required-symbol confirmation on revalidation, or enrichment of an artifact whose validation is still pending. |
 
@@ -340,13 +341,12 @@ observed. A result that `dict()` rejects (the conversion error is the cause), or
 `validation`: the builder does not infer an `abi` mismatch from missing or differing
 data, and only the default validator's own ABI step reports `abi`.
 
-Required-symbol confirmation is not part of that result check; it belongs to the cache
-metadata check that follows. When a pending artifact is revalidated
-(`validate_built_plugin`, or a cache hit under `plugin_load="build"`), a result that
-confirms the ABI but does not list all eight required exports is refused as
-`validation`. A fresh `plugin_load="build"` compile publishes the artifact first and
-fails the existing publication check instead, at stage `cache` with
-`hpo_output_io_failed`, which has no plugin `reason`.
+For ABI 10 and later, a supplied validator must also list the required exports under
+their compiled names. A result with only public strategy names fails as `validation`
+before publication. Cache reads check the list against the recorded engine ABI.
+For earlier ABIs this check uses the original public names and runs only on the
+cache metadata: missing names fail as `validation` on revalidation and at stage
+`cache` with `hpo_output_io_failed` on a fresh build.
 
 ## Catalog and release diff
 

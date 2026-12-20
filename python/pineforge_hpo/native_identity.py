@@ -18,8 +18,8 @@ from .artifact import (
     INPUT_METADATA_REVISION,
     MANIFEST_SCHEMA_VERSION,
     StrategyArtifact,
-    _REQUIRED_PLUGIN_SYMBOLS,
     _canonical_json,
+    _has_required_plugin_symbols,
     _json_sha256,
 )
 from .study_spec import (
@@ -201,9 +201,8 @@ def _plugin_evidence(value: Any, identity: dict[str, Any]) -> PluginEvidence:
             and type(abi) is int
             and type(expected_abi) is int
             and abi == expected_abi
-            and isinstance(symbols, list)
+            and _has_required_plugin_symbols(symbols, abi)
             and all(isinstance(symbol, str) for symbol in symbols)
-            and set(_REQUIRED_PLUGIN_SYMBOLS).issubset(symbols)
         ):
             return PluginEvidence(
                 EvidenceState.RECORDED,
@@ -654,8 +653,8 @@ def _check_plugin_evidence(value: Any) -> None:
     )
     _string(evidence["reason"], "plugin_validation.reason")
     if state == EvidenceState.RECORDED.name:
-        _integer(evidence["abi_version"], "plugin_validation.abi_version")
-        if not set(_REQUIRED_PLUGIN_SYMBOLS).issubset(symbols):
+        abi = _integer(evidence["abi_version"], "plugin_validation.abi_version")
+        if not _has_required_plugin_symbols(symbols, abi):
             raise NativeIdentityError("recorded validation lacks required symbols")
     elif state in {
         EvidenceState.DEFERRED.name,

@@ -26,6 +26,8 @@ from .artifact import (
     ArtifactBuildError,
     ArtifactBuilder,
     StrategyArtifact,
+    _plugin_abi_version,
+    _plugin_symbol_name,
     _require_wrapper_codegen_identity,
     _wrapper_bypass_error,
 )
@@ -600,6 +602,7 @@ def _artifact_input_metadata(path: Path) -> tuple[str | None, bool]:
         return None, False
 
 
+_SETTINGS_ABI = 10
 _SETTINGS_OK = 0
 _SETTINGS_BUFFER_TOO_SMALL = 4
 
@@ -620,11 +623,16 @@ def _plugin_option_values(plugin: Path) -> dict[str, tuple[str, ...]] | None:
         library = ctypes.CDLL(str(plugin), mode=getattr(ctypes, "RTLD_LOCAL", 0))
     except OSError:
         return None
-    if not hasattr(library, "strategy_create_checked") or not hasattr(
-        library, "strategy_get_effective_settings"
-    ):
+    if _plugin_abi_version(library) != _SETTINGS_ABI:
         return None
-    create = library.strategy_create_checked
+
+    def entry(name: str) -> Any:
+        return getattr(library, _plugin_symbol_name(name, _SETTINGS_ABI), None)
+
+    create = entry("strategy_create_checked")
+    read = entry("strategy_get_effective_settings")
+    if create is None or read is None:
+        return None
     create.argtypes = [
         ctypes.c_char_p,
         ctypes.POINTER(ctypes.c_void_p),
@@ -632,7 +640,6 @@ def _plugin_option_values(plugin: Path) -> dict[str, tuple[str, ...]] | None:
         ctypes.c_size_t,
     ]
     create.restype = ctypes.c_int
-    read = library.strategy_get_effective_settings
     read.argtypes = [
         ctypes.c_void_p,
         ctypes.c_char_p,
@@ -642,7 +649,7 @@ def _plugin_option_values(plugin: Path) -> dict[str, tuple[str, ...]] | None:
         ctypes.c_size_t,
     ]
     read.restype = ctypes.c_int
-    release = getattr(library, "strategy_free", None)
+    release = entry("strategy_free")
     error = ctypes.create_string_buffer(256)
     strategy = ctypes.c_void_p()
     if create(None, ctypes.byref(strategy), error, len(error)) != _SETTINGS_OK:

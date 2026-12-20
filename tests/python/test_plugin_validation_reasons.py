@@ -33,6 +33,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "python"))
 sys.path.insert(0, str(ROOT / "external" / "pineforge-codegen-oss"))
 
+from pineforge_hpo import artifact, native_identity  # noqa: E402
 from pineforge_hpo.artifact import ArtifactBuildError, ArtifactBuilder  # noqa: E402
 from pineforge_hpo.error import HpoError, failure_document  # noqa: E402
 from pineforge_hpo.window_plan import WindowPlanError  # noqa: E402
@@ -83,7 +84,7 @@ def find_c_compiler() -> str:
     )
 
 
-def plugin_source(abi: int, omit: tuple[str, ...] = ()) -> str:
+def plugin_source(abi: int, omit: tuple[str, ...] = (), *, tagged: bool = False) -> str:
     lines = []
     for symbol in REQUIRED_SYMBOLS:
         if symbol in omit:
@@ -91,6 +92,8 @@ def plugin_source(abi: int, omit: tuple[str, ...] = ()) -> str:
         if symbol == "pf_abi_version":
             lines.append(f"int pf_abi_version(void) {{ return {abi}; }}")
         else:
+            if tagged:
+                symbol = f"pf_abi{abi}_{symbol}"
             lines.append(f"int {symbol}(void) {{ return 0; }}")
     return "\n".join(lines) + "\n"
 
@@ -102,10 +105,11 @@ def build_plugin(
     *,
     abi: int,
     omit: tuple[str, ...] = (),
+    tagged: bool = False,
 ) -> Path:
     source = directory / f"{name}.c"
     library = directory / f"{name}.so"
-    source.write_text(plugin_source(abi, omit), encoding="utf-8")
+    source.write_text(plugin_source(abi, omit, tagged=tagged), encoding="utf-8")
     command = [compiler, "-shared", "-fPIC", "-O0", "-o", str(library), str(source)]
     completed = subprocess.run(command, check=False, capture_output=True, text=True)
     if completed.returncode != 0 or not library.is_file():
@@ -148,6 +152,10 @@ class NativePluginValidationReasonTests(ReasonAssertions, unittest.TestCase):
             abi: build_plugin(cls.directory, compiler, f"complete-abi{abi}", abi=abi)
             for abi in (0, 2, 5)
         }
+        cls.tagged = build_plugin(
+            cls.directory, compiler, "tagged", abi=10, tagged=True
+        )
+        cls.public = build_plugin(cls.directory, compiler, "public", abi=10)
         cls.lacking = {
             symbol: build_plugin(
                 cls.directory, compiler, f"lacking-{symbol}", abi=2, omit=(symbol,)
@@ -204,6 +212,35 @@ class NativePluginValidationReasonTests(ReasonAssertions, unittest.TestCase):
                         {"abi_version": abi, "required_symbols": REQUIRED_SYMBOLS},
                     )
 
+    def test_tagged_plugin_validation_and_recorded_symbols(self) -> None:
+        expected = ["pf_abi_version"] + [
+            f"pf_abi10_{name}" for name in REQUIRED_SYMBOLS[1:]
+        ]
+        builder = self.builder()
+        error = self.refusal(builder._run_plugin_validator, self.public, 10)
+        self.assert_plugin_invalid(
+            error, "symbols", SYMBOLS_PREFIX + ", ".join(expected[1:])
+        )
+        self.assertEqual(list(artifact._required_plugin_symbols(10)), expected)
+        for name in ("pf_abi_version", "pf_version_get", "pf_version_string"):
+            self.assertEqual(artifact._plugin_symbol_name(name, 10), name)
+        validation = builder._run_plugin_validator(self.tagged, 10)
+        self.assertEqual(validation, {"abi_version": 10, "required_symbols": expected})
+
+        identity = {"engine": {"abi_version": 10}}
+        record = {"state": "RECORDED", "reason": "checked", **validation}
+        native_identity._check_plugin_evidence(record)
+        evidence = native_identity._plugin_evidence(validation, identity)
+        self.assertEqual(evidence.state, native_identity.EvidenceState.RECORDED)
+        public = {"abi_version": 10, "required_symbols": REQUIRED_SYMBOLS}
+        builder.plugin_validator = Mock(return_value=public)
+        error = self.refusal(builder._run_plugin_validator, self.public, 10)
+        self.assertEqual(error.failure_args, {"reason": "validation"})
+        evidence = native_identity._plugin_evidence(public, identity)
+        self.assertEqual(evidence.state, native_identity.EvidenceState.UNQUALIFIED)
+        with self.assertRaisesRegex(native_identity.NativeIdentityError, "symbols"):
+            native_identity._check_plugin_evidence({**record, **public})
+
     def test_unloadable_plugin_reports_load_reason(self) -> None:
         # Proves a real loader refusal is the "load" branch whatever makes the path
         # unloadable (absent, empty, not a shared object, a directory); the OSError
@@ -251,13 +288,11 @@ class NativePluginValidationReasonTests(ReasonAssertions, unittest.TestCase):
             with self.subTest(symbols="two", entry=name):
                 error = self.refusal(entry, self.lacking_two, self.ENGINE_ABI)
                 self.assert_plugin_invalid(error, "symbols", prefix + two)
-        # The symbol step runs before the ABI step: a plugin that lacks an export
-        # and also reports another ABI is refused as "symbols", not as "abi". A
-        # wrong ABI alone is refused as "abi" in the next test.
+        # An incompatible ABI takes precedence over a missing entry.
         for name, entry in self.entries():
             with self.subTest(symbols="missing and wrong ABI", entry=name):
                 error = self.refusal(entry, self.lacking_and_mismatched, 2)
-                self.assert_plugin_invalid(error, "symbols", prefix + "report_free")
+                self.assert_plugin_invalid(error, "abi", abi_mismatch_message(5, 2))
 
     def test_abi_mismatch_reports_abi_reason(self) -> None:
         # Proves the ABI the loaded library reports is compared with the expected

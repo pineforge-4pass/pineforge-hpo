@@ -14,6 +14,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -33,10 +34,17 @@ std::string dynamic_loader_error() {
     return error != nullptr ? std::string(error) : std::string("unknown dynamic-loader error");
 }
 
+std::string plugin_symbol_name(std::string_view name) {
+    if (name == "pf_abi_version" || name == "pf_version_get" || name == "pf_version_string")
+        return std::string(name);
+    return "pf_abi" + std::to_string(PF_ABI_VERSION) + "_" + std::string(name);
+}
+
 template <typename Function>
-Function load_required_symbol(void* library, const std::filesystem::path& path, const char* name) {
+Function load_required_symbol(void* library, const std::filesystem::path& path, const char* entry) {
+    const auto name = plugin_symbol_name(entry);
     ::dlerror();
-    void* const symbol = ::dlsym(library, name);
+    void* const symbol = ::dlsym(library, name.c_str());
     const char* const error = ::dlerror();
     if (error != nullptr || symbol == nullptr) {
         throw TypedHpoError<std::runtime_error>(
@@ -48,9 +56,10 @@ Function load_required_symbol(void* library, const std::filesystem::path& path, 
 }
 
 template <typename Function>
-Function load_optional_symbol(void* library, const char* name) noexcept {
+Function load_optional_symbol(void* library, const char* entry) {
+    const auto name = plugin_symbol_name(entry);
     ::dlerror();
-    void* const symbol = ::dlsym(library, name);
+    void* const symbol = ::dlsym(library, name.c_str());
     const char* const error = ::dlerror();
     if (error != nullptr || symbol == nullptr) {
         return nullptr;
@@ -194,6 +203,17 @@ StrategyPlugin::StrategyPlugin(std::filesystem::path path) : path_(std::move(pat
     }
 
     try {
+        pf_abi_version_ =
+            load_required_symbol<AbiVersionFn>(library_handle_, path_, "pf_abi_version");
+        abi_version_value_ = pf_abi_version_();
+        if (abi_version_value_ != PF_ABI_VERSION) {
+            throw TypedHpoError<std::runtime_error>(
+                "hpo_plugin_invalid", {{"reason", "abi"}},
+                "strategy plugin '" + path_.string() + "' has PineForge ABI version " +
+                    std::to_string(abi_version_value_) + ", expected " +
+                    std::to_string(PF_ABI_VERSION));
+        }
+
         strategy_create_ =
             load_required_symbol<StrategyCreateFn>(library_handle_, path_, "strategy_create");
         strategy_free_ =
@@ -259,17 +279,6 @@ StrategyPlugin::StrategyPlugin(std::filesystem::path path) : path_(std::move(pat
         strategy_get_effective_settings_ = load_optional_symbol<EffectiveSettingsFn>(
             library_handle_, "strategy_get_effective_settings");
         report_free_ = load_required_symbol<ReportFreeFn>(library_handle_, path_, "report_free");
-        pf_abi_version_ =
-            load_required_symbol<AbiVersionFn>(library_handle_, path_, "pf_abi_version");
-
-        abi_version_value_ = pf_abi_version_();
-        if (abi_version_value_ != PF_ABI_VERSION) {
-            throw TypedHpoError<std::runtime_error>(
-                "hpo_plugin_invalid", {{"reason", "abi"}},
-                "strategy plugin '" + path_.string() + "' has PineForge ABI version " +
-                    std::to_string(abi_version_value_) + ", expected " +
-                    std::to_string(PF_ABI_VERSION));
-        }
     } catch (...) {
         close();
         throw;

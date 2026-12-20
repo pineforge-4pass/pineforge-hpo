@@ -473,9 +473,9 @@ if(UNIX AND TARGET PineForgeHPO::engine_adapter)
     # Keep the production runner and the ordinary fake plugin untouched. This variant adds
     # protocol bytes at worker exit and after the runner's real SIGTERM handler returns.
     file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/no_improvement_strategy.cpp" CONTENT [=[
-#define run_backtest_full fixture_run_backtest_full
+#define PFH_FAKE_BACKTEST fixture_run_backtest_full
 #include "test_engine_adapter.cpp"
-#undef run_backtest_full
+#undef PFH_FAKE_BACKTEST
 #include <csignal>
 
 namespace {
@@ -606,6 +606,20 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t* bars, int bar_co
         ${CMAKE_DL_LIBS})
     target_compile_options(pineforge_hpo_test_engine_adapter PRIVATE
         -Wall -Wextra -Wpedantic)
+
+    foreach(mode tagged old missing)
+        set(plugin pineforge_hpo_abi_strategy_${mode})
+        add_library(${plugin} SHARED abi_strategy.cpp)
+        target_include_directories(${plugin} PRIVATE
+            "${PINEFORGE_ENGINE_SOURCE_INCLUDE}" "${PINEFORGE_ENGINE_BUILD_INCLUDE}")
+        target_compile_options(${plugin} PRIVATE -Wall -Wextra -Wpedantic)
+        add_dependencies(pineforge_hpo_test_engine_adapter ${plugin})
+        add_test(NAME pineforge_hpo_plugin_${mode}
+            COMMAND pineforge_hpo_test_engine_adapter ${mode} "$<TARGET_FILE:${plugin}>")
+    endforeach()
+    target_compile_definitions(pineforge_hpo_abi_strategy_old PRIVATE PFH_PUBLIC_STRATEGY=1)
+    target_compile_definitions(pineforge_hpo_abi_strategy_missing PRIVATE PFH_PUBLIC_REPORT_FREE=1)
+
     add_library(pineforge_hpo_test_signal_macro OBJECT EXCLUDE_FROM_ALL test_signal_macro.cpp)
     target_link_libraries(pineforge_hpo_test_signal_macro PRIVATE PineForgeHPO::engine_adapter)
     # test_signal_macro.cpp includes src/cli/main.cpp, hence return_stats_identity.hpp and the

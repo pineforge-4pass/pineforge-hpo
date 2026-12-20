@@ -15,6 +15,12 @@
   `hpo_cli_usage`).
 - Selected windows accept stable engines from 1.6.2 on; the `transpile` extra allows codegen 2.x.
 
+## 2.0.0 (unreleased)
+
+- The plugin loader resolves the ABI-tagged entry names of engine 2.0.0; a library of another ABI is refused by the ABI check.
+  Pins awaiting the 2.0.0 update: `external/pineforge-engine` (`3c492b1139e4f709e3f23d7ad69842650038997f`)
+  and `external/pineforge-codegen-oss` (`b6561907b8481c77caa15677ed89f4e5d6c1ef51`).
+
 ## 1.16.0 (2026-12-10)
 
 - Targets engine v1.16.0 and codegen v1.16.0; engine ABI version moved from 6 to 7.

@@ -6,9 +6,9 @@
 #include <mutex>
 
 #define PINEFORGE_HPO_FAKE_PLUGIN 1
-#define run_backtest_full pbo_proof_base_run_backtest_full
+#define PFH_FAKE_BACKTEST pbo_proof_base_run_backtest_full
 #include "test_engine_adapter.cpp"
-#undef run_backtest_full
+#undef PFH_FAKE_BACKTEST
 
 namespace {
 std::atomic<std::uint64_t> proof_invocations{0};
