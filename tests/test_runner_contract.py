@@ -187,9 +187,11 @@ def main() -> int:
                         and name != "strategy_set_syminfo_metadata"):
                     setters.append(name)
             # ast.walk is breadth-first: these are the setter mentions in walk order, not call order.
+            # Twelve since the engine 2.0.0 string setter (c067f533), seventh in walk order.
             require(setters == ["strategy_set_syminfo_mintick", "strategy_set_syminfo_pointvalue",
                                 "strategy_set_syminfo_timezone", "strategy_set_syminfo_session",
                                 "strategy_set_syminfo_type", "strategy_set_syminfo_tick_table",
+                                "strategy_set_syminfo_string",
                                 "strategy_set_syminfo_type", "strategy_set_syminfo_string",
                                 "strategy_set_syminfo_string", "strategy_set_syminfo_type",
                                 "strategy_set_syminfo_string"],
