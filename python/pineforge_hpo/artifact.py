@@ -71,8 +71,7 @@ _COMPILER_ENV_KEYS = (
     "SDKROOT",
     "MACOSX_DEPLOYMENT_TARGET",
 )
-_FIRST_TAGGED_ABI = 10
-_REQUIRED_PLUGIN_ENTRIES = (
+_REQUIRED_PLUGIN_SYMBOLS = (
     "pf_abi_version",
     "strategy_create",
     "strategy_free",
@@ -93,26 +92,9 @@ def _plugin_abi_version(library: ctypes.CDLL) -> int | None:
     return int(probe())
 
 
-def _plugin_symbol_name(name: str, abi_version: int) -> str:
-    """Select the export spelling for the engine ABI, without retrying another name."""
-    if abi_version < _FIRST_TAGGED_ABI or name in (
-        "pf_abi_version",
-        "pf_version_get",
-        "pf_version_string",
-    ):
-        return name
-    return f"pf_abi{abi_version}_{name}"
-
-
-def _required_plugin_symbols(abi_version: int) -> tuple[str, ...]:
-    return tuple(
-        _plugin_symbol_name(name, abi_version) for name in _REQUIRED_PLUGIN_ENTRIES
-    )
-
-
-def _has_required_plugin_symbols(symbols: Any, abi_version: int) -> bool:
+def _has_required_plugin_symbols(symbols: Any) -> bool:
     return isinstance(symbols, list) and all(
-        name in symbols for name in _required_plugin_symbols(abi_version)
+        name in symbols for name in _REQUIRED_PLUGIN_SYMBOLS
     )
 
 
@@ -1451,7 +1433,7 @@ class ArtifactBuilder:
             if plugin_validation.get("abi_version") != expected_abi:
                 return None
             if not _has_required_plugin_symbols(
-                plugin_validation.get("required_symbols"), expected_abi
+                plugin_validation.get("required_symbols")
             ):
                 return None
         if (
@@ -1718,12 +1700,13 @@ class ArtifactBuilder:
                 "plugin_validation",
                 "strategy plugin validator did not confirm the expected engine ABI",
             )
-        if expected_abi >= _FIRST_TAGGED_ABI and not _has_required_plugin_symbols(
-            plugin_validation.get("required_symbols"), expected_abi
+        # From ABI 10, supplied validators must confirm the exports before publication.
+        if expected_abi >= 10 and not _has_required_plugin_symbols(
+            plugin_validation.get("required_symbols")
         ):
             raise ArtifactBuildError(
                 "plugin_validation",
-                "strategy plugin validator did not confirm the required tagged symbols",
+                "strategy plugin validator did not confirm the required symbols",
             )
         return plugin_validation
 
@@ -1749,8 +1732,9 @@ class ArtifactBuilder:
                 "plugin_validation",
                 f"strategy plugin ABI {actual_abi} does not match engine ABI {expected_abi}",
             ).with_failure("hpo_plugin_invalid", {"reason": "abi"})
-        required = _required_plugin_symbols(expected_abi)
-        missing = [name for name in required[1:] if not hasattr(library, name)]
+        missing = [
+            name for name in _REQUIRED_PLUGIN_SYMBOLS[1:] if not hasattr(library, name)
+        ]
         if missing:
             raise ArtifactBuildError(
                 "plugin_validation",
@@ -1759,7 +1743,7 @@ class ArtifactBuilder:
             ).with_failure("hpo_plugin_invalid", {"reason": "symbols"})
         return {
             "abi_version": actual_abi,
-            "required_symbols": list(required),
+            "required_symbols": list(_REQUIRED_PLUGIN_SYMBOLS),
         }
 
     def _compile_command(

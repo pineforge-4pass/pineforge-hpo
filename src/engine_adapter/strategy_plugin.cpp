@@ -14,7 +14,6 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -34,17 +33,10 @@ std::string dynamic_loader_error() {
     return error != nullptr ? std::string(error) : std::string("unknown dynamic-loader error");
 }
 
-std::string plugin_symbol_name(std::string_view name) {
-    if (name == "pf_abi_version" || name == "pf_version_get" || name == "pf_version_string")
-        return std::string(name);
-    return "pf_abi" + std::to_string(PF_ABI_VERSION) + "_" + std::string(name);
-}
-
 template <typename Function>
-Function load_required_symbol(void* library, const std::filesystem::path& path, const char* entry) {
-    const auto name = plugin_symbol_name(entry);
+Function load_required_symbol(void* library, const std::filesystem::path& path, const char* name) {
     ::dlerror();
-    void* const symbol = ::dlsym(library, name.c_str());
+    void* const symbol = ::dlsym(library, name);
     const char* const error = ::dlerror();
     if (error != nullptr || symbol == nullptr) {
         throw TypedHpoError<std::runtime_error>(
@@ -56,10 +48,9 @@ Function load_required_symbol(void* library, const std::filesystem::path& path, 
 }
 
 template <typename Function>
-Function load_optional_symbol(void* library, const char* entry) {
-    const auto name = plugin_symbol_name(entry);
+Function load_optional_symbol(void* library, const char* name) {
     ::dlerror();
-    void* const symbol = ::dlsym(library, name.c_str());
+    void* const symbol = ::dlsym(library, name);
     const char* const error = ::dlerror();
     if (error != nullptr || symbol == nullptr) {
         return nullptr;

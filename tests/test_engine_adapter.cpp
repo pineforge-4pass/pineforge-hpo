@@ -870,13 +870,13 @@ void require_near(double actual, double expected, const std::string& message) {
 }
 
 void test_plugin_entries(const std::string& mode, const std::filesystem::path& path) {
-    if (mode == "tagged") {
+    if (mode == "current") {
         StrategyPlugin plugin(path);
         pineforge::hpo::detail::TrialResources trial(plugin, plugin.create_strategy());
         pf_bar_t bar{};
         plugin.run_backtest_full(trial.strategy(), &bar, 1, "1", "1", false, 0, {},
                                  &trial.report);
-        require(plugin.last_error(trial.strategy()).empty(), "tagged backtest failed");
+        require(plugin.last_error(trial.strategy()).empty(), "current ABI backtest failed");
         require(trial.report.total_trades == 38, "backtest did not use the created handle");
         return;
     }
@@ -885,7 +885,7 @@ void test_plugin_entries(const std::string& mode, const std::filesystem::path& p
     const bool old = mode == "old";
     const auto abi = std::to_string(PF_ABI_VERSION);
     const auto expected = old ? "has PineForge ABI version 7, expected " + abi
-                              : "missing required symbol 'pf_abi" + abi + "_report_free'";
+                              : "missing required symbol 'report_free'";
     try {
         StrategyPlugin plugin(path);
     } catch (const pineforge::hpo::HpoError& error) {

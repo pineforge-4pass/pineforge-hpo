@@ -154,7 +154,7 @@ and `mincontract`; `null` or absent means no grid and no call. In the object tha
 any other value (zero, negative, string, boolean, array, object, or a number outside the
 double range such as `1e999`) fails initialization with
 `syminfo.mincontract must be a positive finite number` (exit 1). A plugin without the
-optional `pf_abi10_strategy_set_syminfo_metadata` export keeps working when neither `mincontract`
+optional `strategy_set_syminfo_metadata` export keeps working when neither `mincontract`
 nor `series_origin_ms` is declared; with either, each trial fails with a `trial_error` that
 names the key and the run exits 2 because no trial is feasible.
 
@@ -183,7 +183,7 @@ number of days D, then `symbol_calendar_open:I` and `symbol_calendar_close:I` fo
 index I from 0 through D - 1. A calendar that breaks these rules fails initialization
 (exit 1, failure code `hpo_study_spec_invalid`, arguments `{"reason":"study"}`, a message
 naming the file and the rule); an unreadable file, invalid JSON or a file above 16 MiB
-fails with `hpo_input_file_invalid`. A plugin without `pf_abi10_strategy_set_syminfo_metadata`
+fails with `hpo_input_file_invalid`. A plugin without `strategy_set_syminfo_metadata`
 fails each trial with a `trial_error` naming `syminfo.symbol_calendar_days`.
 
 The calendar comes only from `--session-calendar`. Without it, `symbol_calendar_` keys in

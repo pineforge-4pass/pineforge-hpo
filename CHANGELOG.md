@@ -17,7 +17,8 @@
 
 ## 2.0.0 (unreleased)
 
-- The plugin loader resolves the ABI-tagged entry names of engine 2.0.0; a library of another ABI is refused by the ABI check.
+- The plugin loader checks for engine 2.0.0's ABI 10 before resolving public strategy
+  entries. It refuses libraries built for another ABI.
   Pins awaiting the 2.0.0 update: `external/pineforge-engine` (`3c492b1139e4f709e3f23d7ad69842650038997f`)
   and `external/pineforge-codegen-oss` (`b6561907b8481c77caa15677ed89f4e5d6c1ef51`).
 

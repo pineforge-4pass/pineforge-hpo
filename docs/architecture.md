@@ -149,11 +149,10 @@ The engine static library is linked with GNU whole-archive on Linux or
 `force_load` on macOS. By default (`plugin_load="build"`), before publication the
 builder loads the plugin and checks `pf_abi_version()` against the selected engine
 ABI before looking up strategy entries. For engine 2.0.0 the eight required exports
-recorded in `required_symbols` are `pf_abi_version`, `pf_abi10_strategy_create`,
-`pf_abi10_strategy_free`, `pf_abi10_strategy_set_input`, `pf_abi10_strategy_set_override`,
-`pf_abi10_strategy_get_last_error`, `pf_abi10_run_backtest_full`, and `pf_abi10_report_free`.
-The optional version probes `pf_version_get` and `pf_version_string` also keep their
-public names. The loader never retries a missing tagged entry under its public name.
+recorded in `required_symbols` are `pf_abi_version`, `strategy_create`,
+`strategy_free`, `strategy_set_input`, `strategy_set_override`,
+`strategy_get_last_error`, `run_backtest_full`, and `report_free`.
+The version probes `pf_version_get` and `pf_version_string` are optional.
 
 For callers that separate compilation from execution, construct
 `ArtifactBuilder(..., plugin_load="deferred")` or pass the same option to
@@ -355,9 +354,8 @@ domain if normalized double precision cannot keep every bin distinct.
 ### Strategy plugin and trial executor
 
 One `StrategyPlugin` loads the dynamic library, checks `pf_abi_version()` against
-the engine header's `PF_ABI_VERSION`, then resolves its function table. The names
-below are C source names. The header maps them to the same ABI-tagged exports
-that the loader looks up by name, including optional entries.
+the engine header's `PF_ABI_VERSION`, then resolves required and optional entries
+by their public C names.
 One immutable `Dataset` loads the OHLCV CSV or maps a binary `.bin` chart.
 Each trial independently performs:
 

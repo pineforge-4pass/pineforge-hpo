@@ -550,14 +550,9 @@ WindowPlanHelper WindowPlanHelper::load_impl(
 #endif
 }
 
-// The standalone planner has its own version contract. Expand its header's
-// declarations before stringizing so dlsym sees the same names as decltype.
-#define PFH_PLAN_STRING(name) #name
-#define PFH_PLAN_EXPORT(name) PFH_PLAN_STRING(name)
-
 WindowPlanHelper::VersionFn WindowPlanHelper::bind_version(void* library) {
 #if defined(__unix__) || defined(__APPLE__)
-    return required_symbol<VersionFn>(library, PFH_PLAN_EXPORT(pf_selected_plan_version),
+    return required_symbol<VersionFn>(library, "pf_selected_plan_version",
                                      "window_plan_missing_pf_selected_plan_version");
 #else
     (void)library;
@@ -567,16 +562,13 @@ WindowPlanHelper::VersionFn WindowPlanHelper::bind_version(void* library) {
 
 WindowPlanHelper::PlanFn WindowPlanHelper::bind_plan(void* library) {
 #if defined(__unix__) || defined(__APPLE__)
-    return required_symbol<PlanFn>(library, PFH_PLAN_EXPORT(pf_plan_selected_primary_v1),
+    return required_symbol<PlanFn>(library, "pf_plan_selected_primary_v1",
                                   "window_plan_missing_pf_plan_selected_primary_v1");
 #else
     (void)library;
     unavailable("window_plan_load", "planner helper loading requires a POSIX dynamic loader");
 #endif
 }
-
-#undef PFH_PLAN_EXPORT
-#undef PFH_PLAN_STRING
 
 WindowPlanHelper::~WindowPlanHelper() { close(); }
 

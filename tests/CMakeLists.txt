@@ -607,7 +607,7 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t* bars, int bar_co
     target_compile_options(pineforge_hpo_test_engine_adapter PRIVATE
         -Wall -Wextra -Wpedantic)
 
-    foreach(mode tagged old missing)
+    foreach(mode current old missing)
         set(plugin pineforge_hpo_abi_strategy_${mode})
         add_library(${plugin} SHARED abi_strategy.cpp)
         target_include_directories(${plugin} PRIVATE
@@ -617,8 +617,8 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t* bars, int bar_co
         add_test(NAME pineforge_hpo_plugin_${mode}
             COMMAND pineforge_hpo_test_engine_adapter ${mode} "$<TARGET_FILE:${plugin}>")
     endforeach()
-    target_compile_definitions(pineforge_hpo_abi_strategy_old PRIVATE PFH_PUBLIC_STRATEGY=1)
-    target_compile_definitions(pineforge_hpo_abi_strategy_missing PRIVATE PFH_PUBLIC_REPORT_FREE=1)
+    target_compile_definitions(pineforge_hpo_abi_strategy_old PRIVATE PFH_OLD_ABI=1)
+    target_compile_definitions(pineforge_hpo_abi_strategy_missing PRIVATE PFH_MISSING_REPORT_FREE=1)
 
     add_library(pineforge_hpo_test_signal_macro OBJECT EXCLUDE_FROM_ALL test_signal_macro.cpp)
     target_link_libraries(pineforge_hpo_test_signal_macro PRIVATE PineForgeHPO::engine_adapter)

@@ -66,12 +66,10 @@ public:
         library_ = ::dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
         if (!library_)
             throw std::runtime_error("cannot open real plugin for arena diagnostics");
-        const std::string name =
-            "pf_abi" + std::to_string(PF_ABI_VERSION) + "_pf_report_scratch_arena_stats";
-        getter_ = reinterpret_cast<Getter>(::dlsym(library_, name.c_str()));
+        getter_ = reinterpret_cast<Getter>(::dlsym(library_, "pf_report_scratch_arena_stats"));
         if (!getter_) {
             ::dlclose(library_);
-            throw std::runtime_error("real plugin lacks " + name);
+            throw std::runtime_error("real plugin lacks pf_report_scratch_arena_stats");
         }
     }
     ~ArenaStats() { ::dlclose(library_); }

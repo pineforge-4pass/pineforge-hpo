@@ -201,7 +201,7 @@ def _plugin_evidence(value: Any, identity: dict[str, Any]) -> PluginEvidence:
             and type(abi) is int
             and type(expected_abi) is int
             and abi == expected_abi
-            and _has_required_plugin_symbols(symbols, abi)
+            and _has_required_plugin_symbols(symbols)
             and all(isinstance(symbol, str) for symbol in symbols)
         ):
             return PluginEvidence(
@@ -653,8 +653,8 @@ def _check_plugin_evidence(value: Any) -> None:
     )
     _string(evidence["reason"], "plugin_validation.reason")
     if state == EvidenceState.RECORDED.name:
-        abi = _integer(evidence["abi_version"], "plugin_validation.abi_version")
-        if not _has_required_plugin_symbols(symbols, abi):
+        _integer(evidence["abi_version"], "plugin_validation.abi_version")
+        if not _has_required_plugin_symbols(symbols):
             raise NativeIdentityError("recorded validation lacks required symbols")
     elif state in {
         EvidenceState.DEFERRED.name,

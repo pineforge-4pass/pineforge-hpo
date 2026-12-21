@@ -35,13 +35,13 @@ metrics, and objectives.
 ## Optional engine extensions
 
 The adapter checks the public `pf_abi_version` probe first. For ABI 10 the optional
-dynamic symbols are `pf_abi10_strategy_get_last_error_code`,
-`pf_abi10_strategy_get_last_error_args`, and `pf_abi10_strategy_last_run_status`.
+dynamic symbols are `strategy_get_last_error_code`,
+`strategy_get_last_error_args`, and `strategy_last_run_status`.
 Missing extensions do not prevent loading a plugin with a matching ABI.
 
-The adapter prefers `pf_abi10_strategy_create_checked`, `pf_abi10_strategy_set_input_checked`,
-and `pf_abi10_strategy_set_override_checked` when each symbol is available. An absent
-checked entry uses its tagged unchecked counterpart. Checked failures throw rather than
+The adapter prefers `strategy_create_checked`, `strategy_set_input_checked`,
+and `strategy_set_override_checked` when each symbol is available. An absent
+checked entry uses its unchecked counterpart. Checked failures throw rather than
 silently dropping an unknown title, override key, invalid enum, or unparseable value. Setter refusals
 carry engine-owned `setting_rejected` metadata, using the engine's closed
 `entrypoint` and `reason` vocabularies. When the engine supplies a more specific
@@ -318,7 +318,7 @@ An ABI mismatch takes precedence over missing strategy entries.
 | Reason | Where the Python code reports it |
 | --- | --- |
 | `load` | `ctypes.CDLL` raised `OSError` for the plugin file. That `OSError` is the exception's cause and the diagnostic keeps its text. |
-| `symbols` | The library lacks `pf_abi_version` or, after a matching probe, one or more required entries. The diagnostic lists missing exports in required order, with the `pf_abi10_` prefix for ABI 10 strategy entries. |
+| `symbols` | The library lacks `pf_abi_version` or, after a matching probe, one or more required entries. The diagnostic lists missing public exports in required order. |
 | `abi` | The default validator read `pf_abi_version()` from the loaded library and it differs from the engine ABI; the diagnostic carries both numbers. |
 | `validation` | Any other `plugin_validation` refusal, for example an untyped exception raised by a supplied validator, a result of a supplied validator that `dict()` rejects or whose `abi_version` does not confirm the expected engine ABI, a validated plugin that differs from its cache metadata or lacks required-symbol confirmation on revalidation, or enrichment of an artifact whose validation is still pending. |
 
@@ -341,11 +341,10 @@ observed. A result that `dict()` rejects (the conversion error is the cause), or
 `validation`: the builder does not infer an `abi` mismatch from missing or differing
 data, and only the default validator's own ABI step reports `abi`.
 
-For ABI 10 and later, a supplied validator must also list the required exports under
-their compiled names. A result with only public strategy names fails as `validation`
-before publication. Cache reads check the list against the recorded engine ABI.
-For earlier ABIs this check uses the original public names and runs only on the
-cache metadata: missing names fail as `validation` on revalidation and at stage
+For ABI 10 and later, a supplied validator must also list the required public exports.
+An incomplete list fails as `validation` before publication. Cache reads check both
+the recorded engine ABI and the public symbol list. For earlier ABIs the symbol check
+runs only on the cache metadata: missing names fail as `validation` on revalidation and at stage
 `cache` with `hpo_output_io_failed` on a fresh build.
 
 ## Catalog and release diff

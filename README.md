@@ -82,12 +82,11 @@ same behavior. An enum input's categorical choice is accepted in either form a S
 may carry: the manifest tag (for example `Side.long`) or the member's ordinal, so a study
 written for either form runs against a codegen 1.4.0 or later artifact. The optional
 `transpile` extra requires `pineforge-codegen` >= 1.1.0 and < 3, so install the release
-that matches your engine. The native adapter needs the engine 2.0.0 headers that
-map C entry names to their ABI-tagged exports.
+that matches your engine. The native adapter needs the engine 2.0.0 headers (ABI 10).
 If your StudySpec references a precompiled plugin, regenerate it with the pinned
 codegen and rebuild it against the pinned engine. The loader checks `pf_abi_version()`
-before looking up any strategy entry. It refuses an engine v1.16.0 plugin (ABI 7)
-with an ABI mismatch before looking for names such as `pf_abi10_strategy_create`.
+before looking up any strategy entry by its public name, such as `strategy_create`.
+It refuses an engine v1.16.0 plugin (ABI 7) with an ABI mismatch.
 C++ code that reads `ReportSnapshot::metrics.equity.sharpe_tv` or `sortino_tv` must use
 `sharpe_monthly` or `sortino_monthly`.
 

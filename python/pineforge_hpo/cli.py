@@ -27,7 +27,6 @@ from .artifact import (
     ArtifactBuilder,
     StrategyArtifact,
     _plugin_abi_version,
-    _plugin_symbol_name,
     _require_wrapper_codegen_identity,
     _wrapper_bypass_error,
 )
@@ -626,11 +625,8 @@ def _plugin_option_values(plugin: Path) -> dict[str, tuple[str, ...]] | None:
     if _plugin_abi_version(library) != _SETTINGS_ABI:
         return None
 
-    def entry(name: str) -> Any:
-        return getattr(library, _plugin_symbol_name(name, _SETTINGS_ABI), None)
-
-    create = entry("strategy_create_checked")
-    read = entry("strategy_get_effective_settings")
+    create = getattr(library, "strategy_create_checked", None)
+    read = getattr(library, "strategy_get_effective_settings", None)
     if create is None or read is None:
         return None
     create.argtypes = [
@@ -649,7 +645,7 @@ def _plugin_option_values(plugin: Path) -> dict[str, tuple[str, ...]] | None:
         ctypes.c_size_t,
     ]
     read.restype = ctypes.c_int
-    release = entry("strategy_free")
+    release = getattr(library, "strategy_free", None)
     error = ctypes.create_string_buffer(256)
     strategy = ctypes.c_void_p()
     if create(None, ctypes.byref(strategy), error, len(error)) != _SETTINGS_OK:

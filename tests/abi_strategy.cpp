@@ -2,11 +2,8 @@
 
 extern "C" {
 
-#if defined(PFH_PUBLIC_STRATEGY)
-// This older library has only public names. Looking past the ABI probe would
-// report a missing setter instead of the incompatible ABI.
-#undef strategy_create
-#undef strategy_free
+#if defined(PFH_OLD_ABI)
+// Looking past the ABI probe would report a missing setter instead of ABI 7.
 PF_API int pf_abi_version() { return 7; }
 PF_API pf_strategy_t strategy_create(const char*) { return nullptr; }
 PF_API void strategy_free(pf_strategy_t) {}
@@ -24,11 +21,9 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t*, int count,
     report->total_trades = *static_cast<int*>(strategy) + count;
 }
 
-#if defined(PFH_PUBLIC_REPORT_FREE)
-// A public export must not satisfy the required tagged lookup.
-#undef report_free
-#endif
+#if !defined(PFH_MISSING_REPORT_FREE)
 PF_API void report_free(pf_report_t*) {}
+#endif
 #endif
 
 }  // extern "C"

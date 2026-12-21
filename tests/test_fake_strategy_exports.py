@@ -162,12 +162,12 @@ def main() -> int:
     command = ["nm", "-gU"] if darwin else ["nm", "-D", "--defined-only"]
     result = subprocess.run([*command, str(plugin)], check=True, text=True, capture_output=True)
     symbols = defined_symbols(result.stdout, darwin)
-    required = {"pf_abi_version", "pf_abi10_strategy_create", "pf_abi10_run_backtest_full"}
+    required = {"pf_abi_version", "strategy_create", "run_backtest_full"}
     if not required.issubset(symbols):
         raise RuntimeError("false pass: nm did not report the default fake's required exports")
-    if symbols.intersection({"strategy_create", "run_backtest_full"}):
-        raise RuntimeError("default fake exports untagged strategy entries")
-    forbidden = sorted(name for name in symbols if re.sub(r"^pf_abi\d+_", "", name) in DENIED)
+    if any(re.match(r"pf_abi\d+_", name) for name in symbols):
+        raise RuntimeError("default fake exports ABI-prefixed strategy entries")
+    forbidden = sorted(symbols.intersection(DENIED))
     if forbidden:
         raise RuntimeError("default fake defines selected exports: " + ", ".join(forbidden))
     print("default fake source and defined-export guards passed")

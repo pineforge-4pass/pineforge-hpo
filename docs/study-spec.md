@@ -1087,7 +1087,7 @@ The native executable accepts additional flags without extending StudySpec v1:
   and unchanged runs; any other value fails initialization (exit 1, failure code
   `hpo_study_spec_invalid`, arguments `{"reason":"study"}`, message
   `syminfo.series_origin_ms must be a positive integer`). A plugin without
-  the `pf_abi10_strategy_set_syminfo_metadata` export keeps working when neither key is declared;
+  the `strategy_set_syminfo_metadata` export keeps working when neither key is declared;
   with `mincontract` or `series_origin_ms`, each trial fails with a `trial_error` naming
   the key, and the run exits 2 because no trial is feasible.
   Missing fields and empty strings keep engine defaults; other catalog keys are ignored.

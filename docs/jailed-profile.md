@@ -126,10 +126,9 @@ The native executor creates a validation handle on the main thread before
 starting workers or a batch (one extra create and free per study, only with the
 variable present). The engine would otherwise attach the arena lazily, from the
 first report on whichever worker thread gets there first, and the first attach is
-not thread-safe. With the arena variable present it installs the
-all-zero version-1 bounded-memory tables descriptor, then calls
-`strategy_require_report_scratch_arena_v1`. For ABI 10 the loader resolves
-`pf_abi10_strategy_set_scratch_tables_v1` and `pf_abi10_strategy_require_report_scratch_arena_v1`.
+not thread-safe. With the arena variable present, the ABI 10 adapter calls
+`strategy_set_scratch_tables_v1` to install the all-zero version-1 bounded-memory
+tables descriptor, then calls `strategy_require_report_scratch_arena_v1`.
 No trial settings or execution are applied to this validation handle.
 A failure propagates with its engine code
 and arguments, exits 1, and publishes no result file.
