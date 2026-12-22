@@ -996,13 +996,13 @@ class AdmissionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "compare"):
                 self.policy.compare_paths(response)
 
-    def run_compare_case(self, mode, pages, *, admitted_docs=True):
+    def run_compare_case(self, mode, response, *, admitted_docs=True):
         """Exercise real entry points; replace only the remote GitHub API."""
         import base64
         import hashlib
 
         repo, base, head = "owner/project", "a" * 40, "b" * 40
-        compare = f"repos/{repo}/compare/{base}...{head}?per_page=100&page="
+        compare = f"repos/{repo}/compare/{base}...{head}"
         responses = {
             f"repos/{repo}/collaborators/{login}/permission": {"permission": "write"}
             for login in ("author", "actor", "rerunner")
@@ -1045,14 +1045,15 @@ class AdmissionTests(unittest.TestCase):
 
         def remote(endpoint):
             requests.append(endpoint)
-            if endpoint.startswith(compare):
-                page = int(endpoint.removeprefix(compare))
-                if page not in pages:
-                    raise subprocess.CalledProcessError(1, ["gh", "api", endpoint])
-                response = pages[page]
+            address, _, query = endpoint.partition("?")
+            if address == compare:
                 if isinstance(response, Exception):
                     raise response
-                return copy.deepcopy(response)
+                # GitHub lists the files of a comparison on its first page alone.
+                page = dict(item.split("=") for item in query.split("&")).get("page")
+                return copy.deepcopy(
+                    response if page in (None, "1") else {"files": None}
+                )
             return copy.deepcopy(responses[endpoint])
 
         needs = {
@@ -1106,98 +1107,74 @@ class AdmissionTests(unittest.TestCase):
             if output.exists()
             else {}
         )
-        compared = [endpoint for endpoint in requests if endpoint.startswith(compare)]
-        return status, verdict, values, compared, compare
+        asked = sum(endpoint.startswith(compare) for endpoint in requests)
+        return status, verdict, values, asked
 
     @staticmethod
-    def docs_page(start=0, count=100):
-        return {
-            "files": [
-                {"filename": f"docs/{index:04d}.md", "status": "modified"}
-                for index in range(start, start + count)
-            ]
-        }
+    def docs_files(count):
+        return [
+            {"filename": f"docs/{index:04d}.md", "status": "modified"}
+            for index in range(count)
+        ]
 
-    def test_compare_full_page_is_not_complete_without_a_short_continuation(self):
-        with self.assertRaisesRegex(ValueError, "compare"):
-            self.policy.compare_paths(self.docs_page())
-        for mode in ("admit", "result"):
-            with self.subTest(mode=mode):
-                status, verdict, values, requested, prefix = self.run_compare_case(
-                    mode, {1: self.docs_page(), 2: {"files": []}}
-                )
-                self.assertEqual(status, 0, verdict)
-                self.assertEqual(verdict["verdict"], "PASS")
-                self.assertEqual(requested, [prefix + "1", prefix + "2"])
-                if mode == "admit":
-                    self.assertEqual(values["docs_only"], "true")
-                    self.assertEqual(values["code"], "false")
-                    self.assertEqual(values["allowed"], "true")
+    def test_compare_takes_the_whole_list_from_the_first_page(self):
+        for count in (1, 99, 100, 101, 299):
+            for mode in ("admit", "result"):
+                with self.subTest(count=count, mode=mode):
+                    status, verdict, values, asked = self.run_compare_case(
+                        mode, {"files": self.docs_files(count)}
+                    )
+                    self.assertEqual(status, 0, verdict)
+                    self.assertEqual(verdict["verdict"], "PASS")
+                    self.assertEqual(asked, 1)
+                    if mode == "admit":
+                        self.assertEqual(values["docs_only"], "true")
+                        self.assertEqual(values["code"], "false")
+                        self.assertEqual(values["allowed"], "true")
 
-    def test_compare_code_after_one_hundred_docs_cannot_skip_heavy_proofs(self):
-        pages = {
-            1: self.docs_page(),
-            2: {"files": [{"filename": "src/x.cpp", "status": "modified"}]},
-        }
-        for mode in ("admit", "result"):
-            with self.subTest(mode=mode):
-                status, verdict, values, requested, prefix = self.run_compare_case(
-                    mode, pages, admitted_docs=False
-                )
-                self.assertEqual(status, 0, verdict)
-                self.assertEqual(verdict["verdict"], "PASS")
-                self.assertEqual(requested, [prefix + "1", prefix + "2"])
-                if mode == "admit":
-                    self.assertEqual(values["docs_only"], "false")
-                    self.assertEqual(values["code"], "true")
-                    self.assertEqual(values["allowed"], "true")
-        status, verdict, _, requested, prefix = self.run_compare_case(
-            "result", pages, admitted_docs=True
-        )
-        self.assertEqual(status, 1, verdict)
-        self.assertEqual(verdict["verdict"], "REFUSED")
-        self.assertEqual(requested, [prefix + "1", prefix + "2"])
-
-    def test_compare_three_thousand_rows_are_refused_in_both_modes(self):
-        pages = {page: self.docs_page((page - 1) * 100) for page in range(1, 31)}
-        for mode in ("admit", "result"):
-            with self.subTest(mode=mode):
-                status, verdict, values, requested, prefix = self.run_compare_case(
-                    mode, pages
-                )
-                self.assertEqual(status, 1, verdict)
-                self.assertEqual(verdict["verdict"], "REFUSED")
-                self.assertEqual(values, {})
-                self.assertEqual(
-                    requested, [prefix + str(page) for page in range(1, 31)]
-                )
-
-    def test_compare_last_short_page_keeps_rename_origins_below_the_cap(self):
-        pages = {page: self.docs_page((page - 1) * 100) for page in range(1, 30)}
-        pages[30] = self.docs_page(2900, 98)
-        pages[30]["files"].append(
+    def test_compare_code_behind_a_long_docs_list_cannot_skip_heavy_proofs(self):
+        for last in (
+            {"filename": "src/x.cpp", "status": "modified"},
             {
                 "filename": "docs/moved.md",
                 "previous_filename": "src/x.cpp",
                 "status": "renamed",
-            }
-        )
+            },
+        ):
+            response = {"files": [*self.docs_files(298), last]}
+            for mode in ("admit", "result"):
+                with self.subTest(mode=mode, last=last):
+                    status, verdict, values, _ = self.run_compare_case(
+                        mode, response, admitted_docs=False
+                    )
+                    self.assertEqual(status, 0, verdict)
+                    self.assertEqual(verdict["verdict"], "PASS")
+                    if mode == "admit":
+                        self.assertEqual(values["docs_only"], "false")
+                        self.assertEqual(values["code"], "true")
+                        self.assertEqual(values["allowed"], "true")
+            status, verdict, _, _ = self.run_compare_case(
+                "result", response, admitted_docs=True
+            )
+            self.assertEqual(status, 1, verdict)
+            self.assertEqual(verdict["verdict"], "REFUSED")
+
+    def test_compare_list_that_may_be_cut_is_refused_in_both_modes(self):
         for mode in ("admit", "result"):
             with self.subTest(mode=mode):
-                status, verdict, values, requested, prefix = self.run_compare_case(
-                    mode, pages, admitted_docs=False
+                status, verdict, values, _ = self.run_compare_case(
+                    mode, {"files": self.docs_files(300)}
                 )
-                self.assertEqual(status, 0, verdict)
-                self.assertEqual(verdict["verdict"], "PASS")
+                self.assertEqual(status, 1, verdict)
+                self.assertEqual(verdict["verdict"], "REFUSED")
                 self.assertEqual(
-                    requested, [prefix + str(page) for page in range(1, 31)]
+                    verdict["reason"],
+                    "GitHub's compare lists at most 300 changed files, "
+                    "so a pull request with that many can't be judged",
                 )
-                if mode == "admit":
-                    self.assertEqual(values["docs_only"], "false")
-                    self.assertEqual(values["code"], "true")
-                    self.assertEqual(values["allowed"], "true")
+                self.assertEqual(values, {})
 
-    def test_compare_unreadable_second_page_refuses_in_both_modes(self):
+    def test_compare_unreadable_list_refuses_in_both_modes(self):
         for response in (
             {},
             {"files": None},
@@ -1207,13 +1184,13 @@ class AdmissionTests(unittest.TestCase):
         ):
             for mode in ("admit", "result"):
                 with self.subTest(mode=mode, response=response):
-                    status, verdict, values, requested, prefix = self.run_compare_case(
-                        mode, {1: self.docs_page(), 2: response}
+                    status, verdict, values, asked = self.run_compare_case(
+                        mode, response
                     )
                     self.assertEqual(status, 1, verdict)
                     self.assertEqual(verdict["verdict"], "REFUSED")
                     self.assertEqual(values, {})
-                    self.assertEqual(requested, [prefix + "1", prefix + "2"])
+                    self.assertEqual(asked, 1)
 
     def test_result_requires_every_job_and_rejects_disagreement(self):
         names = self.policy.RESULT_JOBS
