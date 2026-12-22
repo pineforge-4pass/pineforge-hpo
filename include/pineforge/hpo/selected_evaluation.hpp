@@ -11,10 +11,12 @@ namespace pineforge {
 namespace hpo {
 
 /// Already-planned retained primary counts; no planning is performed by SelectedEvaluation.
+///
+/// Rows of a script bar that the selected start cuts are retained, but in none of these counts.
 struct SelectedExpectedCounts {
-    /// Retained input rows fed to the engine, including preroll.
+    /// Retained input rows the engine uses, including preroll.
     std::uint64_t fed_input_bars = 0;
-    /// Retained script groups fed to the engine, including preroll.
+    /// Retained script groups the engine uses, including preroll.
     std::uint64_t fed_script_bars = 0;
     /// Retained input rows before the selected start.
     std::uint64_t preroll_input_bars = 0;
@@ -49,6 +51,9 @@ struct SelectedEvaluationResult {
 class SelectedEvaluation final {
 public:
     /// Runs exactly once using already-planned bounds, retained rows and expected counts.
+    ///
+    /// Hand over every retained row: @p count is expected.fed_input_bars, or larger by the rows
+    /// of a script bar that @p start_ms cuts. The engine skips those rows itself.
     ///
     /// Settings use the ordinary trial setter sequence. The optional manifest version is checked
     /// against embedded metadata before handle creation. Capture flags are forced on; optional

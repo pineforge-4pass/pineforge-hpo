@@ -233,6 +233,10 @@ PF_API int strategy_selected_window_counts_v1(pf_strategy_t,
     const auto observation = fake_observation();
     *out = {sizeof(*out), 1, observation.run_generation, observation.attempt_serial,
             observation.attempt_generation, 6, 3, 2, 1, 4, 2};
+    if (hit("skips_one_row")) {
+        --out->fed_input_bars;
+        --out->preroll_input_bars;
+    }
     if (hit("counts_header_size"))
         --out->struct_size;
     if (hit("counts_header_version"))
@@ -380,6 +384,8 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t* bars, int count,
     report->net_profit = 12.5;
     report->metrics.all.net_profit = 12.5;
     report->input_bars_processed = hit("processed_input_wrong") ? 4 : 6;
+    if (hit("skips_one_row"))
+        --report->input_bars_processed;
     report->script_bars_processed = hit("processed_script_wrong") ? 2 : 3;
     report->equity_curve_len = hit("curve_short") ? 2 : 3;
     report->equity_curve = new pf_equity_point_t[3]{};
@@ -806,6 +812,24 @@ void test_request_validation(const char* path) {
     (void)run_request(valid);
     require_cleanup(fixture);
 
+    // A start inside a chart bar: all six rows are handed over, the engine skips one of them,
+    // and neither the plan nor the engine's own counts include it.
+    auto cut = valid;
+    cut.expected = {5, 3, 1, 1, 4, 2};
+    fixture.reset("skips_one_row");
+    const auto skipped = run_request(cut);
+    require(skipped.counts.fed_input_bars == 5 && skipped.counts.preroll_input_bars == 1 &&
+                skipped.report.input_bars_processed == 5,
+            "a skipped row was counted as fed");
+    require_cleanup(fixture);
+    // Smaller planned counts alone prove nothing: an engine that read all six rows disagrees.
+    fixture.reset("");
+    const auto disagreement = expect_failure([&] { (void)run_request(cut); },
+                                             "hpo_invariant", "", FailureOrigin::Hpo);
+    require(disagreement == "selected evaluation: native selected counts differ from the plan",
+            "a plan that leaves out a row the engine read was not refused");
+    require_cleanup(fixture);
+
     struct InvalidRequest {
         const char* name;
         const char* diagnostic;
@@ -827,8 +851,10 @@ void test_request_validation(const char* path) {
          [](Request& request) { request.start_ms = -9'007'199'254'740'992LL; }},
         {"end_above_json_safe", "invalid planned selected bounds",
          [](Request& request) { request.end_ms = 9'007'199'254'740'992LL; }},
-        {"fed_input_not_count", "inconsistent planned selected counts",
+        {"fed_input_above_count", "inconsistent planned selected counts",
          [](Request& request) { request.expected = {7, 3, 2, 1, 5, 2}; }},
+        {"fed_input_zero", "inconsistent planned selected counts",
+         [](Request& request) { request.expected = {}; }},
         {"preroll_input_above_fed", "inconsistent planned selected counts",
          [](Request& request) {
              // Match the unsigned subtraction so removing this clause reaches handle creation.
@@ -843,8 +869,9 @@ void test_request_validation(const char* path) {
          }},
         {"window_script_difference", "inconsistent planned selected counts",
          [](Request& request) { request.expected = {6, 3, 2, 1, 4, 3}; }},
-        {"fed_script_above_count", "inconsistent planned selected counts",
-         [](Request& request) { request.expected = {6, 7, 2, 1, 4, 6}; }},
+        {"fed_script_above_fed_input", "inconsistent planned selected counts",
+         // Six script bars fit the six rows handed over, but not the five the engine reads.
+         [](Request& request) { request.expected = {5, 6, 1, 1, 4, 5}; }},
         {"zero_magnifier_samples", "magnifier_samples must be positive",
          [](Request& request) { request.config.magnifier_samples = 0; }},
         {"negative_magnifier_samples", "magnifier_samples must be positive",

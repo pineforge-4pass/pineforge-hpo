@@ -75,7 +75,7 @@ class WindowPlanIdentity:
         if (
             self.schema != "pineforge-hpo-window-plan/v1"
             or self.planner_abi_version != 1
-            or self.self_test_id != "selected-plan-utc-six-hours/v1"
+            or self.self_test_id != "selected-plan-utc-six-hours/v2"
             or not 0 < self.engine_abi_version <= 0xFFFFFFFF
             or not Path(self.build_path).is_absolute()
         ):
@@ -286,7 +286,7 @@ def _associate_window_plan_path(
         engine_static_library_sha256=engine_layout.library_sha256,
         platform_system=platform.system(),
         platform_machine=platform.machine(),
-        self_test_id="selected-plan-utc-six-hours/v1",
+        self_test_id="selected-plan-utc-six-hours/v2",
     ).to_dict()
 
 

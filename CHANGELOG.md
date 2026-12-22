@@ -24,6 +24,9 @@
   `--session-calendar` beside such a file is refused before any trial (exit 1,
   `hpo_cli_usage`).
 - Selected windows accept stable engines from 1.6.2 on; the `transpile` extra allows codegen 2.x.
+- A selected window may start inside a chart bar, as in engine 2.0.0: that bar is left out and the
+  window starts with the next one. With 1.16.0 such a start was refused (`boundary_unaligned`).
+  The planner helper's load-time check is now `selected-plan-utc-six-hours/v2`.
 
 ## 1.16.0 (2026-12-10)
 

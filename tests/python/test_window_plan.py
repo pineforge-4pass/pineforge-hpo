@@ -41,7 +41,7 @@ class WindowPlanIdentityTests(unittest.TestCase):
             "engine_static_library_sha256": "2" * 64,
             "platform_system": "Linux",
             "platform_machine": "x86_64",
-            "self_test_id": "selected-plan-utc-six-hours/v1",
+            "self_test_id": "selected-plan-utc-six-hours/v2",
         }
         self.manifest = {
             "schema_version": 1,
@@ -106,7 +106,7 @@ class WindowPlanIdentityTests(unittest.TestCase):
             ("engine_static_library_sha256", "short"),
             ("platform_system", ""),
             ("platform_machine", 64),
-            ("self_test_id", "selected-plan-utc-six-hours/v2"),
+            ("self_test_id", "selected-plan-utc-six-hours/v1"),
         ):
             malformed.append({**self.block, name: value})
         for value in malformed:

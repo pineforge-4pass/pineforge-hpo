@@ -30,12 +30,14 @@ and the actual snapshot path for runtime provenance.
 
 The helper binds the public exports `pf_selected_plan_version` and
 `pf_plan_selected_primary_v1`. It requires planner version 1 and executes the
-frozen `selected-plan-utc-six-hours/v1` self-test once before returning. Every
-expected field is a literal from the engine v1.7.0 fixture; the loader does not obtain expected
-values from the helper or a manifest. A later engine planner behavior change must bump this
-self-test identifier and its frozen expectations. Hash equality and this one fixture establish
-content identity and a behavioral check; stale helpers that share this behavior still require
-controlled archive/helper build provenance and the real-plugin gates.
+frozen `selected-plan-utc-six-hours/v2` self-test once before returning. It plans the same six
+hours twice: from a start on a whole hour, with the engine v1.7.0 fixture's values, and from a
+start one minute later, with those of engine v2.0.0's planner test. Every expected field is a
+literal; the loader does not obtain expected values from the helper or a manifest. A later
+engine planner behavior change must bump this self-test identifier and its frozen expectations.
+Hash equality and this one fixture establish content identity and a behavioral check; stale
+helpers that share this behavior still require controlled archive/helper build provenance and
+the real-plugin gates.
 
 `PlanRequest` owns the five strings and uses the engine's fixed-width T/E/F/N fields.
 `plan_selected_primary(rows, count, request)` passes the caller's `const pf_bar_t*` unchanged,
@@ -63,10 +65,11 @@ The `pineforge_hpo_window_plan` CTest test reads the real engine helper from
 condition fails when `PFH_REQUIRE_WINDOW_PLAN=1`. Non-PR native CI builds the engine target
 `pineforge_window_plan`, requires its exact `build/lib/libpineforge_window_plan.so` (Linux) or
 `.dylib` (macOS) output, and enables the required mode for CTest. PR core CI does not compile
-the adapter. Real helper vectors cover the golden fixture, request and boundary refusals,
-unordered direct arrays, feed range, clock/pairing, pending pre-roll completion, source swaps,
-in-place growth and shrinkage, snapshot replacement and writable-mode refusal, directory swaps,
-and loaded symbol origin. Loader refusal rows also cover unsafe ancestry and FIFO sources.
+the adapter. Real helper vectors cover the golden fixture, a start inside an hour, request and
+boundary refusals, unordered direct arrays, feed range, clock/pairing, pending pre-roll
+completion, source swaps, in-place growth and shrinkage, snapshot replacement and writable-mode
+refusal, directory swaps, and loaded symbol origin. Loader refusal rows also cover unsafe
+ancestry and FIFO sources.
 Separately labeled unit seams cover exact pointer forwarding, descriptor validation and the
 second missing-export binder on the default fake.
 
@@ -88,6 +91,10 @@ the helper unchanged; no boundary is snapped. An empty cut is passed to the plan
 a possibly null pointer with zero count. An invalid F/E relationship also reaches request
 admission without unsigned range underflow.
 
+E and F must be nominal script opens. T may lie inside a script bar: since engine 2.0.0 the
+planner leaves that bar out, with all its rows before and after T, and the window starts with
+the next one. T itself is not moved. The planners of engines up to 1.16.0 refused such a start.
+
 Binary search relies on Dataset's existing strict timestamp ordering: the
 `Dataset(std::vector<pf_bar_t>)` constructor checks it, CSV loading uses that constructor, and
 mapped loading calls `check_binary_records`. Preserve the owner's immutability, including mapped
@@ -102,10 +109,11 @@ T/E/F word, previous/next boundaries, and relevant request strings. Helper load/
 propagate unchanged. A successful result with inconsistent counts, masks, timestamp ranges
 or row endpoints throws `hpo_invariant` naming the field.
 
-Validation checks supplied count against the bounded view, the retained-tail equality, the
+Validation checks supplied count against the bounded view, the retained-tail bound, the
 input and script partitions, supplied script groups, used/trimmed pre-roll groups, shortfall,
 both Boolean words and optional timestamp presence/order/ranges. It also independently
-searches the first row at/after T and checks the exact supplied/fed/window row endpoints.
+searches the first row at/after T: the pre-roll must end before it and the window must not
+start before it. The exact supplied/fed/window row endpoints are checked too.
 The helper already admits descriptor size/version/reserved, status/bound/mask encoding,
 option encoding and zero absent timestamps. Planning repeats Boolean and absent-timestamp
 checks for its separately testable raw-result seam; it adds the semantic checks above.
@@ -125,11 +133,14 @@ assumed.
 | `window_input_bars` | `window_input_bars` |
 | `window_script_bars` | `window_script_bars` |
 
-`retained` is exactly the tail beginning at `trim_index` of the bounded cut, with
-`fed_input_bars == supplied_input_bars - trim_index`. Its pointer is the bounded pointer plus
-that offset (preserving a possibly null empty-owner pointer at offset zero). Bars are never
-copied or repacked, and the view retains the original owner. Index additions are bounded by
-DatasetView's constructor checks, and count identities use guarded subtraction.
+`retained` is exactly the tail beginning at `trim_index` of the bounded cut, so it holds
+`supplied_input_bars - trim_index` rows. `fed_input_bars` is the same number, or smaller by the
+rows of a script bar that T cuts: these stay in the tail between the pre-roll and the window,
+the engine skips them, and no fed count includes them. Always hand over the whole tail. Its
+pointer is the bounded pointer plus that offset (preserving a possibly null empty-owner pointer
+at offset zero). Bars are never copied or repacked, and the view retains the original owner.
+Index additions are bounded by DatasetView's constructor checks, and count identities use
+guarded subtraction.
 Cutting and endpoint checking take O(log n) time with constant auxiliary storage; the engine
 planner still walks the bounded rows. Calls are thread-compatible with immutable input and a
 helper whose lifetime spans every call.
@@ -145,11 +156,11 @@ The `pineforge_hpo_selected_planning` test uses the real helper with the same
 `PFH_WINDOW_PLAN_LIB` / `PFH_REQUIRE_WINDOW_PLAN=1` convention and private run directories
 as `pineforge_hpo_window_plan`. Missing helpers report `UNAVAILABLE` and fail in required
 mode. Hand-derived five-minute fixtures cover two folds, bounded-view equivalence, exact
-pointer offsets and owner lifetime, empty input, zero pre-roll, shortfall, pending pre-roll
-and an unsealed window tail. Direct real-helper arrays establish out-of-range and unordered
-refusals, with conversion through a labeled internal seam. Separate hand-built results
-exercise validation failures and internal-error vocabulary. These are predictions; real-plugin
-execution and native count/trade parity remain separate gates.
+pointer offsets and owner lifetime, empty input, zero pre-roll, shortfall, pending pre-roll,
+starts inside a script bar and an unsealed window tail. Direct real-helper arrays establish
+out-of-range and unordered refusals, with conversion through a labeled internal seam. Separate
+hand-built results exercise validation failures and internal-error vocabulary. These are
+predictions; real-plugin execution and native count/trade parity remain separate gates.
 
 ## Selected-window plugin binding and OOS evaluation
 

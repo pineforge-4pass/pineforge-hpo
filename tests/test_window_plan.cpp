@@ -48,6 +48,7 @@ struct WindowPlanTestAccess {
         return helper;
     }
     static PlanFn raw_bridge(const WindowPlanHelper& helper) { return helper.plan_; }
+    static void self_test(const WindowPlanHelper& helper) { helper.self_test(); }
     static void require_plan_export(void* library) { (void)WindowPlanHelper::bind_plan(library); }
 };
 
@@ -238,6 +239,20 @@ pf_selected_plan_result_v1 golden() {
     return result;
 }
 
+pf_selected_plan_result_v1 cut_hour_plan() {
+    // T=03:01 lies inside the hour from 03:00, so that hour is neither pre-roll nor window: its
+    // sixty rows are supplied but not fed. Hours 01 and 02 are the pre-roll and the window starts
+    // at 04:00. Independent literals from engine tests/test_selected_primary_plan.cpp:738-751.
+    auto result = golden();
+    result.supplied_script_bars = 5;
+    result.fed_input_bars = 240;
+    result.fed_script_bars = 4;
+    result.window_input_bars = 120;
+    result.window_script_bars = 2;
+    result.window_first_data_ms = 1704081600000LL;
+    return result;
+}
+
 void expect_exact(const pfh::PlanResult& actual, const pf_selected_plan_result_v1& expected) {
     // Every byte is a declared field in this pinned 248-byte layout, including the option.
     require(std::memcmp(&actual.raw, &expected, sizeof(expected)) == 0,
@@ -291,7 +306,30 @@ int unit_bridge(const pf_selected_plan_request_v1* descriptor, const pf_bar_t* r
     return probe.bridge_return;
 }
 
+// Answers the loader's two self-test requests. The older planner refuses a start inside an hour.
+int current_planner(const pf_selected_plan_request_v1* descriptor, const pf_bar_t*,
+                    std::uint64_t, pf_selected_plan_result_v1* out) {
+    *out = descriptor->start_ms == 1704078060000LL ? cut_hour_plan() : golden();
+    return 0;
+}
+
+int older_planner(const pf_selected_plan_request_v1* descriptor, const pf_bar_t*,
+                  std::uint64_t, pf_selected_plan_result_v1* out) {
+    *out = descriptor->start_ms == 1704078060000LL
+               ? refusal(3, "start_ms", 0, 1704078060000LL, 1704078000000LL, 1704081600000LL)
+               : golden();
+    return 0;
+}
+
 void unit_rows() {
+    row("unit-self-test-asks-for-a-start-inside-an-hour", [] {
+        // False pass: only the whole-hour start is checked, so a helper of an older engine loads
+        // and answers differently later.
+        Access::self_test(Access::unit_bridge(current_planner));
+        expect_reason("window_plan_self_test",
+                      [] { Access::self_test(Access::unit_bridge(older_planner)); },
+                      "selected-plan-utc-six-hours/v2 differs");
+    });
     row("unit-no-copy-and-request-descriptors", [] {
         // Unit seam only: no library, version compatibility or self-test claim.
         auto helper = Access::unit_bridge(unit_bridge);
@@ -476,7 +514,7 @@ void real_vectors(const pfh::WindowPlanHelper& helper) {
     const auto input = bars();
     row("real-golden-and-snapshot-symbol-origin", [&] {
         require(helper.version() == 1, "real helper version differs");
-        require(std::string(helper.self_test_id()) == "selected-plan-utc-six-hours/v1",
+        require(std::string(helper.self_test_id()) == "selected-plan-utc-six-hours/v2",
                 "self-test ID differs");
         require(helper.snapshot_path().is_absolute() &&
                     helper.snapshot_path() != helper.source_path(),
@@ -499,16 +537,21 @@ void real_vectors(const pfh::WindowPlanHelper& helper) {
         require(std::memcmp(input.data(), before.data(), input.size() * sizeof(pf_bar_t)) == 0,
                 "real planner changed immutable rows");
     });
-    row("real-boundary-T-E-F-plus-one-minute", [&] {
-        const std::array<pf_selected_plan_result_v1, 3> expected{{
-            refusal(3, "start_ms", 0, 1704078060000LL, 1704078000000LL, 1704081600000LL),
+    row("real-start-one-minute-inside-an-hour", [&] {
+        // Engine 2.0.0 accepts T=03:01; up to 1.16.0 this was a refusal of start_ms.
+        auto wanted = request();
+        wanted.start_ms += 60000;
+        expect_exact(helper.plan_selected_primary(input.data(), input.size(), wanted),
+                     cut_hour_plan());
+    });
+    row("real-boundary-E-F-plus-one-minute", [&] {
+        const std::array<pf_selected_plan_result_v1, 2> expected{{
             refusal(3, "end_ms", 1, 1704088860000LL, 1704088800000LL, 1704092400000LL),
             refusal(3, "fed_start_ms", 2, 1704067260000LL, 1704067200000LL, 1704070800000LL)}};
-        for (unsigned boundary = 0; boundary < 3; ++boundary) {
+        for (unsigned boundary = 0; boundary < 2; ++boundary) {
             auto changed = request();
-            if (boundary == 0) changed.start_ms += 60000;
-            if (boundary == 1) changed.end_ms += 60000;
-            if (boundary == 2) changed.fed_start_ms += 60000;
+            if (boundary == 0) changed.end_ms += 60000;
+            if (boundary == 1) changed.fed_start_ms += 60000;
             expect_exact(helper.plan_selected_primary(input.data(), input.size(), changed),
                          expected[boundary]);
         }

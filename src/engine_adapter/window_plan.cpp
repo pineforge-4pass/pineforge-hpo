@@ -638,7 +638,8 @@ PlanResult WindowPlanHelper::plan_selected_primary(const pf_bar_t* rows, std::si
 }
 
 void WindowPlanHelper::self_test() const {
-    // selected-plan-utc-six-hours/v1, frozen against the engine v1.7.0 C fixtures.
+    // selected-plan-utc-six-hours/v2: a start on a whole hour, frozen against the engine v1.7.0
+    // C fixtures, and a start one minute into an hour, frozen against engine v2.0.0's planner test.
     // A later planner behavior change must bump the ID, never learn expectations at load time.
     static const std::array<pf_bar_t, 360> rows = [] {
         std::array<pf_bar_t, 360> result{};
@@ -649,37 +650,57 @@ void WindowPlanHelper::self_test() const {
         }
         return result;
     }();
-    const PlanRequest request{
-        1704078000000LL, 1704088800000LL, 1704067200000LL, 2,
-        "1", "60", "UTC", "UTC", "", true};
-    bool matches = false;
+    struct StartCase {
+        std::int64_t start_ms;
+        std::uint64_t supplied_script_bars;
+        std::uint64_t fed_input_bars;
+        std::uint64_t fed_script_bars;
+        std::uint64_t window_input_bars;
+        std::uint64_t window_script_bars;
+        std::int64_t window_first_data_ms;
+    };
+    // 03:00 and 03:01. The second start cuts the hour from 03:00: its sixty rows are not fed and
+    // the window starts at 04:00. Every other field is the same for both starts.
+    static constexpr std::array<StartCase, 2> cases{{
+        {1704078000000LL, 6, 300, 5, 180, 3, 1704078000000LL},
+        {1704078060000LL, 5, 240, 4, 120, 2, 1704081600000LL}}};
+    bool matches = true;
     try {
-        const auto result = plan_selected_primary(rows.data(), rows.size(), request).raw;
-        const bool fields_match =
-            result.struct_size == 248 && result.version == 1 &&
-            result.status == 0 && result.bound == -1 &&
-            result.value_ms == 0 && result.previous_boundary_ms == 0 &&
-            result.next_boundary_ms == 0 &&
-            result.supplied_input_bars == 360 && result.supplied_script_bars == 6 &&
-            result.available_script_bars == 3 && result.used_script_bars == 2 &&
-            result.trimmed_script_bars == 1 && result.trim_index == 60 &&
-            result.fed_input_bars == 300 && result.fed_script_bars == 5 &&
-            result.preroll_input_bars == 120 && result.window_input_bars == 180 &&
-            result.window_script_bars == 3 && result.trim_start_ms == 1704070800000LL &&
-            result.preroll_first_bar_ms == 1704070800000LL &&
-            result.preroll_last_bar_ms == 1704074400000LL &&
-            result.supplied_first_data_ms == 1704067200000LL &&
-            result.supplied_last_data_ms == 1704088740000LL &&
-            result.fed_first_data_ms == 1704070800000LL &&
-            result.fed_last_data_ms == 1704088740000LL &&
-            result.window_first_data_ms == 1704078000000LL &&
-            result.window_last_data_ms == 1704088740000LL &&
-            result.present_mask == 255 && result.shortfall == 0 &&
-            result.complete_pending_preroll_at_horizon == 0 && result.reserved == 0;
-        const bool option_empty =
-            std::all_of(std::begin(result.option), std::end(result.option),
-                        [](char byte) { return byte == 0; });
-        matches = fields_match && option_empty;
+        for (const auto& wanted : cases) {
+            const PlanRequest request{
+                wanted.start_ms, 1704088800000LL, 1704067200000LL, 2,
+                "1", "60", "UTC", "UTC", "", true};
+            const auto result = plan_selected_primary(rows.data(), rows.size(), request).raw;
+            const bool fields_match =
+                result.struct_size == 248 && result.version == 1 &&
+                result.status == 0 && result.bound == -1 &&
+                result.value_ms == 0 && result.previous_boundary_ms == 0 &&
+                result.next_boundary_ms == 0 &&
+                result.supplied_input_bars == 360 &&
+                result.supplied_script_bars == wanted.supplied_script_bars &&
+                result.available_script_bars == 3 && result.used_script_bars == 2 &&
+                result.trimmed_script_bars == 1 && result.trim_index == 60 &&
+                result.fed_input_bars == wanted.fed_input_bars &&
+                result.fed_script_bars == wanted.fed_script_bars &&
+                result.preroll_input_bars == 120 &&
+                result.window_input_bars == wanted.window_input_bars &&
+                result.window_script_bars == wanted.window_script_bars &&
+                result.trim_start_ms == 1704070800000LL &&
+                result.preroll_first_bar_ms == 1704070800000LL &&
+                result.preroll_last_bar_ms == 1704074400000LL &&
+                result.supplied_first_data_ms == 1704067200000LL &&
+                result.supplied_last_data_ms == 1704088740000LL &&
+                result.fed_first_data_ms == 1704070800000LL &&
+                result.fed_last_data_ms == 1704088740000LL &&
+                result.window_first_data_ms == wanted.window_first_data_ms &&
+                result.window_last_data_ms == 1704088740000LL &&
+                result.present_mask == 255 && result.shortfall == 0 &&
+                result.complete_pending_preroll_at_horizon == 0 && result.reserved == 0;
+            const bool option_empty =
+                std::all_of(std::begin(result.option), std::end(result.option),
+                            [](char byte) { return byte == 0; });
+            matches = matches && fields_match && option_empty;
+        }
     } catch (const std::exception& error) {
         unavailable("window_plan_self_test", std::string(self_test_id()) + ": " + error.what());
     }
