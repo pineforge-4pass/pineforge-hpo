@@ -3069,10 +3069,10 @@ struct TrialContextPlan {
 bool restore_context_tpe_history(
     pfh::TpeSampler& sampler, const pfh::detail::WarmHistory& history,
     const pfh::SearchSpace& space, const pfh::detail::ContinuationDataContext& context,
-    std::uint64_t replay_batch, const std::string& checkpoint) {
+    const std::string& checkpoint) {
     pfh::detail::validate_warm_history_context(history, space, &context);
-    return history.binary ? sampler.warm_start(history.binary, replay_batch, checkpoint)
-                          : sampler.warm_start(history.observations, replay_batch, checkpoint);
+    return history.binary ? sampler.warm_start(history.binary, checkpoint)
+                          : sampler.warm_start(history.observations, checkpoint);
 }
 
 // Internal prepared studies can bypass prepare(), so admission belongs before even the
@@ -3491,9 +3491,8 @@ StudyResult run_study_contexts(
             pfh::detail::sampler_checkpoint_numeric_identity(sampler.sampler_state());
         if (options.warm_history) {
             // A rolling study never restores a checkpoint, so it rebuilds the trainable history
-            // from the parent's rows in id order (replay batch 0 and an empty checkpoint, exactly
-            // as a lag-one continuation does).
-            const auto replay_batch = (rolling || options.batch_lag != 0) ? 0 : batch_size;
+            // from the parent's rows in id order (an empty checkpoint, exactly as a lag-one
+            // continuation does).
             const auto state = (rolling || options.batch_lag != 0)
                 ? std::string{} : options.warm_history->sampler_state;
             try {
@@ -3503,11 +3502,11 @@ StudyResult run_study_contexts(
                     const pfh::detail::ContinuationDataContext context(
                         options.context_selector->catalogue().canonical_descriptor());
                     options.tpe_warm_restored = restore_context_tpe_history(
-                        sampler, *options.warm_history, space, context, replay_batch, state);
+                        sampler, *options.warm_history, space, context, state);
                 } else {
                     options.tpe_warm_restored = options.warm_history->binary
-                        ? sampler.warm_start(options.warm_history->binary, replay_batch, state)
-                        : sampler.warm_start(options.warm_history->observations, replay_batch, state);
+                        ? sampler.warm_start(options.warm_history->binary, state)
+                        : sampler.warm_start(options.warm_history->observations, state);
                 }
             } catch (const std::exception& error) {
                 throw pfh::detail::WarmStartError(error.what());

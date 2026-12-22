@@ -207,6 +207,53 @@ class StudySpecTest(unittest.TestCase):
             self.assertIn("unknown dataset ids: missing", message)
             self.assertIn("non-negative integer", message)
 
+    def test_objective_refuses_retired_words_and_names_the_right_one(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "study.json"
+            for field, value, expected in (
+                ("requires", [], "it never had an effect; remove it"),
+                ("requires", ["trades"], "it never had an effect; remove it"),
+                ("config", {}, "it never had an effect; remove it"),
+                ("config", {"note": 1}, "it never had an effect; remove it"),
+                ("nan_policy", "reject", "write fail_trial instead of reject"),
+                ("division_by_zero", "reject", "write fail_trial instead of reject"),
+            ):
+                with self.subTest(field=field, value=value):
+                    document = valid_document()
+                    document["objective"][field] = value
+                    path.write_text(json.dumps(document), encoding="utf-8")
+                    with self.assertRaises(StudySpecError) as caught:
+                        load_study_spec(path)
+                    self.assertEqual(
+                        [str(issue) for issue in caught.exception.issues],
+                        [f"$.objective.{field}: {expected}"],
+                    )
+
+    def test_objective_policies_take_fail_trial_or_their_one_other_word(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "study.json"
+            for field, other in (
+                ("nan_policy", "propagate"),
+                ("division_by_zero", "signed_infinity"),
+            ):
+                document = valid_document()
+                for value in ("fail_trial", other):
+                    document["objective"][field] = value
+                    path.write_text(json.dumps(document), encoding="utf-8")
+                    objective = load_study_spec(path).objective
+                    self.assertEqual(getattr(objective, field), value)
+                for value in ("abort", None, ["fail_trial"]):
+                    document["objective"][field] = value
+                    path.write_text(json.dumps(document), encoding="utf-8")
+                    with self.assertRaisesRegex(
+                        StudySpecError, f"{field}: must be fail_trial or {other}"
+                    ):
+                        load_study_spec(path)
+                del document["objective"][field]
+                path.write_text(json.dumps(document), encoding="utf-8")
+                objective = load_study_spec(path).objective
+                self.assertEqual(getattr(objective, field), "fail_trial")
+
     def test_rejects_unknown_sampler_nonportable_seed_and_ignored_config(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             for sampler, expected in (

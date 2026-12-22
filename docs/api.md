@@ -243,7 +243,7 @@ follow their maximum, independent of block/row ordering.
 | Python `warm_start_metadata(study, file, native=...)` | JSON preflight or native binary preflight. Binary use needs the native executable, not a compiler or engine plugin. |
 | Python `encode_warm_block(study, trials, sampler_state=None)` | Returns validated rows sorted by ID; the optional keyword-only checkpoint appends a state block. |
 | Python `write_warm_block(stream, study, trials, sampler_state=None)` | Writes rows and optional state to a binary stream and returns its byte count. Concatenate chunks without separators. |
-| C++ `TpeSampler::warm_start(shared_ptr<const WarmStartSource>, batch, state)` | A pristine sampler retains immutable shared rows, validates and reconstructs without proposal replay. A matching optional checkpoint restores exact state. |
+| C++ `TpeSampler::warm_start(shared_ptr<const WarmStartSource>, state)` | A pristine sampler retains immutable shared rows, validates and reconstructs without proposal replay. A matching optional checkpoint restores exact state. |
 
 `WarmStartSource` rows must have strictly increasing unique IDs, valid typed
 parameters in search-space declaration order and optional finite feasible
@@ -270,9 +270,9 @@ total rows across blocks and int32 indices for at most 2^31 grid/choice values.
 
 TPE warm start never replays historical proposals. New result checkpoints preserve
 exact continuation for the same sampler implementation and numerical build; legacy
-row-only histories reconstruct deterministically instead. The existing batch argument
-remains source-compatible but is ignored. See the continuation controls and sampler
-rules for the explicit legacy compatibility change.
+row-only histories reconstruct deterministically instead. The batch argument had no
+effect since then; 2.0.0 removes it. See the continuation controls and sampler rules
+for the explicit legacy compatibility change.
 
 Full-history model construction and density evaluation parallelize independent
 dimensions on a persistent worker pool once the history is large enough.
@@ -294,7 +294,7 @@ and density ratios reduce in declaration order. No model-behavior flag or change
 | Native `run ... --warm-start FILE` | Same input formats, checks, samplers and billing contract. |
 | `space-info --spec STUDY [--warm-start FILE]` | Read-only JSON with `cardinality`, `tried`, `remaining`, `space_hash`; no compilation, plugin loading or dataset access. |
 | Python `prepare_run(..., warm_start=FILE)` | Preflight, then return native argv and artifact metadata without launching. |
-| C++ `TpeSampler::warm_start(history, replay_batch_size, sampler_state)` | Import candidates and optional finite objectives; return whether the optional checkpoint restored exact state. The legacy batch argument is retained but ignored in 0.7.0. |
+| C++ `TpeSampler::warm_start(history, sampler_state)` | Import candidates and optional finite objectives; return whether the optional checkpoint restored exact state. |
 
 `space-info` uses the count of **unique attempted vectors**, not successful observations.
 `cardinality` and `remaining` are `null` for continuous or uint64-overflowing spaces.
@@ -302,7 +302,9 @@ It returns zero even when `remaining == 0`; a study run refuses such a parent.
 Finite `without_replacement` continuation budgets cannot exceed `remaining`;
 `exhaustive` continuation budgets must equal it. Invalid warm budgets fail with exit 4.
 `load_study_spec(..., continuation=True)` defers those budget checks to warm preflight;
-ordinary, non-continuation validation remains unchanged.
+ordinary, non-continuation validation remains unchanged. With `recorded=True` it reads
+the file of a study that has already run: objective words that 2.0.0 refuses in a new
+study are accepted there and have no effect.
 
 | Exit | Meaning |
 | --- | --- |

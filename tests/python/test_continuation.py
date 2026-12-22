@@ -19,7 +19,7 @@ from pineforge_hpo.continuation import (
     space_hash,
     space_info,
 )
-from pineforge_hpo.study_spec import load_study_spec
+from pineforge_hpo.study_spec import StudySpecError, load_study_spec
 
 
 class ContinuationTests(unittest.TestCase):
@@ -129,6 +129,34 @@ class ContinuationTests(unittest.TestCase):
         ):
             self.parent.write_text(json.dumps(document))
             self.assertEqual(space_info(self.study, self.parent)["tried"], 2)
+
+    def test_results_of_studies_with_retired_objective_words_continue(self):
+        older = copy.deepcopy(self.document)
+        older["objective"].update(
+            requires=["trades"],
+            config={"note": 1},
+            nan_policy="reject",
+            division_by_zero="reject",
+        )
+        older_spec = self.root / "older.json"
+        older_spec.write_text(json.dumps(older))
+        with self.assertRaises(StudySpecError):
+            load_study_spec(older_spec, continuation=True)
+        trials = [
+            {key: value for key, value in trial.items() if not key.startswith("space")}
+            for trial in self.trials
+        ]
+        for origin in ({"study_spec": older}, {"study": older_spec.name}):
+            with self.subTest(origin=next(iter(origin))):
+                self.parent.write_text(json.dumps({"trials": trials, **origin}))
+                self.assertEqual(space_info(self.study, self.parent)["tried"], 2)
+        older["objective"]["nan_policy"] = "abort"
+        older_spec.write_text(json.dumps(older))
+        for origin in ({"study_spec": older}, {"study": older_spec.name}):
+            with self.subTest(refused=next(iter(origin))):
+                self.parent.write_text(json.dumps({"trials": trials, **origin}))
+                with self.assertRaises(WarmStartError):
+                    load_warm_start(self.study, self.parent)
 
     def test_repeated_points_count_once_but_ids_remain_distinct(self):
         self.trials[1]["parameters"] = self.trials[0]["parameters"]

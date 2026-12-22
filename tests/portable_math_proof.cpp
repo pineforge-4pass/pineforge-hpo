@@ -162,12 +162,12 @@ int main(int argc, char** argv) {
                 prefix = load(parent / (entry.first + ".history"));
                 const auto parents = read_history(prefix);
                 history.insert(history.end(), parents.begin(), parents.end());
-                if (parents.size() != 128 || !sampler.warm_start(history, 1,
+                if (parents.size() != 128 || !sampler.warm_start(history,
                         load(parent / (entry.first + ".state"))))
                     throw std::runtime_error(entry.first + ": checkpoint did not restore");
                 std::cout << entry.first << ": restored_sampler_state\n";
             } else {
-                sampler.warm_start(history, 1);
+                sampler.warm_start(history);
             }
             const auto identity = pfh::detail::sampler_checkpoint_numeric_identity(
                 sampler.sampler_state());

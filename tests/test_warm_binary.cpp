@@ -74,7 +74,7 @@ void run(const std::filesystem::path& directory) {
     require(state_history.sampler_state == full_checkpoint,
             "out-of-order checkpoint selection used a stale state");
     pfh::TpeSampler restored(space, 73, pfh::ObjectiveDirection::Maximize);
-    require(restored.warm_start(state_history.binary, 8, state_history.sampler_state),
+    require(restored.warm_start(state_history.binary, state_history.sampler_state),
             "binary checkpoint was not restored");
     write(state_path, single + state_block(full_checkpoint) + state_block(full_checkpoint));
     require(detail::load_warm_history(state_path, space, recorded).sampler_state == full_checkpoint,
@@ -95,13 +95,13 @@ void run(const std::filesystem::path& directory) {
     const auto multi_path = directory / "multi.bin";
     write(multi_path, multiple);
     const auto multi = detail::load_warm_history(multi_path, space, recorded);
-    for (const auto batch : {1U, 2U, 4U, 8U}) {
+    {
         pfh::TpeSampler json(space, 73, pfh::ObjectiveDirection::Maximize, 24);
         pfh::TpeSampler binary(space, 73, pfh::ObjectiveDirection::Maximize, 24);
         pfh::TpeSampler blocks(space, 73, pfh::ObjectiveDirection::Maximize, 24);
-        require(!json.warm_start(legacy.observations, batch), "unexpected JSON replay");
-        require(!binary.warm_start(history.binary, batch), "unexpected binary replay");
-        require(!blocks.warm_start(multi.binary, batch), "unexpected multi-block replay");
+        require(!json.warm_start(legacy.observations), "unexpected JSON replay");
+        require(!binary.warm_start(history.binary), "unexpected binary replay");
+        require(!blocks.warm_start(multi.binary), "unexpected multi-block replay");
         for (std::uint64_t index = 0; index < 24; ++index) {
             const auto expected = json.ask();
             const auto actual = binary.ask();

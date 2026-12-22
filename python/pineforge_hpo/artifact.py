@@ -204,12 +204,6 @@ class StrategyArtifact:
     inputs: tuple[dict[str, Any], ...]
     strategy_params: Mapping[str, Any]
 
-    @property
-    def library_path(self) -> Path:
-        """Compatibility alias for callers that call plugins libraries."""
-
-        return self.plugin_path
-
     def producer_values(
         self,
         study: StudySpec,

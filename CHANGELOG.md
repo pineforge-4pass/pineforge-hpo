@@ -30,6 +30,13 @@
 - Without `--bar-magnifier`, trials follow the script's `use_bar_magnifier`, as in engine 2.0.0;
   before, the magnifier was off. A given `true` or `false` still decides. For C++ callers,
   `BacktestConfiguration::bar_magnifier` is now a `std::optional<bool>`, and empty means not given.
+- `objective.requires` and `objective.config` are refused in a study: they never had an effect.
+  Remove them.
+- `objective.nan_policy` and `objective.division_by_zero` no longer take `reject`, a second word for
+  `fail_trial`: write `fail_trial`. Results of studies that used any of these can still be continued.
+- C++: `TpeSampler::warm_start` loses its `replay_batch_size` argument, which had no effect since
+  0.7.0. Write `warm_start(history, sampler_state)`; a call with a batch size does not compile.
+- Python: `StrategyArtifact.library_path` is removed; use `plugin_path`.
 
 ## 1.16.0 (2026-12-10)
 

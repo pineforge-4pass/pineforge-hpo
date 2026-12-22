@@ -228,7 +228,7 @@ def main():
         write_bars(bars, count, minutes)
         command = [
             "--strategy",
-            str(artifact.library_path),
+            str(artifact.plugin_path),
             "--ohlcv",
             str(bars),
             "--objective",

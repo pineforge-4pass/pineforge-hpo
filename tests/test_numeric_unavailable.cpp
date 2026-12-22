@@ -18,7 +18,7 @@ int main() {
         if (state.find(";flags_sha256:unavailable") == std::string::npos)
             throw std::runtime_error("test did not simulate an unavailable flags hash");
         pineforge::hpo::TpeSampler child(space, 17);
-        if (child.warm_start(std::vector<pineforge::hpo::WarmStartObservation>{}, 1, state))
+        if (child.warm_start(std::vector<pineforge::hpo::WarmStartObservation>{}, state))
             throw std::runtime_error("matching unavailable flags identities restored");
         std::cout << "PASS: matching flags_sha256:unavailable never restores; cached math probe\n";
     } catch (const std::exception& error) {

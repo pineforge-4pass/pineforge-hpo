@@ -218,19 +218,23 @@ public:
     /// Feasible objectives train the same estimator as tell(); other attempts only reserve points.
     /// IDs continue after the largest imported ID. No historical proposals are generated.
     /// A matching sampler_state() checkpoint restores the exact RNG/model state and returns true.
-    /// Without one, history is rebuilt with continuation_seed() and returns false. The retained
-    /// replay_batch_size argument is ignored; legacy histories cannot recover rejection draws.
+    /// Without one, history is rebuilt with continuation_seed() and returns false; legacy
+    /// histories cannot recover rejection draws.
     /// @throws std::invalid_argument for invalid candidates, IDs, or non-finite objectives.
     /// @throws std::logic_error if the sampler is not pristine.
     bool warm_start(const std::vector<WarmStartObservation>& observations,
-                   std::uint64_t replay_batch_size = 0,
                    const std::string& sampler_state = {});
 
     /// Restores exact ordered observations while retaining the immutable source by reference.
     /// Import consumes every row; checkpoint restoration matches the vector overload.
     bool warm_start(std::shared_ptr<const WarmStartSource> source,
-                    std::uint64_t replay_batch_size = 0,
                     const std::string& sampler_state = {});
+
+    /// Refused: until 2.0.0 a batch size without any effect stood second.
+    /// Write warm_start(history, sampler_state).
+    template <class History>
+    bool warm_start(const History& history, std::uint64_t replay_batch_size,
+                    const std::string& sampler_state = {}) = delete;
 
     /// Returns a versioned, checksummed checkpoint bound to the configuration and observations.
     /// No candidate may be outstanding. Preserve this alongside the complete attempted history.

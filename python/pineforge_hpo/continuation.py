@@ -432,7 +432,9 @@ def load_warm_start(
                     "$.strategies[0].search_space",
                     issues,
                 )
-                objective = _parse_objective(embedded["objective"], issues)
+                objective = _parse_objective(
+                    embedded["objective"], issues, recorded=True
+                )
                 if issues:
                     raise ValueError("invalid legacy study_spec space or objective")
                 parent_space = recorded_space(
@@ -447,7 +449,7 @@ def load_warm_start(
                 if not parent_spec.is_absolute():
                     parent_spec = source.parent / parent_spec
                 parent_space = recorded_space(
-                    load_study_spec(parent_spec, continuation=True)
+                    load_study_spec(parent_spec, continuation=True, recorded=True)
                 )
         elif isinstance(document, list):
             trials = document
