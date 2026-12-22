@@ -183,7 +183,7 @@ candidate ordering or scoring for runs that omit them:
 
 | Flag | Contract |
 | --- | --- |
-| `--syminfo FILE` | Apply the instrument lot grid (`mincontract`), then `series_origin_ms`, `mintick`, `pointvalue`, `timezone`, and `session`, after inputs and overrides, in that order. Accept a flat JSON object or `{"syminfo": {...}}`; omitted values keep engine defaults. The Python `run --syminfo FILE` forwards the file unread. |
+| `--syminfo FILE` | Apply the chart symbol's facts after inputs and overrides: the members that the engine's own report reads, in its order, so that a trial and the report of its settings trade the same market. Accept a flat JSON object or `{"syminfo": {...}}`; omitted values keep engine defaults. The Python `run --syminfo FILE` forwards the file unread. |
 | `--session-calendar FILE` | Apply an engine session calendar (`pineforge-symbol-calendar/v1`) as the engine's `symbol_calendar_days`, `symbol_calendar_open:I` and `symbol_calendar_close:I` keys, after `series_origin_ms` and before `mintick`. A malformed calendar, or a `--syminfo` file that already holds `symbol_calendar_` keys, is refused before any trial. The Python `run` checks and forwards the same option. |
 | `--progress-fd N` | Write and flush one JSONL object per terminal trial to an inherited writable descriptor. A single writer emits exactly the objects in the final `trials[]`, in trial-id order. Blocking and non-blocking descriptors are supported; drain pipes while the process runs. |
 | `--max-wall-seconds S` | Positive, finite study wall limit in seconds, including native initialization. Stop taking candidates cooperatively, including inside grid/random batches. |
@@ -198,10 +198,14 @@ For example, append these controls to a native `run` command:
 --output result.json 3>trials.jsonl
 ```
 
-Numeric symbol values must be finite and positive; timezone/session values must
-be strings without embedded NULs. Empty strings and omitted fields are no-ops;
-other catalog fields are ignored. Symbol timezone is distinct from chart timezone.
-The four setters mirror the engine v1.13.0 release harness.
+The chart symbol's object may hold its order and price steps (`qty_step`,
+`mincontract`, `mintick`, `pointvalue`, `variable_tick_size`), its trading hours
+(`timezone`, `session`, `session_kind`, `regular_hours`, `extended_hours`,
+`session_corrections`, `session_holidays`), its names (`country`, `tickerid`,
+`pro_name`), `series_origin_ms`, and further members in `syminfo_metadata` and
+`_pineforge_runner_syminfo`. [API](docs/api.md) gives the form of each. Omitted
+members change nothing, and other catalog fields are ignored. Symbol timezone is
+distinct from chart timezone.
 
 ### Fixed other-symbol feeds (0.8.0)
 
@@ -231,11 +235,27 @@ inline index. The CLI option overrides work.json. Index example:
 ```
 
 Keys are exact script request strings, including exchange prefixes and suffixes.
+A symbol's `syminfo` may hold every fact that the engine's own report reads, among them
+the point value, the trading hours, early closes and holidays;
+[StudySpec](docs/study-spec.md) lists them.
+
+`own_feeds` beside `symbols` holds the exchange's own bars of higher timeframes for the
+chart's symbol, for example its daily bars:
+
+```json
+{"symbols": {}, "own_feeds": {"1D": "btcusdt-1D.csv"}}
+```
+
+When the script requests its own symbol at such a timeframe, a completed period has the
+open, high, low, close and volume of the matching bar. Without one, it is the aggregate
+of the chart's bars.
+
 CSV paths resolve against the index directory (work.json's directory for an inline index).
-For BTCUSDT 4h pass the chart's own bars with `input_tf` and `script_tf` both `"240"`;
-do not aggregate lower-timeframe input into the chart. Include each requested feed and
-sufficient history; there is no network fetching. Initialization validates/hashes once,
-then every fresh trial installs facts/bars/closes through the public C ABI with no file I/O.
+When the index holds bars of another symbol, pass the chart's own bars: for BTCUSDT 4h
+`input_tf` and `script_tf` both `"240"`; do not aggregate lower-timeframe input into the
+chart. Include each requested feed and sufficient history; there is no network fetching.
+Initialization validates/hashes once, then every fresh trial installs facts/bars/closes
+through the public C ABI with no file I/O.
 Index/CSV/setter refusal is exit 1 with `--symbol-feeds:`, before any terminal trial output.
 **`input.symbol` search dimensions are refused (D7)**; such inputs may be fixed only.
 This requires engine/codegen **>= 1.1.0**. The pinned submodules meet this requirement.
@@ -265,9 +285,11 @@ cross-checks the cheap marker/key/hash/version fields. Unknown versions still re
 genuine capability check. Treat third-party builders as part of your trust boundary.
 
 Results record `applied_runtime.symbol_feeds` and `runtime_sha256`. Warm JSON/JSONL/v2
-refuse changed/added/removed feeds or facts; relocating identical files is safe. Empty/omitted
-feeds preserve prior grid/random result content and warm-v2 bytes, except the release-version
-marker. TPE additionally exposes `numeric_build_identity` and `parent_numeric_build_identity`
+refuse changed/added/removed feeds or facts; relocating identical files is safe. Results of an
+earlier version can't be continued once the index holds facts or `own_feeds` that it didn't
+read. Empty/omitted feeds preserve prior grid/random result content and warm-v2 bytes, except
+the release-version marker. TPE additionally exposes `numeric_build_identity` and
+`parent_numeric_build_identity`
 (also in `warm_start` provenance); the parent is null when no compatible-version checkpoint
 was compared. `restored_sampler_state` requires equal, non-null parent/child identities.
 Since 0.9.0, TPE uses pinned, correctly-rounded CORE-MATH binary64 kernels instead of
@@ -317,15 +339,15 @@ python3 tests/test_symbol_feeds_e2e.py --native build/bin/pineforge-hpo-native \
 
 Runtime/plugin gitlinks remain pinned. Evidence and fixture/artifact hashes stay under build.
 
-`mincontract` (since 0.3.1) is the instrument's lot-size grid (TradingView
-`syminfo.mincontract`). Pass the catalog object as is: a number is applied to the
-engine as the metadata keys `qty_step` (the engine floors order quantities to this
-grid, so a percent-of-equity strategy no longer books sub-lot trades) and
-`mincontract` (what `syminfo.mincontract` reads in the script), before `mintick`;
-absent or `null` means no grid and no call. In the object that is read, any other
-value (zero, negative, string, boolean, array, object, or a number outside the double
-range such as `1e999` or `1e-400`) is an initialization error with the message
-`syminfo.mincontract must be a positive finite number` (exit 1, no trial runs). Bare
+`qty_step` and `mincontract` are the instrument's lot sizes. Pass the catalog object as
+is: each number is applied to the engine as the metadata key of its own name, before
+`mintick`. `mincontract` is the smallest tradable quantity (what `syminfo.mincontract`
+reads in the script). The engine cuts order quantities to `qty_step`, or to
+`mincontract` when there is no `qty_step`, so a percent-of-equity strategy books no
+sub-lot trades. Absent or `null` means no value and no call. In the object that is read,
+any other value (zero, negative, string, boolean, array, object, or a number outside the
+double range such as `1e999` or `1e-400`) is an initialization error with a message such
+as `syminfo.mincontract must be a positive finite number` (exit 1, no trial runs). Bare
 `NaN` and `Infinity` are not JSON: the parser rejects them first (exit 1,
 `invalid JSON at byte N`, which does not name the key).
 
@@ -340,12 +362,11 @@ through `strategy_set_syminfo_metadata` as `series_origin_ms`, after `qty_step` 
 Other values fail initialization (exit 1) with
 `syminfo.series_origin_ms must be a positive integer`.
 
-Applying the grid requires the plugin to export `strategy_set_syminfo_metadata`
-(declared in `pineforge.h`) and the engine to honour the `qty_step` key. A plugin
-without the export keeps working when neither `mincontract` nor `series_origin_ms`
-is declared; with either, each trial fails with a `trial_error` that names the key
-and the run exits 2 because no trial is feasible, instead of running without the
-grid or the declared origin.
+A plugin that doesn't export the setter that a member needs keeps working while no such
+member is declared. For the lot sizes and `series_origin_ms` that setter is
+`strategy_set_syminfo_metadata` (declared in `pineforge.h`). With such a member, each
+trial fails with a `trial_error` that names it, and the run exits 2 because no trial is
+feasible, instead of trading another market than the declared one.
 
 SIGTERM and SIGINT produce cooperative `cancelled` stops; a wall limit produces
 `deadline`. In-flight trials may finish, but unstarted candidates are not reported.

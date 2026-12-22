@@ -439,6 +439,56 @@ class SymbolContinuationTests(unittest.TestCase):
             "symbol feeds differ from parent (facts or feed values)",
         )
 
+    def test_feed_identity_covers_days_numbers_and_own_feeds(self) -> None:
+        feed = {
+            "bars": 1,
+            "first_ts": 0,
+            "last_ts": 0,
+            "source_values_sha256": "a" * 64,
+        }
+        feeds = {
+            "own_feeds": {"1D": feed},
+            "symbols": {
+                "reference": {
+                    "facts": {
+                        "mintick": 0.5,
+                        "pointvalue": 2.0,
+                        "session_holidays": ["20291225"],
+                    },
+                    "feeds": {"1D": feed},
+                }
+            },
+        }
+        encoded = oracle.binary(feeds=feeds)
+
+        def decode(record: object) -> None:
+            decode_warm_blocks(
+                self.study,
+                encoded,
+                data_context=self.context,
+                symbol_feeds_record=record,
+            )
+
+        same = copy.deepcopy(feeds)
+        same["symbols"]["reference"]["facts"]["pointvalue"] = 2
+        decode(same)
+        for path, value in (
+            (("symbols", "reference", "facts", "pointvalue"), 2.5),
+            (("symbols", "reference", "facts", "session_holidays"), ["20291226"]),
+            (("own_feeds", "1D", "bars"), 2),
+            (("own_feeds",), {}),
+        ):
+            with self.subTest(path=path):
+                changed = copy.deepcopy(feeds)
+                owner = changed
+                for name in path[:-1]:
+                    owner = owner[name]
+                owner[path[-1]] = value
+                self.assert_rejected(
+                    lambda changed=changed: decode(changed),
+                    "symbol feeds differ from parent (facts or feed values)",
+                )
+
     def test_unbound_binary_bytes_remain_the_independent_legacy_format(self) -> None:
         rows = [
             {

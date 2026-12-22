@@ -107,7 +107,7 @@ pineforge-hpo run path/to/study.json \
 | `objective` | Must use `kind="expression"`. |
 | `sampler` | `grid`, `random`, `dlib_global`, `tpe`, `candidates`, or `sobol`, plus its candidate policy. |
 | `execution` | Sequential or threaded native execution. |
-| `symbol_feeds` | Optional index path or inline index; fixed other-symbol reads only. |
+| `symbol_feeds` | Optional index path or inline index: fixed bars of other symbols, and the chart's own bars of higher timeframes. |
 
 Unknown fields, duplicate JSON keys, and JSON `NaN`/`Infinity` constants are
 rejected.
@@ -128,23 +128,35 @@ or an inline index:
         },
         "feeds": {"240": "data/eth-240.csv", "1D": "data/eth-1D.csv"}
       }
-    }
+    },
+    "own_feeds": {"1D": "data/btc-1D.csv"}
   }
 }
 ```
+
+`symbols` is required but may be empty. `own_feeds` is optional: bars of higher timeframes
+from the chart symbol's own exchange. When the script requests its own symbol at such a
+timeframe, a completed period has the open, high, low, close and volume of the matching bar;
+without one, it is the aggregate of the chart's bars. Weekly and monthly requests without
+their own feed can use the supplied daily bars.
 
 Resolve index paths against work.json, CSVs against the index directory, and inline CSVs
 against work.json. CLI `--symbol-feeds FILE` overrides either form (FILE relative to cwd).
 Keys are exact script request strings, including exchange prefixes/suffixes. No alias
 resolution, aggregation or network fetching occurs. `D/W/M/S` fold to `1D/1W/1M/1S`;
 other timeframes are 1–5 digits of whole minutes or 1–4 digits followed by `D/W/M/S`,
-without leading zeros. Caps: 256 symbols and 256 feeds globally.
+without leading zeros. Caps: 256 symbols and 256 feeds globally, `own_feeds` included.
 
-Entries contain only `syminfo` and/or `feeds`. Installed facts: `tickerid` (as `canonical`),
-`type`, `timezone`, `session`, `currency`, `mintick`; unknown fact keys are ignored.
+Entries contain only `syminfo` and/or `feeds`. Installed facts, the ones that the engine's own
+report reads: `tickerid` (as `canonical`), `type`, `timezone`, `country`, `session`, `currency`,
+`trading_hours`, `regular_hours`, `extended_hours`, `pro_name`, `mintick`, `pointvalue`,
+`session_corrections` and `session_holidays`; unknown fact keys are ignored.
 Absent/null/empty facts set nothing. Text must be nonempty valid UTF-8, at most 256 Unicode
-characters, without U+0000–U+001F controls. `mintick` is a positive finite JSON number, not
-a boolean. Nested `syminfo` catalog objects are supported.
+characters (65536 for `regular_hours` and `extended_hours`), without U+0000–U+001F controls.
+`mintick` and `pointvalue` are positive finite JSON numbers, not booleans.
+`session_corrections` is a list of `[yyyymmdd, hours]` pairs, days with other trading hours;
+`session_holidays` is a list of `yyyymmdd` numbers, days without trading. A fact that the
+engine refuses fails initialization. Nested `syminfo` catalog objects are supported.
 
 CSV requires `timestamp,open,high,low,close`; optional `volume` and `time_close`; other
 columns are ignored. UTF-8/BOM, Unicode decimal digits and whitespace follow the release
@@ -158,7 +170,8 @@ Header-only empty feeds are allowed.
 Native initialization checks/hashes once, including engine setter validation. Every fresh
 strategy receives identical immutable facts/bars/closes before running. Index/CSV/setter
 errors use `--symbol-feeds:` and identify the symbol/timeframe before terminal trial output.
-Use chart-native bars (`input_tf == script_tf`, with bare unit aliases accepted).
+With bars of another symbol, use chart-native bars (`input_tf == script_tf`, with bare unit
+aliases accepted); `own_feeds` alone has no such limit.
 `input.symbol` dimensions remain refused (D7); fixed symbol inputs are supported.
 When a future manifest supplies symbol options, the HPO-side preflight contract
 requires a non-empty list of unique strings and preserves its declaration order.
@@ -191,11 +204,16 @@ of the work file's path/inline index, using the same relative CSV resolution rul
 
 Results expose `applied_runtime.symbol_feeds` and `runtime_sha256`; terminal rows retain
 the record in `space.symbol_feeds`. Its canonicalization is `pf-symbol-feed-barc-close-le-v1`;
-the `symbols` object records each symbol's `facts` and `feeds`. Each feed records `bars`,
-`first_ts`, `last_ts` and `source_values_sha256` (empty feeds omit bounds). Value hash:
+the `symbols` object records each symbol's `facts` and `feeds`, and `own_feeds`, present only
+when the index holds such feeds, the chart's own ones. The days of `session_corrections`
+(`yyyymmdd=hours`) and `session_holidays` (`yyyymmdd`) are recorded as lists of texts. Each
+feed records `bars`, `first_ts`, `last_ts` and `source_values_sha256` (empty feeds omit
+bounds). Value hash:
 SHA-256 of `pineforge:symbol-feed:barc-close-le:v1` plus NUL, then rows packed little-endian
 as five binary64 OHLCV values and two int64 open/close times (`<5dqq`). Paths do not affect
-identity. Warm continuation refuses changed/added/removed feeds/facts before any new trial.
+identity. Warm continuation refuses changed/added/removed feeds/facts before any new trial, so
+results of an earlier version can't be continued once the index holds facts or `own_feeds` that
+it didn't read.
 `space_hash` remains parameters/objective-only; feed identity is separate. No feeds add no
 feed-specific fields; TPE's numeric-identity provenance is independent of symbol feeds.
 
@@ -1070,17 +1088,15 @@ rolling-schedule section of [batching](batching.md).
 
 The native executable accepts additional flags without extending StudySpec v1:
 
-- `--syminfo FILE`: optional positive finite `mincontract` (since 0.3.1), `mintick`
-  and `pointvalue`, optional integer `series_origin_ms` (for engines that have the
-  run option of that name), plus NUL-free string `timezone` and `session`, in flat JSON or
-  `{"syminfo": {...}}`. Apply after inputs/overrides, in
-  mincontract/series_origin_ms/mintick/pointvalue/timezone/session order. `mincontract` is the
-  instrument lot-size grid (TradingView `syminfo.mincontract`): a number reaches
-  the engine as the metadata keys `qty_step` (order quantities are floored to the
-  grid) and `mincontract`; `null` or absent means no grid. In the object that is
-  read, any other value (zero, negative, string, boolean, array, object, or a number
-  outside the double range such as `1e999`) is an initialization error (exit 1,
-  `syminfo.mincontract must be a positive finite number`); bare `NaN` and `Infinity`
+- `--syminfo FILE`: the chart symbol's facts, in flat JSON or `{"syminfo": {...}}`, applied
+  after inputs/overrides. The members and their order are those of the engine's own report;
+  [API](api.md) lists them with their forms. `qty_step` and `mincontract` are the
+  instrument's lot sizes: a number reaches the engine as the metadata key of its own name,
+  and the engine cuts order quantities to `qty_step`, or to `mincontract` (TradingView
+  `syminfo.mincontract`) when there is no `qty_step`; `null` or absent means no value. In the
+  object that is read, any other value (zero, negative, string, boolean, array, object, or a
+  number outside the double range such as `1e999`) is an initialization error (exit 1, for
+  example `syminfo.mincontract must be a positive finite number`); bare `NaN` and `Infinity`
   are not JSON and fail earlier (exit 1, `invalid JSON at byte N`, which does not name
   the key). `series_origin_ms` is the epoch milliseconds of the first bar of the
   TradingView reference series, enabling range-start EMA warm-up and starting
@@ -1091,18 +1107,18 @@ The native executable accepts additional flags without extending StudySpec v1:
   and unchanged runs; any other value fails initialization (exit 1, failure code
   `hpo_study_spec_invalid`, arguments `{"reason":"study"}`, message
   `syminfo.series_origin_ms must be a positive integer`). A plugin without
-  the `strategy_set_syminfo_metadata` export keeps working when neither key is declared;
-  with `mincontract` or `series_origin_ms`, each trial fails with a `trial_error` naming
-  the key, and the run exits 2 because no trial is feasible.
-  Missing fields and empty strings keep engine defaults; other catalog keys are ignored.
+  the `strategy_set_syminfo_metadata` export keeps working while no member that needs it is
+  declared; with a lot size, `series_origin_ms` or `syminfo_metadata`, each trial fails with a
+  `trial_error` naming the key, and the run exits 2 because no trial is feasible.
+  Missing fields keep engine defaults; other catalog keys are ignored.
   Symbol and chart timezones are distinct.
 - `--session-calendar FILE`: an engine session calendar file
   (`pineforge-symbol-calendar/v1`), applied as `symbol_calendar_days`, then
   `symbol_calendar_open:I` and `symbol_calendar_close:I` for each day I, after
   `series_origin_ms` and before `mintick` (rules in [API](api.md)). It works with or
   without `--syminfo`, but not beside a `--syminfo` file that already holds
-  `symbol_calendar_` keys (exit 1, `hpo_cli_usage`). Without this flag such keys in a
-  `--syminfo` file are ignored like the other catalog keys.
+  `symbol_calendar_` keys (exit 1, `hpo_cli_usage`). Without this flag such keys are applied
+  when they stand in the file's `syminfo_metadata`, and ignored elsewhere.
 - `--progress-fd N`: inherited writable descriptor for one flushed terminal-trial
   JSON object per line. One writer prevents interleaving. Each object equals its
   final `trials[]` entry; drain pipes concurrently and do not assume completion

@@ -757,7 +757,7 @@ void observed_routes(const Json& snapshot, const Fixture& fixture, bool prefixes
                     string(event, "session") == facts.session &&
                     detail::field(event, "mintick").real() == facts.mintick &&
                     detail::field(event, "pointvalue").real() == facts.pointvalue &&
-                    detail::field(event, "qty_step").real() == facts.mincontract &&
+                    detail::field(event, "qty_step").real() == 0.0 &&
                     detail::field(event, "mincontract").real() == facts.mincontract &&
                     integer(event, "magnifier") == (market == fixture.a.symbol ? 0 : 1) &&
                     integer(event, "samples") == (market == fixture.a.symbol ? 3 : 7) &&

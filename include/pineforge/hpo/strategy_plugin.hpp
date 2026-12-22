@@ -59,8 +59,9 @@ struct SymbolInfo {
     std::optional<double> mintick;
     /// Positive money-per-price-point multiplier.
     std::optional<double> pointvalue;
-    /// Instrument lot-size grid (TradingView `syminfo.mincontract`); unset means no grid.
-    /// Applied to the engine as the metadata key `qty_step`, and as `mincontract`.
+    /// Smallest tradable quantity (TradingView `syminfo.mincontract`), applied as the metadata
+    /// key `mincontract`; unset means nothing is applied. Without a `qty_step` the engine also
+    /// cuts order sizes to it.
     std::optional<double> mincontract;
     /// Exchange timezone, distinct from the chart timezone; empty means unchanged.
     std::string timezone;
@@ -78,6 +79,22 @@ struct SymbolInfo {
     /// and `symbol_calendar_close:` suffixed with the zero-based day index; empty means
     /// nothing is applied.
     std::vector<std::pair<std::int64_t, std::int64_t>> session_calendar;
+    /// Positive step that order sizes are cut to, applied as the metadata key `qty_step`; unset
+    /// leaves the step to the engine, which then goes by #mincontract.
+    std::optional<double> qty_step = std::nullopt;
+    /// Text members of `syminfo`, each a name the engine's `strategy_set_syminfo_string` knows
+    /// (such as `country`, `tickerid`, `type` or `regular_hours`) and a value that isn't empty.
+    /// They are applied in this order, so a later entry replaces an earlier one of the same name.
+    std::vector<std::pair<std::string, std::string>> strings = {};
+    /// Further numbers of `syminfo`, each a metadata key and its value, applied in this order, so
+    /// a later entry replaces an earlier one of the same key. NaN and infinities reach the engine
+    /// as they are.
+    std::vector<std::pair<std::string, double>> metadata = {};
+    /// Single days with other trading hours, such as an early close: a local date written
+    /// YYYYMMDD and the session text of that day.
+    std::vector<std::pair<std::int32_t, std::string>> session_corrections = {};
+    /// Local days without trading, each written YYYYMMDD.
+    std::vector<std::int32_t> session_holidays = {};
 };
 
 /// @brief RAII wrapper around one compiled PineForge strategy plugin.
@@ -133,16 +150,23 @@ public:
     /// @throws std::runtime_error when the loaded plugin lacks timezone support.
     void set_chart_timezone(pf_strategy_t strategy, const std::string& timezone) const;
 
-    /// Applies the lot grid (metadata keys `qty_step`, then `mincontract`) first, then the
-    /// metadata key `series_origin_ms`, the session calendar metadata keys, mintick,
-    /// pointvalue, exchange timezone, session, and finally the variable tick table when present.
-    /// @throws std::runtime_error when a requested optional setter is unavailable or the
-    ///         plugin refuses a tick table.
+    /// Applies what @p info holds, after checking all of it: the metadata keys `qty_step`,
+    /// `mincontract` and `series_origin_ms`, the session calendar metadata keys, the text
+    /// members, the further metadata numbers, mintick, pointvalue, exchange timezone, session,
+    /// the days with other hours, the holidays and last the variable tick table.
+    /// `qty_step` and `mincontract` are handed over as they are: the engine decides which of the
+    /// two order sizes are cut to.
+    /// @throws std::runtime_error when a requested optional setter is unavailable or the plugin
+    ///         refuses a tick table.
+    /// @throws EngineError when the engine refuses `session_kind`, `regular_hours`,
+    ///         `extended_hours`, a day with other hours or a holiday. Another text member that
+    ///         the engine doesn't keep changes nothing.
     /// @throws std::invalid_argument for a null handle, non-positive numbers, an origin at or
     ///         above 2^53, a session calendar day out of range or out of order, or embedded NUL.
     void set_symbol_info(pf_strategy_t strategy, const SymbolInfo& info) const;
 
-    /// Installs fixed other-symbol facts and bars into a fresh strategy handle.
+    /// Installs fixed other-symbol facts and bars, and the chart's own bars of other timeframes,
+    /// into a fresh strategy handle.
     /// @throws std::runtime_error naming a missing setter or refused symbol/timeframe.
     void set_symbol_feeds(pf_strategy_t strategy, const SymbolFeeds& symbols) const;
 
@@ -238,10 +262,14 @@ private:
     using StrategySetSymbolDoubleFn = void (*)(pf_strategy_t, double);
     using StrategySetSymbolMetadataFn = void (*)(pf_strategy_t, const char*, double);
     using StrategySetSymbolStringFn = void (*)(pf_strategy_t, const char*);
+    using StrategySetSymbolMemberFn = int (*)(pf_strategy_t, const char*, const char*);
+    using StrategyAddSessionCorrectionFn = int (*)(pf_strategy_t, std::int32_t, const char*);
+    using StrategyAddSessionHolidayFn = int (*)(pf_strategy_t, std::int32_t);
     using StrategySetTickTableFn = int (*)(pf_strategy_t, const double*, const double*, int);
     using StrategySetSymbolFactsFn = int (*)(pf_strategy_t, const char*, const char*, const char*);
     using StrategySetSymbolFeedFn = int (*)(pf_strategy_t, const char*, const char*,
                                            const pf_bar_t*, const std::int64_t*, std::int32_t);
+    using StrategySetChartFeedFn = int (*)(pf_strategy_t, const char*, const pf_bar_t*, int);
     // Mirror the additive C descriptor without requiring its declaration in older engine headers.
     struct ScratchTablesV1 {
         std::uint32_t struct_size;
@@ -294,9 +322,13 @@ private:
     StrategySetSymbolMetadataFn strategy_set_syminfo_metadata_ = nullptr;
     StrategySetSymbolStringFn strategy_set_syminfo_timezone_ = nullptr;
     StrategySetSymbolStringFn strategy_set_syminfo_session_ = nullptr;
+    StrategySetSymbolMemberFn strategy_set_syminfo_string_ = nullptr;
+    StrategyAddSessionCorrectionFn strategy_add_syminfo_session_correction_ = nullptr;
+    StrategyAddSessionHolidayFn strategy_add_syminfo_session_holiday_ = nullptr;
     StrategySetTickTableFn strategy_set_syminfo_tick_table_ = nullptr;
     StrategySetSymbolFactsFn strategy_set_symbol_facts_ = nullptr;
     StrategySetSymbolFeedFn strategy_set_symbol_feed_ = nullptr;
+    StrategySetChartFeedFn strategy_set_native_security_feed_ = nullptr;
     StrategySetScratchTablesFn strategy_set_scratch_tables_v1_ = nullptr;
     StrategyRequireScratchArenaFn strategy_require_report_scratch_arena_v1_ = nullptr;
     RunBacktestFullFn run_backtest_full_ = nullptr;

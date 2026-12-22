@@ -612,8 +612,8 @@ if selected <= open
     )
 
 
-def one_trial(args, directory, document, name, pine, chart, input_tf):
-    """Prepare a study of one trial on a four-hour chart: its command and its strategy library."""
+def one_trial(args, directory, document, name, pine, chart, input_tf, script_tf="240"):
+    """Prepare a study of one trial: its command and its strategy library."""
     from pineforge_hpo.cli import prepare_run
     from test_jailed_profile_e2e import checked_path
 
@@ -624,7 +624,7 @@ def one_trial(args, directory, document, name, pine, chart, input_tf):
         source=str(source),
         search_space={"Entry bar": {"kind": "integer", "low": 0, "high": 0, "step": 1}},
     )
-    work["datasets"][0].update(ohlcv=str(chart), input_tf=input_tf, script_tf="240")
+    work["datasets"][0].update(ohlcv=str(chart), input_tf=input_tf, script_tf=script_tf)
     work["objective"].update(expression="metrics.all.net_profit", constraints=[])
     work["sampler"]["trials"] = 1
     work["execution"]["workers"] = 1
@@ -648,13 +648,13 @@ def run_json(argv, result_path):
     return json.loads(process.stdout)
 
 
-def harness_report(args, directory, name, plugin, chart, input_tf, *settings):
-    """The engine's own report for the same strategy library and four-hour chart."""
+def harness_report(args, directory, name, plugin, chart, input_tf, *settings, script_tf="240"):
+    """The engine's own report for the same strategy library and chart."""
     from test_jailed_profile_e2e import checked_path
 
     return run_json(
         [sys.executable, __file__, "--oracle-probe", args.harness, checked_path(directory / name),
-         "--so", plugin, "--ohlcv", chart, "--input-tf", input_tf, "--script-tf", "240",
+         "--so", plugin, "--ohlcv", chart, "--input-tf", input_tf, "--script-tf", script_tf,
          "--chart-tz", "UTC", *settings],
         directory / f"{name}-report.json",
     )
@@ -755,6 +755,78 @@ if strategy.position_size > 0
         print(f"PASS {name}: {detail}", flush=True)
 
 
+def market_parity(args, directory, document):
+    """A trial and the engine's own report of its settings trade the same market."""
+    from test_jailed_profile_e2e import checked_path
+
+    # Half-hour bars from 09:30 UTC: 2 January 2030 until 16:00, the 3rd and the 4th until 13:00.
+    midnight, day, half_hour = 1893542400000, 86400000, 1800000
+    times = [midnight + date * day + (19 + bar) * half_hour
+             for date, bars in enumerate((13, 7, 7)) for bar in range(bars)]
+    rows = ["timestamp,open,high,low,close,volume"]
+    for index, time in enumerate(times):
+        price = 37 + index
+        rows.append(f"{time},{price},{price + 1},{price - 1},{price + 0.5},100")
+    chart = checked_path(directory / "market-30.csv")
+    chart.write_text("\n".join(rows) + "\n")
+    # The exchange's own daily bars say 2000 where the chart's bars add up to less than 100.
+    checked_path(directory / "market-1D.csv").write_text("\n".join([
+        "timestamp,open,high,low,close,volume",
+        *(f"{midnight + date * day},1990,2050,1950,{2000 + date},900" for date in range(3)),
+    ]) + "\n")
+    # One entry in every run, and one more for each market member that the run is about. The day of
+    # a holiday's bars closes with the next trading day, here at that day's early close.
+    command, plugin = one_trial(args, directory, document, "market-members", f"""//@version=6
+strategy("Market members", initial_capital=1000, default_qty_type=strategy.percent_of_equity, default_qty_value=50)
+start = input.int(0, "Entry bar")
+daily = request.security(syminfo.tickerid, "1D", close)
+bool known = syminfo.type == "futures" and syminfo.country == "TW"
+bool dated = time == {times[13]} and time_close("D") == {midnight + 2 * day + 26 * half_hour}
+if bar_index == start or (bar_index == start + 4 and known) or dated or (bar_index == start + 22 and daily > 1000)
+    strategy.entry("Long", strategy.long)
+if strategy.position_size > 0
+    strategy.close("Long")
+""", chart, "30", "30")
+
+    failures = []
+    for name, facts, own_feeds, trades in (
+        # Half of 1000 at 37.5 is 13.33: 13 in steps of 0.5, 12 in steps of the smallest order.
+        ("lot-sizes", {"qty_step": 0.5, "mincontract": 2}, None, 1),
+        ("text-members", {"country": "TW", "_pineforge_runner_syminfo": {"type": "futures"}},
+         None, 2),
+        ("dated-days", {"timezone": "UTC", "session": "0930-1600:23456",
+                        "session_holidays": [20300103],
+                        "session_corrections": [[20300104, "0930-1300"]]}, None, 2),
+        ("own-daily-bars", {}, {"1D": "market-1D.csv"}, 2),
+    ):
+        symbol = checked_path(directory / f"{name}-syminfo.json")
+        symbol.write_text(json.dumps({"syminfo": {"mintick": 0.01, **facts}}))
+        settings = ["--syminfo", str(symbol)]
+        if own_feeds:
+            index = checked_path(directory / f"{name}-feeds.json")
+            index.write_text(json.dumps({"symbols": {}, "own_feeds": own_feeds}))
+            settings += ["--symbol-feeds", str(index)]
+        report = harness_report(
+            args, directory, name, plugin, chart, "30", *settings, script_tf="30"
+        )
+        engine = (len(report["trades"]), report["metrics"]["all"]["net_profit"])
+        require(engine[0] == trades and (name != "lot-sizes" or engine[1] == 13),
+                f"NOT COMPARED {name}: expected {trades} trades, got {report['trades']}")
+        study = run_json([*command, *settings], directory / f"{name}-study.json")
+        require([trial["status"] for trial in study["trials"]] == ["ok"],
+                f"NOT COMPARED {name}: expected one good trial, got {study['trials']}")
+        trial = study["trials"][0]
+        hpo = (trial["total_trades"], trial["objective"])
+        feeds = study.get("applied_runtime", {}).get("symbol_feeds", {})
+        same = (hpo == engine and
+                feeds.get("own_feeds") == report["applied_runtime"].get("own_feeds"))
+        detail = f"{name}: trades and net profit: HPO {hpo}, harness {engine}"
+        print(f"{'PASS' if same else 'FAIL'} {detail}", flush=True)
+        if not same:
+            failures.append(detail)
+    require(not failures, f"FAIL market members: {failures}")
+
+
 def main():
     from pineforge_hpo.cli import prepare_run
     from test_jailed_profile_e2e import checked_path
@@ -801,6 +873,7 @@ def main():
     if args.tick_table_only:
         return
     bar_magnifier_parity(args, directory, document)
+    market_parity(args, directory, document)
     chart = write_csv(
         "btcusdt-240.csv",
         1440,

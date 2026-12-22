@@ -1682,31 +1682,47 @@ class CliTests(unittest.TestCase):
         builder_type.return_value.build.return_value = self._artifact()
         calendar = self._session_calendar()
         syminfo = self.root / "symbol.json"
-        syminfo.write_text(
-            json.dumps({"syminfo": {"mintick": 0.01, "symbol_calendar_days": 0}}),
-            encoding="utf-8",
-        )
-        before = self._tree_bytes()
-        stdout, stderr = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-            returned = main(
-                self._run_arguments(
-                    "--syminfo", str(syminfo), "--session-calendar", str(calendar)
-                )
-            )
         message = (
             f"--session-calendar cannot be combined with --syminfo {syminfo.resolve()}"
             ", which already holds symbol_calendar_ keys"
         )
-        self.assertEqual(returned, 1)
-        self.assertEqual(
-            json.loads(stdout.getvalue())["failure"],
-            {"origin": "hpo", "code": "hpo_cli_usage", "args": {}, "exit_code": 1},
-        )
-        self.assertEqual(stderr.getvalue().count(message), 1)
-        builder_type.return_value.build.assert_not_called()
-        run.assert_not_called()
-        self.assertEqual(self._tree_bytes(), before)
+        for keys in (
+            {"symbol_calendar_days": 0},
+            {"syminfo_metadata": {"employees": 7, "symbol_calendar_days": 0}},
+        ):
+            with self.subTest(keys=keys):
+                syminfo.write_text(
+                    json.dumps({"syminfo": {"mintick": 0.01, **keys}}),
+                    encoding="utf-8",
+                )
+                before = self._tree_bytes()
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with (
+                    contextlib.redirect_stdout(stdout),
+                    contextlib.redirect_stderr(stderr),
+                ):
+                    returned = main(
+                        self._run_arguments(
+                            "--syminfo",
+                            str(syminfo),
+                            "--session-calendar",
+                            str(calendar),
+                        )
+                    )
+                self.assertEqual(returned, 1)
+                self.assertEqual(
+                    json.loads(stdout.getvalue())["failure"],
+                    {
+                        "origin": "hpo",
+                        "code": "hpo_cli_usage",
+                        "args": {},
+                        "exit_code": 1,
+                    },
+                )
+                self.assertEqual(stderr.getvalue().count(message), 1)
+                builder_type.return_value.build.assert_not_called()
+                run.assert_not_called()
+                self.assertEqual(self._tree_bytes(), before)
 
     @mock.patch("pineforge_hpo.cli._run_native")
     @mock.patch("pineforge_hpo.cli.ArtifactBuilder")

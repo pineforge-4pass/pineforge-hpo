@@ -407,9 +407,10 @@ TrialExecutor::TrialExecutor(std::shared_ptr<const StrategyPlugin> plugin,
                 timeframe = "1" + timeframe;
             return timeframe;
         };
+        // The chart's own feeds, the entry without a symbol, also serve an aggregated chart.
         const auto has_bars = std::any_of(configuration_.symbol_feeds->begin(),
             configuration_.symbol_feeds->end(), [](const auto& symbol) {
-                return !symbol.feeds.empty();
+                return !symbol.symbol.empty() && !symbol.feeds.empty();
             });
         if (has_bars && !configuration_.script_timeframe.empty() &&
             canonical(configuration_.input_timeframe) != canonical(configuration_.script_timeframe))

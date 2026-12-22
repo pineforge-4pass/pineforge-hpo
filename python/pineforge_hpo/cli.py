@@ -1271,7 +1271,11 @@ def _symbol_options(
                 f"syminfo {syminfo_path} is not an object",
             )
         members = document
-        if any(key.startswith(_SESSION_CALENDAR_KEY_PREFIX) for key in members):
+        numbers = members.get("syminfo_metadata")
+        if any(
+            key.startswith(_SESSION_CALENDAR_KEY_PREFIX)
+            for key in (*members, *(numbers if isinstance(numbers, dict) else ()))
+        ):
             raise _cli_error(
                 "hpo_cli_usage",
                 {},
@@ -2202,7 +2206,8 @@ def _parser() -> argparse.ArgumentParser:
     )
     run_parser.add_argument(
         "--symbol-feeds",
-        help="other-symbol CSV index (overrides work.json symbol_feeds)",
+        help="index of other symbols' bars and the chart's own bars of higher "
+        "timeframes (overrides work.json symbol_feeds)",
     )
     run_parser.add_argument(
         "--syminfo",

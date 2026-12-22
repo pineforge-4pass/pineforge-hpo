@@ -225,12 +225,21 @@ StrategyPlugin::StrategyPlugin(std::filesystem::path path) : path_(std::move(pat
             library_handle_, "strategy_set_syminfo_timezone");
         strategy_set_syminfo_session_ = load_optional_symbol<StrategySetSymbolStringFn>(
             library_handle_, "strategy_set_syminfo_session");
+        strategy_set_syminfo_string_ = load_optional_symbol<StrategySetSymbolMemberFn>(
+            library_handle_, "strategy_set_syminfo_string");
+        strategy_add_syminfo_session_correction_ =
+            load_optional_symbol<StrategyAddSessionCorrectionFn>(
+                library_handle_, "strategy_add_syminfo_session_correction");
+        strategy_add_syminfo_session_holiday_ = load_optional_symbol<StrategyAddSessionHolidayFn>(
+            library_handle_, "strategy_add_syminfo_session_holiday");
         strategy_set_syminfo_tick_table_ = load_optional_symbol<StrategySetTickTableFn>(
             library_handle_, "strategy_set_syminfo_tick_table");
         strategy_set_symbol_facts_ = load_optional_symbol<StrategySetSymbolFactsFn>(
             library_handle_, "strategy_set_symbol_facts");
         strategy_set_symbol_feed_ = load_optional_symbol<StrategySetSymbolFeedFn>(
             library_handle_, "strategy_set_symbol_feed");
+        strategy_set_native_security_feed_ = load_optional_symbol<StrategySetChartFeedFn>(
+            library_handle_, "strategy_set_native_security_feed");
         strategy_set_scratch_tables_v1_ = load_optional_symbol<StrategySetScratchTablesFn>(
             library_handle_, "strategy_set_scratch_tables_v1");
         strategy_require_report_scratch_arena_v1_ =
@@ -302,9 +311,13 @@ StrategyPlugin::StrategyPlugin(StrategyPlugin&& other) noexcept
       strategy_set_syminfo_metadata_(other.strategy_set_syminfo_metadata_),
       strategy_set_syminfo_timezone_(other.strategy_set_syminfo_timezone_),
       strategy_set_syminfo_session_(other.strategy_set_syminfo_session_),
+      strategy_set_syminfo_string_(other.strategy_set_syminfo_string_),
+      strategy_add_syminfo_session_correction_(other.strategy_add_syminfo_session_correction_),
+      strategy_add_syminfo_session_holiday_(other.strategy_add_syminfo_session_holiday_),
       strategy_set_syminfo_tick_table_(other.strategy_set_syminfo_tick_table_),
       strategy_set_symbol_facts_(other.strategy_set_symbol_facts_),
       strategy_set_symbol_feed_(other.strategy_set_symbol_feed_),
+      strategy_set_native_security_feed_(other.strategy_set_native_security_feed_),
       strategy_set_scratch_tables_v1_(other.strategy_set_scratch_tables_v1_),
       strategy_require_report_scratch_arena_v1_(other.strategy_require_report_scratch_arena_v1_),
       run_backtest_full_(other.run_backtest_full_),
@@ -339,9 +352,13 @@ StrategyPlugin::StrategyPlugin(StrategyPlugin&& other) noexcept
     other.strategy_set_syminfo_metadata_ = nullptr;
     other.strategy_set_syminfo_timezone_ = nullptr;
     other.strategy_set_syminfo_session_ = nullptr;
+    other.strategy_set_syminfo_string_ = nullptr;
+    other.strategy_add_syminfo_session_correction_ = nullptr;
+    other.strategy_add_syminfo_session_holiday_ = nullptr;
     other.strategy_set_syminfo_tick_table_ = nullptr;
     other.strategy_set_symbol_facts_ = nullptr;
     other.strategy_set_symbol_feed_ = nullptr;
+    other.strategy_set_native_security_feed_ = nullptr;
     other.strategy_set_scratch_tables_v1_ = nullptr;
     other.strategy_require_report_scratch_arena_v1_ = nullptr;
     other.run_backtest_full_ = nullptr;
@@ -384,9 +401,13 @@ StrategyPlugin& StrategyPlugin::operator=(StrategyPlugin&& other) noexcept {
     strategy_set_syminfo_metadata_ = other.strategy_set_syminfo_metadata_;
     strategy_set_syminfo_timezone_ = other.strategy_set_syminfo_timezone_;
     strategy_set_syminfo_session_ = other.strategy_set_syminfo_session_;
+    strategy_set_syminfo_string_ = other.strategy_set_syminfo_string_;
+    strategy_add_syminfo_session_correction_ = other.strategy_add_syminfo_session_correction_;
+    strategy_add_syminfo_session_holiday_ = other.strategy_add_syminfo_session_holiday_;
     strategy_set_syminfo_tick_table_ = other.strategy_set_syminfo_tick_table_;
     strategy_set_symbol_facts_ = other.strategy_set_symbol_facts_;
     strategy_set_symbol_feed_ = other.strategy_set_symbol_feed_;
+    strategy_set_native_security_feed_ = other.strategy_set_native_security_feed_;
     strategy_set_scratch_tables_v1_ = other.strategy_set_scratch_tables_v1_;
     strategy_require_report_scratch_arena_v1_ = other.strategy_require_report_scratch_arena_v1_;
     run_backtest_full_ = other.run_backtest_full_;
@@ -422,9 +443,13 @@ StrategyPlugin& StrategyPlugin::operator=(StrategyPlugin&& other) noexcept {
     other.strategy_set_syminfo_metadata_ = nullptr;
     other.strategy_set_syminfo_timezone_ = nullptr;
     other.strategy_set_syminfo_session_ = nullptr;
+    other.strategy_set_syminfo_string_ = nullptr;
+    other.strategy_add_syminfo_session_correction_ = nullptr;
+    other.strategy_add_syminfo_session_holiday_ = nullptr;
     other.strategy_set_syminfo_tick_table_ = nullptr;
     other.strategy_set_symbol_facts_ = nullptr;
     other.strategy_set_symbol_feed_ = nullptr;
+    other.strategy_set_native_security_feed_ = nullptr;
     other.strategy_set_scratch_tables_v1_ = nullptr;
     other.strategy_require_report_scratch_arena_v1_ = nullptr;
     other.run_backtest_full_ = nullptr;
@@ -537,7 +562,7 @@ void StrategyPlugin::set_symbol_info(pf_strategy_t strategy, const SymbolInfo& i
     if (strategy == nullptr)
         throw TypedHpoError<std::invalid_argument>(
             "hpo_invariant", {}, "cannot set symbol info on a null strategy handle");
-    for (const auto& value : {info.mintick, info.pointvalue, info.mincontract}) {
+    for (const auto& value : {info.mintick, info.pointvalue, info.qty_step, info.mincontract}) {
         if (value && (!std::isfinite(*value) || *value <= 0.0))
             throw TypedHpoError<std::invalid_argument>(
                 "hpo_study_spec_invalid", {{"reason", "backtest"}},
@@ -578,24 +603,42 @@ void StrategyPlugin::set_symbol_info(pf_strategy_t strategy, const SymbolInfo& i
     }
     reject_embedded_null(info.timezone, "symbol timezone");
     reject_embedded_null(info.session, "symbol session");
-    if (info.mincontract && !strategy_set_syminfo_metadata_) {
-        throw TypedHpoError<std::runtime_error>(
-            "hpo_plugin_invalid", {{"reason", "setter_missing"}},
-            "strategy plugin does not support requested symbol info: syminfo.mincontract "
-            "needs strategy_set_syminfo_metadata (lot-size grid key qty_step)");
+    for (const auto& [key, value] : info.strings) {
+        reject_embedded_null(key, "symbol text member");
+        reject_embedded_null(value, "symbol text member value");
     }
-    if (info.series_origin_ms && !strategy_set_syminfo_metadata_) {
-        throw TypedHpoError<std::runtime_error>(
-            "hpo_plugin_invalid", {{"reason", "setter_missing"}},
-            "strategy plugin does not support requested symbol info: syminfo.series_origin_ms "
-            "needs strategy_set_syminfo_metadata");
-    }
-    if (!calendar.empty() && !strategy_set_syminfo_metadata_) {
-        throw TypedHpoError<std::runtime_error>(
-            "hpo_plugin_invalid", {{"reason", "setter_missing"}},
-            "strategy plugin does not support requested symbol info: "
-            "syminfo.symbol_calendar_days needs strategy_set_syminfo_metadata");
-    }
+    for (const auto& entry : info.metadata)
+        reject_embedded_null(entry.first, "symbol metadata key");
+    for (const auto& entry : info.session_corrections)
+        reject_embedded_null(entry.second, "session correction");
+    const auto require_setter = [](bool available, const std::string& key, const char* setter) {
+        if (!available)
+            throw TypedHpoError<std::runtime_error>(
+                "hpo_plugin_invalid", {{"reason", "setter_missing"}},
+                "strategy plugin does not support requested symbol info: syminfo." + key +
+                    " needs " + setter);
+    };
+    const char* const metadata_setter = "strategy_set_syminfo_metadata";
+    if (info.qty_step)
+        require_setter(strategy_set_syminfo_metadata_, "qty_step", metadata_setter);
+    if (info.mincontract)
+        require_setter(strategy_set_syminfo_metadata_, "mincontract", metadata_setter);
+    if (info.series_origin_ms)
+        require_setter(strategy_set_syminfo_metadata_, "series_origin_ms", metadata_setter);
+    if (!calendar.empty())
+        require_setter(strategy_set_syminfo_metadata_, "symbol_calendar_days", metadata_setter);
+    if (!info.metadata.empty())
+        require_setter(strategy_set_syminfo_metadata_, info.metadata.front().first,
+                       metadata_setter);
+    if (!info.strings.empty())
+        require_setter(strategy_set_syminfo_string_, info.strings.front().first,
+                       "strategy_set_syminfo_string");
+    if (!info.session_corrections.empty())
+        require_setter(strategy_add_syminfo_session_correction_, "session_corrections",
+                       "strategy_add_syminfo_session_correction");
+    if (!info.session_holidays.empty())
+        require_setter(strategy_add_syminfo_session_holiday_, "session_holidays",
+                       "strategy_add_syminfo_session_holiday");
     if ((info.mintick && !strategy_set_syminfo_mintick_) ||
         (info.pointvalue && !strategy_set_syminfo_pointvalue_) ||
         (!info.timezone.empty() && !strategy_set_syminfo_timezone_) ||
@@ -609,10 +652,18 @@ void StrategyPlugin::set_symbol_info(pf_strategy_t strategy, const SymbolInfo& i
             "hpo_plugin_invalid", {{"reason", "setter_missing"}},
             "syminfo.variable_tick_size needs strategy_set_syminfo_tick_table");
     }
-    if (info.mincontract) {
-        strategy_set_syminfo_metadata_(strategy, "qty_step", *info.mincontract);
+    const auto check_accepted = [&](int status, const std::string& what) {
+        if (status == 0)
+            return;
+        const auto error = last_error(strategy);
+        throw EngineError(last_error_code(strategy), last_error_args(strategy),
+                          "the engine refused syminfo." + what + (error.empty() ? "" : ": " + error));
+    };
+    // The engine alone decides which of the two order sizes are cut to.
+    if (info.qty_step)
+        strategy_set_syminfo_metadata_(strategy, "qty_step", *info.qty_step);
+    if (info.mincontract)
         strategy_set_syminfo_metadata_(strategy, "mincontract", *info.mincontract);
-    }
     if (info.series_origin_ms) {
         strategy_set_syminfo_metadata_(strategy, "series_origin_ms",
                                       static_cast<double>(*info.series_origin_ms));
@@ -628,6 +679,15 @@ void StrategyPlugin::set_symbol_info(pf_strategy_t strategy, const SymbolInfo& i
                                           static_cast<double>(calendar[day].second));
         }
     }
+    for (const auto& [key, value] : info.strings) {
+        const int status = strategy_set_syminfo_string_(strategy, key.c_str(), value.c_str());
+        // A strategy that doesn't keep one of the other members, or doesn't know it, says so by
+        // the same status and runs on without it. These three decide when the script trades.
+        if (key == "session_kind" || key == "regular_hours" || key == "extended_hours")
+            check_accepted(status, key);
+    }
+    for (const auto& [key, value] : info.metadata)
+        strategy_set_syminfo_metadata_(strategy, key.c_str(), value);
     if (info.mintick)
         strategy_set_syminfo_mintick_(strategy, *info.mintick);
     if (info.pointvalue)
@@ -636,6 +696,12 @@ void StrategyPlugin::set_symbol_info(pf_strategy_t strategy, const SymbolInfo& i
         strategy_set_syminfo_timezone_(strategy, info.timezone.c_str());
     if (!info.session.empty())
         strategy_set_syminfo_session_(strategy, info.session.c_str());
+    for (const auto& [date, hours] : info.session_corrections)
+        check_accepted(strategy_add_syminfo_session_correction_(strategy, date, hours.c_str()),
+                       "session_corrections date " + std::to_string(date));
+    for (const auto date : info.session_holidays)
+        check_accepted(strategy_add_syminfo_session_holiday_(strategy, date),
+                       "session_holidays date " + std::to_string(date));
     if (const auto& table = info.variable_tick_size) {
         const int status = strategy_set_syminfo_tick_table_(
             strategy, table->thresholds.data(), table->ticks.data(),
@@ -722,7 +788,14 @@ void StrategyPlugin::run_backtest_full(pf_strategy_t strategy,
 void StrategyPlugin::set_symbol_feeds(pf_strategy_t strategy, const SymbolFeeds& symbols) const {
     if (symbols.empty())
         return;
-    if (!strategy_set_symbol_facts_ || !strategy_set_symbol_feed_)
+    const auto own = [](const SymbolData& symbol) { return symbol.symbol.empty(); };
+    if (std::any_of(symbols.begin(), symbols.end(), own) && !strategy_set_native_security_feed_)
+        throw TypedHpoError<std::runtime_error>(
+            "hpo_plugin_invalid", {{"reason", "setter_missing"}},
+            "--symbol-feeds: strategy library has no strategy_set_native_security_feed; "
+            "the chart's own feeds cannot be installed");
+    if (!std::all_of(symbols.begin(), symbols.end(), own) &&
+        (!strategy_set_symbol_facts_ || !strategy_set_symbol_feed_))
         throw TypedHpoError<std::runtime_error>(
             "hpo_plugin_invalid", {{"reason", "setter_missing"}},
             "--symbol-feeds: strategy library has no " +
@@ -740,6 +813,10 @@ void StrategyPlugin::set_symbol_feeds(pf_strategy_t strategy, const SymbolFeeds&
     };
     for (const auto& symbol : symbols) {
         reject_embedded_null(symbol.symbol, "symbol key");
+        if (own(symbol) && !symbol.facts.empty())
+            throw TypedHpoError<std::invalid_argument>(
+                "hpo_study_spec_invalid", {{"reason", "symbol_feeds"}},
+                "--symbol-feeds: the chart's own symbol takes its facts from the symbol info");
         for (const auto& fact : symbol.facts) {
             std::string value;
             if (const auto* number = std::get_if<double>(&fact.value)) {
@@ -757,15 +834,22 @@ void StrategyPlugin::set_symbol_feeds(pf_strategy_t strategy, const SymbolFeeds&
                 refused("the " + fact.field + " of " + symbol.symbol);
         }
         for (const auto& feed : symbol.feeds) {
+            const auto name = own(symbol) ? "the chart's own feed at " + feed.timeframe
+                                          : "the feed " + symbol.symbol + "@" + feed.timeframe;
             if (feed.bars.size() != feed.close_ms.size() ||
                 feed.bars.size() > static_cast<std::size_t>(INT32_MAX))
-                refused("the feed " + symbol.symbol + "@" + feed.timeframe +
-                        " (invalid bar/close count)");
+                refused(name + " (invalid bar/close count)");
             reject_embedded_null(feed.timeframe, "symbol timeframe");
-            if (strategy_set_symbol_feed_(strategy, symbol.symbol.c_str(), feed.timeframe.c_str(),
-                    feed.bars.data(), feed.close_ms.data(),
-                    static_cast<std::int32_t>(feed.bars.size())) != 0)
-                refused("the feed " + symbol.symbol + "@" + feed.timeframe);
+            const auto count = static_cast<std::int32_t>(feed.bars.size());
+            // The setter for the chart's own bars takes no closing times.
+            const int status = own(symbol)
+                ? strategy_set_native_security_feed_(strategy, feed.timeframe.c_str(),
+                                                     feed.bars.data(), count)
+                : strategy_set_symbol_feed_(strategy, symbol.symbol.c_str(),
+                                            feed.timeframe.c_str(), feed.bars.data(),
+                                            feed.close_ms.data(), count);
+            if (status != 0)
+                refused(name);
         }
     }
 }

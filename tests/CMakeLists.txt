@@ -1009,12 +1009,14 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t* bars, int bar_co
                     $<TARGET_FILE:${calendar_plugin}>
                     "${CMAKE_CURRENT_BINARY_DIR}/session-calendar-${calendar_case}")
         endforeach()
-        foreach(override_case warn strict)
-            add_test(NAME pineforge_hpo_syminfo_override_${override_case}
+        foreach(facts_case applied absent malformed refused)
+            add_test(NAME pineforge_hpo_symbol_facts_${facts_case}
                 COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_native_cli.py"
-                    --syminfo-override "${override_case}" $<TARGET_FILE:pineforge-hpo-native>
+                    --symbol-facts "${facts_case}" $<TARGET_FILE:pineforge-hpo-native>
                     $<TARGET_FILE:pineforge_hpo_fake_strategy>
-                    "${CMAKE_CURRENT_BINARY_DIR}/syminfo-override-${override_case}")
+                    "${CMAKE_CURRENT_BINARY_DIR}/symbol-facts-${facts_case}")
+        endforeach()
+        foreach(override_case warn strict)
             add_test(NAME pineforge_hpo_feed_syminfo_override_${override_case}
                 COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_native_cli.py"
                     --feed-syminfo-override "${override_case}" $<TARGET_FILE:pineforge-hpo-native>

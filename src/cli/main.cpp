@@ -350,7 +350,8 @@ void print_help() {
               << "  --categorical-real-choice NAME VALUE     real choice\n"
               << "  --categorical-bool-choice NAME VALUE     boolean choice\n"
               << "  --fixed-input NAME VALUE\n"
-              << "  --symbol-feeds FILE        fixed other-symbol feed index (loaded once)\n"
+              << "  --symbol-feeds FILE        fixed bars of other symbols and the chart's own bars\n"
+              << "                              of higher timeframes: feed index (loaded once)\n"
               << "  --strategy-override NAME VALUE\n\n"
               << "Study options:\n"
               << "  --sampler grid|random|tpe|dlib_global|candidates|sobol  default: grid\n"
@@ -946,22 +947,6 @@ std::shared_ptr<const pfh::PriceTickTable> parse_variable_tick_size(const pfh::d
     return std::make_shared<const pfh::PriceTickTable>(std::move(thresholds), std::move(ticks));
 }
 
-// The integer a JSON number spells without a fraction or an exponent, below 2^53 in magnitude:
-// the numbers a JSON reader takes as integers. nullopt for any other value.
-std::optional<std::int64_t> plain_json_integer(const pfh::detail::Json& value) {
-    if (value.kind != pfh::detail::Json::Kind::Number ||
-        value.value.find_first_of(".eE") != std::string::npos)
-        return std::nullopt;
-    // The parser admits only -?(0|[1-9][0-9]*) here, and 2^53 has sixteen digits.
-    const std::size_t sign = value.value.front() == '-' ? 1 : 0;
-    if (value.value.size() - sign > 16)
-        return std::nullopt;
-    const auto parsed = std::stoll(value.value);
-    if (parsed <= -9007199254740992LL || parsed >= 9007199254740992LL)
-        return std::nullopt;
-    return parsed;
-}
-
 // The engine's session calendar file (schema `pineforge-symbol-calendar/v1`): a non-empty
 // `sessions` list of [open_ms, close_ms] pairs in epoch milliseconds, one per trading day, each
 // closing after it opens and opening no earlier than the previous day closes. Its other
@@ -1005,8 +990,8 @@ std::vector<std::pair<std::int64_t, std::int64_t>> read_session_calendar(
         std::optional<std::int64_t> open;
         std::optional<std::int64_t> close;
         if (day.kind == Kind::Array && day.items.size() == 2) {
-            open = plain_json_integer(day.items[0]);
-            close = plain_json_integer(day.items[1]);
+            open = pfh::detail::plain_json_integer(day.items[0]);
+            close = pfh::detail::plain_json_integer(day.items[1]);
         }
         if (!open || !close)
             throw invalid(at + " must hold two integers below 2^53");
@@ -1039,16 +1024,23 @@ pfh::SymbolInfo read_symbol_info(const std::filesystem::path& file, bool calenda
     const auto document = pfh::detail::JsonParser(content).run(&member_order);
     const auto* wrapped = document.find("syminfo");
     const auto& symbol = wrapped ? *wrapped : document;
-    // The engine's `symbol_calendar_` members are not read from this file: without
-    // --session-calendar they are ignored, and beside it they would be a second calendar.
+    using Kind = pfh::detail::Json::Kind;
+    const auto* numbers = symbol.find("syminfo_metadata");
+    // Beside --session-calendar the engine's `symbol_calendar_` members would be a second
+    // calendar. Without it those of `syminfo_metadata` are applied like its other numbers, and
+    // those of the object itself are ignored.
     if (calendar_named) {
         const std::string family = "symbol_calendar_";
-        for (const auto& member : symbol.members)
-            if (member.first.compare(0, family.size(), family) == 0)
-                throw pfh::TypedHpoError<std::invalid_argument>(
-                    "hpo_cli_usage", {},
-                    "--session-calendar cannot be combined with --syminfo " + file.string() +
-                        ", which already holds symbol_calendar_ keys");
+        for (const auto* object : {&symbol, numbers}) {
+            if (!object)
+                continue;
+            for (const auto& member : object->members)
+                if (member.first.compare(0, family.size(), family) == 0)
+                    throw pfh::TypedHpoError<std::invalid_argument>(
+                        "hpo_cli_usage", {},
+                        "--session-calendar cannot be combined with --syminfo " + file.string() +
+                            ", which already holds symbol_calendar_ keys");
+        }
     }
     pfh::SymbolInfo info;
     const auto number = [&](const char* name) -> std::optional<double> {
@@ -1062,27 +1054,24 @@ pfh::SymbolInfo read_symbol_info(const std::filesystem::path& file, bool calenda
                 std::string("syminfo.") + name + " must be positive");
         return parsed;
     };
-    // The catalog carries `"mincontract": null` when the lot size is unknown: absent, no grid.
+    const auto bad_fact = [](const std::string& why) {
+        return pfh::TypedHpoError<std::invalid_argument>(
+            "hpo_study_spec_invalid", {{"reason", "study"}}, "syminfo." + why);
+    };
+    // The catalog carries `"mincontract": null` when the lot size is unknown: absent, no value.
     // Anything else in the object that is read must be a positive finite JSON number, or the
     // parse fails.
-    const auto lot_grid = [&]() -> std::optional<double> {
-        const auto* value = symbol.find("mincontract");
-        if (!value || value->kind == pfh::detail::Json::Kind::Null)
+    const auto lot_size = [&](const std::string& name) -> std::optional<double> {
+        const auto* value = symbol.find(name);
+        if (!value || value->kind == Kind::Null)
             return std::nullopt;
-        const char* const message = "syminfo.mincontract must be a positive finite number";
-        if (value->kind != pfh::detail::Json::Kind::Number)
-            throw pfh::TypedHpoError<std::invalid_argument>("hpo_study_spec_invalid",
-                                                            {{"reason", "study"}}, message);
         double parsed = 0.0;
         try {
             parsed = value->real();
         } catch (const std::exception&) {
-            throw pfh::TypedHpoError<std::invalid_argument>("hpo_study_spec_invalid",
-                                                            {{"reason", "study"}}, message);
         }
         if (!(parsed > 0.0))
-            throw pfh::TypedHpoError<std::invalid_argument>("hpo_study_spec_invalid",
-                                                            {{"reason", "study"}}, message);
+            throw bad_fact(name + " must be a positive finite number");
         return parsed;
     };
     const auto series_origin = [&]() -> std::optional<std::int64_t> {
@@ -1131,7 +1120,7 @@ pfh::SymbolInfo read_symbol_info(const std::filesystem::path& file, bool calenda
     };
     const auto text = [&](const char* name) -> std::string {
         const auto* value = symbol.find(name);
-        if (!value)
+        if (!value || value->kind == Kind::Null)
             return {};
         auto parsed = value->text();
         if (parsed.find('\0') != std::string::npos)
@@ -1142,12 +1131,63 @@ pfh::SymbolInfo read_symbol_info(const std::filesystem::path& file, bool calenda
     };
     info.mintick = number("mintick");
     info.pointvalue = number("pointvalue");
-    info.mincontract = lot_grid();
+    info.qty_step = lot_size("qty_step");
+    info.mincontract = lot_size("mincontract");
     info.series_origin_ms = series_origin();
     info.timezone = text("timezone");
     info.session = text("session");
     info.variable_tick_size = parse_variable_tick_size(symbol.find("variable_tick_size"));
-    pfh::detail::report_syminfo_overrides(symbol.find("_pineforge_runner_syminfo"), member_order);
+    // The members below, and their order, are the ones that the engine's own report reads: a trial
+    // and the report of its settings trade the same market.
+    const auto add_string = [&](const std::string& name, const std::string& value) {
+        if ((name + value).find('\0') != std::string::npos)
+            throw bad_fact(name + " contains NUL");
+        info.strings.emplace_back(name, value);
+    };
+    for (const std::string name : {"country", "session_kind", "regular_hours", "extended_hours",
+                                   "tickerid", "pro_name"}) {
+        const auto* value = symbol.find(name);
+        if (!value || value->kind == Kind::Null ||
+            (name != "session_kind" && !pfh::detail::syminfo_value_given(value)))
+            continue;
+        if (value->kind != Kind::String)
+            throw bad_fact(name + " must be text");
+        if (name == "session_kind" && value->value != "regular" && value->value != "extended")
+            throw bad_fact("session_kind must be regular or extended");
+        add_string(name, value->value);
+    }
+    const auto* runner = symbol.find("_pineforge_runner_syminfo");
+    if (runner && runner->kind == Kind::Object) {
+        const auto add_member = [&](const std::string& name, const pfh::detail::Json& value) {
+            if (value.kind == Kind::Array || value.kind == Kind::Object)
+                throw bad_fact("_pineforge_runner_syminfo: " + name + " must be text");
+            if (value.kind == Kind::Bool)
+                add_string(name, value.value == "true" ? "True" : "False");
+            else if (!value.value.empty())
+                add_string(name, value.value);
+        };
+        if (const auto* type = runner->find("type"); pfh::detail::syminfo_value_given(type))
+            add_member("type", *type);
+        if (const auto* strings = runner->find("strings"); strings && strings->kind == Kind::Object)
+            for (const auto* member : member_order)
+                if (strings->find(member->first) == &member->second)
+                    add_member(member->first, member->second);
+    }
+    // qty_step and mincontract are read above. A value that is no number is left out.
+    if (numbers && numbers->kind == Kind::Object)
+        for (const auto* member : member_order) {
+            const auto& [key, value] = *member;
+            if (numbers->find(key) != &value || key == "qty_step" || key == "mincontract")
+                continue;
+            if (key.find('\0') != std::string::npos)
+                throw bad_fact("syminfo_metadata: a key contains NUL");
+            if (const auto parsed = pfh::detail::syminfo_number(value))
+                info.metadata.emplace_back(key, *parsed);
+        }
+    auto dates = pfh::detail::read_session_dates(
+        symbol, [&](const std::string& why) { throw bad_fact(why); });
+    info.session_corrections = std::move(dates.corrections);
+    info.session_holidays = std::move(dates.holidays);
     return info;
 }
 

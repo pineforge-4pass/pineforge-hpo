@@ -545,6 +545,7 @@ BacktestConfiguration configuration() {
     result.capture_equity_curve = false;
     result.capture_trades = false;
     SymbolInfo info;
+    info.qty_step = 0.5;
     info.mincontract = 0.5;
     info.mintick = 0.25;
     info.pointvalue = 2;

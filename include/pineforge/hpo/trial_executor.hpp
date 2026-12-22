@@ -63,7 +63,8 @@ struct BacktestConfiguration {
     std::uint32_t pbo_blocks = 0;
     /// Optional instrument metadata, applied after inputs and overrides.
     std::optional<SymbolInfo> symbol_info;
-    /// Fixed other-symbol bars loaded once, validated before trials, and shared read-only.
+    /// Fixed bars of other symbols and the chart's own bars of other timeframes, loaded once,
+    /// validated before trials, and shared read-only.
     std::shared_ptr<const SymbolFeeds> symbol_feeds;
 };
 
