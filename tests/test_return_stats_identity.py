@@ -26,6 +26,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 CONTRACT = "pineforge-hpo-return-stats/v1"
@@ -662,6 +663,20 @@ def outputs(build, build_type=CONFIGURATION):
     return build / GENERATED / build_type
 
 
+def write_after_build(path, text, build):
+    """Write a source in a later whole second than every file its build has made.
+
+    The make of macOS (GNU Make 3.81) compares whole seconds: what is written within the second
+    of the last build is not newer than that build, and nothing is made again.
+    """
+    built = max((int(made.stat().st_mtime) for made in build.rglob("*") if made.is_file()),
+                default=0)
+    path.write_text(text)
+    while int(path.stat().st_mtime) <= built:
+        time.sleep(0.05)
+        path.write_text(text)
+
+
 def generate_and_check(source, build, *definitions, generator=None, build_type=CONFIGURATION,
                        target_name="x_reducer"):
     configure(source, build, *definitions, generator=generator, build_type=build_type)
@@ -767,7 +782,7 @@ def scenario_rebuild(repository, base, generator):
     configure(source, build, generator=generator)
     identities = []
     for text in (REDUCER_CPP, REDUCER_CPP.replace("total = 0.0", "total = -0.0"), REDUCER_CPP):
-        (source / "reducer.cpp").write_text(text)
+        write_after_build(source / "reducer.cpp", text, build)
         build_target(build, "x_probe")
         identity = (outputs(build) / "return_stats_identity.txt").read_text().strip()
         reported = run([build / "x_probe"]).stdout
@@ -1040,8 +1055,8 @@ def scenario_real_core(repository, dlib, base, generator):
 
     # An X source edit moves X and leaves the TPE bytes alone.
     reducer = base / "core-x-only/src/core/return_stats.cpp"
-    reducer.write_text(reducer.read_text() + "// edited\n")
     build, build_type = builds["x-only"]
+    write_after_build(reducer, reducer.read_text() + "// edited\n", build)
     build_target(build, "pineforge_hpo_numeric_flags")
     build_target(build, "pineforge_hpo_core_return_stats_identity")
     require(outputs(build, build_type).joinpath("return_stats_identity.txt").read_text().strip()

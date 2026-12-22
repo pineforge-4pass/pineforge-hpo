@@ -932,7 +932,7 @@ def scenario_rebuild(base, generator):
     first = mapper.read_text()
     digests = []
     for text in (first, first.replace("return 1", "return 2"), first):
-        mapper.write_text(text)
+        X.write_after_build(mapper, text, build)
         build_target(build, "x_probe")
         digest = (outputs(build) / "sobol_identity.txt").read_text().strip()
         reported = run([build / "x_probe"]).stdout.strip()
