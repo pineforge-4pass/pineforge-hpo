@@ -551,27 +551,123 @@ def test_recorded_space_bound(native: Path, plugin: Path, csv: Path) -> None:
         )
 
 
-def test_recorded_space_bound_wrapper(native: Path, plugin: Path, csv: Path) -> None:
-    # Run the real wrapper and native runner. The fixture's input changes both the emitted
-    # space and parameter rows; no replacement process or constant completion hides forwarding.
-    fixture = csv.parent / "bound-wrapper"
-    fixture.mkdir()
-    copied_plugin = fixture / plugin.name
+def wrapper_fixture(directory: Path, native: Path, plugin: Path,
+                    inputs: list[dict[str, str]]) -> tuple[Path, Path, dict[str, str]]:
+    """A plugin with its manifest, the real runner, and the environment of the real wrapper."""
+    directory.mkdir()
+    copied_plugin = directory / plugin.name
     shutil.copyfile(plugin, copied_plugin)
-    payload = '資"\\\n' * 1200
-    (fixture / "manifest.json").write_text(
+    (directory / "manifest.json").write_text(
         json.dumps({
             "schema_version": 1,
             "input_kind_schema": 1,
             "artifact_key": "a" * 64,
             "plugin_sha256": hashlib.sha256(copied_plugin.read_bytes()).hexdigest(),
-            "inputs": [
-                {"title": "Length", "type": "int"},
-                {"title": "Payload", "type": "string", "kind": "string"},
-            ],
+            "inputs": inputs,
         }),
         encoding="utf-8",
     )
+    # StudySpec has no magnifier flags. This exec-only adapter adds the existing fixture's
+    # required backtest settings, forwarding every wrapper argument to the real native runner.
+    runner = directory / "native-with-fixture-settings"
+    runner.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        f"os.execv({str(native)!r}, [{str(native)!r}, *sys.argv[1:], "
+        "'--bar-magnifier', 'true', '--magnifier-samples', '6', "
+        "'--magnifier-distribution', 'triangle'])\n",
+        encoding="utf-8",
+    )
+    runner.chmod(0o755)
+    environment = {
+        **os.environ,
+        "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "python"),
+    }
+    return copied_plugin, runner, environment
+
+
+def test_study_limits_wrapper(native: Path, plugin: Path, csv: Path) -> None:
+    # The limits of a study file, through the real wrapper and native runner.
+    fixture = csv.parent / "limits-wrapper"
+    copied_plugin, runner, environment = wrapper_fixture(fixture, native, plugin, [
+        {"title": "Length", "type": "int"},
+        {"title": "DelayMs", "type": "int"},
+        {"title": "SequenceScore", "type": "string", "kind": "string"},
+    ])
+    study = {
+        "schema_version": 1,
+        "mode": "single_strategy",
+        "strategies": [{
+            "id": "fixture", "artifact": str(copied_plugin), "datasets": ["bars"],
+            "search_space": {"Length": {"kind": "integer", "low": 0, "high": 15, "step": 1}},
+        }],
+        "datasets": [{
+            "id": "bars", "ohlcv": str(csv), "input_tf": "1", "script_tf": "5",
+            "chart_timezone": "Asia/Taipei",
+        }],
+        "objective": {
+            "kind": "expression", "direction": "maximize",
+            "expression": "metrics.all.net_profit",
+        },
+        "sampler": {"kind": "grid", "seed": 0, "trials": 16},
+    }
+
+    def run(name: str, delay: int, returncode: int, **limits: object) -> dict[str, object]:
+        study["strategies"][0]["fixed_inputs"] = {
+            "DelayMs": delay, "SequenceScore": "10,20,error,30",
+        }
+        study["execution"] = {
+            "workers": 1, "isolation": "threads", "batch_size": 1, **limits,
+        }
+        spec = fixture / f"{name}.json"
+        spec.write_text(json.dumps(study), encoding="utf-8")
+        output = fixture / f"{name}-result.json"
+        completed = subprocess.run(
+            [sys.executable, "-m", "pineforge_hpo.cli", "run", str(spec),
+             "--native", str(runner), "--output", str(output)],
+            capture_output=True, text=True, env=environment, check=False,
+        )
+        require(
+            completed.returncode == returncode,
+            f"study {name} exited {completed.returncode}: {completed.stderr}",
+        )
+        require(
+            output.read_text(encoding="utf-8") == completed.stdout,
+            f"study {name} did not write the result it printed",
+        )
+        return json.loads(completed.stdout)
+
+    free = run("free", 0, 0)
+    require(
+        (free["stop_reason"], free["trials_completed"]) == ("search_space_exhausted", 16)
+        and "early_stop" not in free,
+        f"a study without limits did not run to its end: {free['stop_reason']}",
+    )
+    failed = run("failed", 0, 3, fail_fast=True)
+    require(
+        failed["stop_reason"] == "trial_failed"
+        and failed["early_stop"]["failed_trial_id"] == 2
+        and [row["status"] for row in failed["trials"]] == ["ok", "ok", "engine_error"]
+        and (failed["best_trial_id"], failed["best_value"]) == (1, 20),
+        f"fail_fast did not end the study at its first failed trial: {failed}",
+    )
+    require(failed["trials"] == free["trials"][:3], "fail_fast changed the trials before the stop")
+    limited = run("limited", 500, 0, timeout_seconds=2)
+    require(
+        limited["stop_reason"] == "deadline" and 0 < limited["trials_completed"] < 16,
+        f"timeout_seconds did not end the study: {limited['stop_reason']}",
+    )
+
+
+def test_recorded_space_bound_wrapper(native: Path, plugin: Path, csv: Path) -> None:
+    # Run the real wrapper and native runner. The fixture's input changes both the emitted
+    # space and parameter rows; no replacement process or constant completion hides forwarding.
+    fixture = csv.parent / "bound-wrapper"
+    payload = '資"\\\n' * 1200
+    copied_plugin, runner, environment = wrapper_fixture(fixture, native, plugin, [
+        {"title": "Length", "type": "int"},
+        {"title": "Payload", "type": "string", "kind": "string"},
+    ])
     spec = fixture / "study.json"
     spec.write_text(
         json.dumps({
@@ -610,22 +706,6 @@ def test_recorded_space_bound_wrapper(native: Path, plugin: Path, csv: Path) -> 
         space_bytes > len(payload.encode("utf-8")),
         "wrapper control did not record the escaped payload bytes",
     )
-    environment = {
-        **os.environ,
-        "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "python"),
-    }
-    # StudySpec has no magnifier flags. This exec-only adapter adds the existing fixture's
-    # required backtest settings, forwarding every wrapper argument to the real native runner.
-    runner = fixture / "native-with-fixture-settings"
-    runner.write_text(
-        f"#!{sys.executable}\n"
-        "import os, sys\n"
-        f"os.execv({str(native)!r}, [{str(native)!r}, *sys.argv[1:], "
-        "'--bar-magnifier', 'true', '--magnifier-samples', '6', "
-        "'--magnifier-distribution', 'triangle'])\n",
-        encoding="utf-8",
-    )
-    runner.chmod(0o755)
     command = [
         sys.executable, "-m", "pineforge_hpo.cli", "run", str(spec),
         "--native", str(runner), "--result-chunk-bytes", "7", "--diagnostic-bytes", "256",
@@ -1193,6 +1273,7 @@ def main() -> int:
         test_binary_chart(native, plugin, csv)
         test_recorded_space_bound(native, plugin, csv)
         test_recorded_space_bound_wrapper(native, plugin, csv)
+        test_study_limits_wrapper(native, plugin, csv)
 
         unknown = invoke(
             native,

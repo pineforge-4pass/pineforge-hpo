@@ -563,6 +563,18 @@ class CandidateListCliTests(unittest.TestCase):
         block = self.assert_block(result, failing, evaluated=3, scored=0, ranges=[])
         self.assertTrue(block["complete"])
 
+    def test_fail_fast_reports_missing_positions(self) -> None:
+        vectors = [vector(length) for length in range(12, 20)]
+        completed = self.run_cli(self.write_list(vectors), "--workers", 2, "--batch-size", 2,
+                                 "--batch-lag", 0, "--fail-fast", "--fixed-input",
+                                 "SequenceScore", SEQUENCE, expected=3)
+        result = json.loads(completed.stdout)
+        self.assertEqual(result["stop_reason"], "trial_failed")
+        self.assertEqual(result["early_stop"]["failed_trial_id"], 2)
+        # The failed row's own batch is finished; nothing after it is claimed.
+        block = self.assert_block(result, vectors, evaluated=4, scored=3, ranges=[[4, 7]])
+        self.assertFalse(block["complete"])
+
     # ---- external stops and the trial watchdog ------------------------------------------------
 
     def test_sigterm_reports_missing_positions(self) -> None:

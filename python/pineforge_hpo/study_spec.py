@@ -74,12 +74,11 @@ class DatasetSpec:
 
 @dataclass(frozen=True)
 class ObjectiveSpec:
-    """Objective direction, expression or registration, and constraints."""
+    """Objective direction, expression, and constraints."""
 
     kind: str
     direction: str
     expression: str | None = None
-    name: str | None = None
     constraints: tuple[str, ...] = ()
     nan_policy: str = "fail_trial"
     division_by_zero: str = "fail_trial"
@@ -189,11 +188,12 @@ def _is_int(value: Any) -> bool:
 
 
 def _is_number(value: Any) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-    )
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:  # an integer beyond every float
+        return False
 
 
 def _is_scalar(value: Any) -> bool:
@@ -589,7 +589,6 @@ def _parse_objective(
             "kind",
             "direction",
             "expression",
-            "name",
             "constraints",
             "nan_policy",
             "division_by_zero",
@@ -612,17 +611,12 @@ def _parse_objective(
         )
 
     expression: str | None = None
-    name: str | None = None
     if kind == "expression":
         expression = _nonempty_string(
             raw.get("expression"), f"{path}.expression", issues
         )
-    elif kind == "registered":
-        name = _nonempty_string(raw.get("name"), f"{path}.name", issues)
     elif kind:
-        issues.append(
-            ValidationIssue(f"{path}.kind", "must be expression or registered")
-        )
+        issues.append(ValidationIssue(f"{path}.kind", "must be expression"))
 
     constraints_raw = raw.get("constraints", [])
     constraints: list[str] = []
@@ -638,7 +632,6 @@ def _parse_objective(
         kind=kind,
         direction=direction,
         expression=expression,
-        name=name,
         constraints=tuple(constraints),
         nan_policy=_parse_objective_policy(
             raw, "nan_policy", "propagate", issues, recorded=recorded
@@ -1050,17 +1043,17 @@ def _parse_execution(value: Any, issues: list[ValidationIssue]) -> ExecutionSpec
         issues.append(ValidationIssue(f"{path}.workers", "must be a positive integer"))
         workers = 1
     isolation = _nonempty_string(raw.get("isolation"), f"{path}.isolation", issues)
-    if isolation not in {"sequential", "threads", "processes"}:
+    if isolation not in {"sequential", "threads"}:
         issues.append(
-            ValidationIssue(
-                f"{path}.isolation", "must be sequential, threads, or processes"
-            )
+            ValidationIssue(f"{path}.isolation", "must be sequential or threads")
         )
     if isolation == "sequential" and workers != 1:
         issues.append(ValidationIssue(path, "sequential isolation requires workers=1"))
     timeout = raw.get("timeout_seconds")
     if timeout is not None and (not _is_number(timeout) or timeout <= 0):
-        issues.append(ValidationIssue(f"{path}.timeout_seconds", "must be positive"))
+        issues.append(
+            ValidationIssue(f"{path}.timeout_seconds", "must be a positive number")
+        )
         timeout = None
     fail_fast = raw.get("fail_fast", False)
     if not isinstance(fail_fast, bool):

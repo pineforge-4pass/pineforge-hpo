@@ -186,7 +186,8 @@ candidate ordering or scoring for runs that omit them:
 | `--syminfo FILE` | Apply the chart symbol's facts after inputs and overrides: the members that the engine's own report reads, in its order, so that a trial and the report of its settings trade the same market. Accept a flat JSON object or `{"syminfo": {...}}`; omitted values keep engine defaults. The Python `run --syminfo FILE` forwards the file unread. |
 | `--session-calendar FILE` | Apply an engine session calendar (`pineforge-symbol-calendar/v1`) as the engine's `symbol_calendar_days`, `symbol_calendar_open:I` and `symbol_calendar_close:I` keys, after `series_origin_ms` and before `mintick`. A malformed calendar, or a `--syminfo` file that already holds `symbol_calendar_` keys, is refused before any trial. The Python `run` checks and forwards the same option. |
 | `--progress-fd N` | Write and flush one JSONL object per terminal trial to an inherited writable descriptor. A single writer emits exactly the objects in the final `trials[]`, in trial-id order. Blocking and non-blocking descriptors are supported; drain pipes while the process runs. |
-| `--max-wall-seconds S` | Positive, finite study wall limit in seconds, including native initialization. Stop taking candidates cooperatively, including inside grid/random batches. |
+| `--max-wall-seconds S` | Positive, finite study wall limit in seconds, including native initialization. Stop taking candidates cooperatively, including inside grid/random batches. A study file sets it as `execution.timeout_seconds`. |
+| `--fail-fast` | End the study at its first failed trial, with exit 3. A study file sets it as `execution.fail_fast`. |
 | `--record-metric PATH` | Repeatable additional report-metric path. Validate before execution and preserve the path spelling in each trial's `metrics`; unavailable values are JSON `null`. |
 | `--trial-timeout-seconds T` | Positive, finite per-trial wall cap. The first timeout records one `trial_timeout`, publishes the completed/timeout trials, and exits immediately without joining workers. |
 
@@ -376,10 +377,11 @@ Use the per-trial cap to bound a non-returning engine call. All trials now inclu
 The existing statuses `ok`, `constraint_violation`, `objective_error`,
 `constraint_error`, `engine_error`, and `trial_error` remain unchanged;
 `trial_timeout` is added. The `stop_reason` set is `trial_budget_reached`,
-`search_space_exhausted`, `sampler_stopped`, `no_improvement`, `cancelled`, `deadline`, and
-`trial_timeout`. Exit codes are **0** when a best feasible trial exists, **1** for
+`search_space_exhausted`, `sampler_stopped`, `no_improvement`, `trial_failed`, `cancelled`,
+`deadline`, and `trial_timeout`. Exit codes are **0** when a best feasible trial exists, **1** for
 initialization/I/O errors, **2** when no trial is feasible, and **3** for a trial
-timeout even if an earlier trial was feasible. Cooperative stops, timeouts, and
+timeout, or a failed trial with `--fail-fast`, even if an earlier trial was feasible. The
+Python `run` publishes the result with the exits 0, 2, and 3. Cooperative stops, timeouts, and
 permanent progress I/O failures write final JSON to stdout and `--output` when
 those destinations remain writable; a progress I/O failure then exits 1. Timeout
 output includes exactly one timed-out trial and excludes other still-running
@@ -404,14 +406,24 @@ Keep the seed, lag, artifact, data, objective, sampler configuration and numeric
 build fixed as well. Watchdog/output failures and observed cancellation/deadline
 take precedence; otherwise patience wins a tie with budget or exhaustion.
 
-Only enabled studies add `early_stop`: `patience_trials`, `trigger_trial_id` (null
-if untriggered), `drained_through_trial_id` (the last terminal ID consumed by ordered
-feedback, null if none), and `reference_scope: "part"`. External interruption can
-leave a partial drain. Disabled result/progress/trial and checkpoint formats are
-unchanged. See [the batching contract](docs/batching.md).
+`--fail-fast`, or `"fail_fast": true` in a study's `execution`, ends a study at its first
+failed trial: one with the status `engine_error`, `objective_error`, `constraint_error`, or
+`trial_error`. A trial that breaks a constraint or is pruned has not failed. As with
+patience, trials that were already proposed are finished and reported. `stop_reason` is then
+`trial_failed` and the exit code 3, even when there is a best trial. Without this option a
+failed trial is an ordinary row, and the study goes on.
 
-The wall-time and per-trial timeout controls are native-only. StudySpec's reserved
-`timeout_seconds` remains rejected, and the Python CLI does not relay signals.
+Only studies with patience or `--fail-fast` add `early_stop`: `patience_trials` (0 without
+patience), `trigger_trial_id` (null if untriggered), `drained_through_trial_id` (the last
+terminal ID consumed by ordered feedback, null if none), and `reference_scope: "part"`; with
+`--fail-fast` also `failed_trial_id`, the first failed trial (null if none). External
+interruption can leave a partial drain. Other result/progress/trial and checkpoint formats
+are unchanged. See [the batching contract](docs/batching.md).
+
+`"timeout_seconds": S` in a study's `execution` is the wall limit of the whole study, passed on
+as `--max-wall-seconds S`. A trial that still runs 30 seconds after the limit is recorded as
+`trial_timeout`, and the study then ends with exit 3 and the result of its finished trials. The
+per-trial timeout is native-only, and the Python CLI does not relay signals.
 Launchers can use public `pineforge_hpo.prepare_run(study_path, engine_root,
 cache_dir)` to obtain `(native_argv, artifact_json)` without starting the native
 process, then append native flags and execute directly. Optional keyword arguments
@@ -588,7 +600,7 @@ everything else). The Sharpe value is per period and unannualized; see
 
 Applications embedding the C++ library can instead implement
 `ObjectiveFn<Observation>`. The generic objective contract is independent of a PineForge
-report; the executable CLI currently resolves expression objectives only.
+report; the objective of a study file is always an expression.
 
 ## Interfaces and API documentation
 
@@ -722,7 +734,7 @@ Not implemented yet:
 - durable study storage, resume/checkpointing, or distributed workers;
 - conditional/hierarchical spaces, multi-objective Pareto optimization, and walk-forward
   orchestration;
-- executable resolution of registered custom C++ objectives.
+- custom C++ objectives in study files.
 
 Independent strategy reports must not be described as a shared-account simulation. See
 [`docs/plan.md`](docs/plan.md) for the staged roadmap.

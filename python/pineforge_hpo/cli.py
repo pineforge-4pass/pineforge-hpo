@@ -925,13 +925,6 @@ def _native_command(
     plugin: Path,
     artifact_key: str,
 ) -> list[str]:
-    if study.objective.kind != "expression" or not study.objective.expression:
-        raise _cli_error(
-            "hpo_study_spec_invalid",
-            {"reason": "objective"},
-            "the executable MVP supports objective.kind=expression; custom C++ "
-            "objectives use the ObjectiveFn API",
-        )
     if study.sampler.kind not in {
         "grid",
         "random",
@@ -951,24 +944,6 @@ def _native_command(
             "hpo_study_spec_invalid",
             {"reason": "sampler"},
             "sampler.seed must be <= 2147483647 for portable dlib_global seeding",
-        )
-    if study.execution.isolation == "processes":
-        raise _cli_error(
-            "hpo_study_spec_invalid",
-            {"reason": "study"},
-            "process isolation is reserved for the portfolio milestone",
-        )
-    if study.execution.timeout_seconds is not None:
-        raise _cli_error(
-            "hpo_study_spec_invalid",
-            {"reason": "study"},
-            "execution.timeout_seconds is not implemented in the MVP",
-        )
-    if study.execution.fail_fast:
-        raise _cli_error(
-            "hpo_study_spec_invalid",
-            {"reason": "study"},
-            "execution.fail_fast is not implemented in the MVP",
         )
     if len(study.strategy.dataset_ids) != 1:
         raise _cli_error(
@@ -1032,6 +1007,10 @@ def _native_command(
         command.extend(("--batch-size", str(study.execution.batch_size)))
     if study.execution.batch_lag:
         command.extend(("--batch-lag", str(study.execution.batch_lag)))
+    if study.execution.timeout_seconds is not None:
+        command.extend(("--max-wall-seconds", str(study.execution.timeout_seconds)))
+    if study.execution.fail_fast:
+        command.append("--fail-fast")
     if study.execution.pruner != "none":
         command.extend(
             (
@@ -1863,6 +1842,32 @@ def _native_run_error(
     return error
 
 
+# Exit 3 of the native runner: a trial ended the study. It ran out of time, or it failed
+# in a study with fail_fast.
+_ENDED_BY_TRIAL_EXIT = 3
+
+
+def _is_study_result(
+    source: BinaryIO, *, chunk_bytes: int, diagnostic_bytes: int
+) -> bool:
+    """Whether a runner that did not exit 0 or 2 still printed a study's result.
+
+    Every result says why the study stopped. A ``failure`` beside it means that the
+    run itself failed, for example because its progress could not be written.
+    """
+    reader = _ResultJson(
+        source, chunk_bytes=chunk_bytes, diagnostic_bytes=diagnostic_bytes
+    )
+    try:
+        reader.seek(0)
+        reader.whitespace()
+        members = reader.members()
+        reader.finish()
+    except ValueError:
+        return False
+    return "stop_reason" in members and "failure" not in members
+
+
 def _run_byte_bound(value: str | int, option: str, minimum: int) -> int:
     try:
         raw = str(value)
@@ -2011,7 +2016,12 @@ def _run(
                     publication_state=publication_state,
                 )
             return completed.returncode
-        if completed.returncode not in {0, 2}:
+        if completed.returncode not in {0, 2} and not (
+            completed.returncode == _ENDED_BY_TRIAL_EXIT
+            and _is_study_result(
+                stdout, chunk_bytes=chunk_bytes, diagnostic_bytes=diagnostic_bytes
+            )
+        ):
             raise _native_run_error(
                 completed,
                 stdout,

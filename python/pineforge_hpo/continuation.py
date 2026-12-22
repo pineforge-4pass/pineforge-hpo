@@ -97,8 +97,6 @@ def recorded_space(study: StudySpec) -> dict[str, Any]:
         elif parameter.kind == "categorical":
             value["choices"] = list(parameter.choices)
         parameters[name] = value
-    if study.objective.kind != "expression":
-        raise ValueError("space identity requires an expression objective")
     return {
         "parameters": parameters,
         "objective": {

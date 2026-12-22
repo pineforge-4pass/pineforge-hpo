@@ -542,9 +542,8 @@ division by zero and non-finite operands; a non-finite final objective is never
 feasible or rankable even when non-finite intermediate objective evaluation is
 enabled.
 
-The JSON loader recognizes a future `kind="registered"` shape, and the C++
-library exposes `ObjectiveFn<Observation>` for custom functions. The executable
-CLI does not resolve registered objective names yet.
+The objective of a study file is always an expression. An application that embeds the
+C++ library can score its trials with a function of its own, `ObjectiveFn<Observation>`.
 
 ### Return statistics (legacy mode)
 
@@ -737,7 +736,8 @@ deduplicated, cached or fanned out.
   `hpo_warm_start_rejected`). There is no resume for a candidate list in this release and no
   Python-side rewriting or merging of histories.
 - **Rows** are ordinary rows. Constraint violations and engine errors on admitted vectors are
-  terminal rows, not admission errors, and the run continues past them. Cancellation, deadline,
+  terminal rows, not admission errors, and the run continues past them unless `--fail-fast` is
+  given, which leaves the rest of the list unevaluated. Cancellation, deadline,
   trial timeout and output errors behave as for every sampler. A list that ends normally reports
   `stop_reason: "trial_budget_reached"` at N, even when it happens to cover a whole finite space.
 - **`candidate_list`** is a top-level object present only for this sampler:
@@ -941,11 +941,30 @@ Sequential execution:
 ```
 
 Every worker shares the immutable dataset and loaded plugin function table, but
-every trial creates and destroys its own strategy handle and report. A
-`processes` value is reserved in the schema for future cross-plugin portfolio
-execution; the current single-strategy CLI does not launch process workers.
-`timeout_seconds` and `fail_fast` are also reserved and currently rejected so
-they cannot appear to take effect without real cancellation semantics.
+every trial creates and destroys its own strategy handle and report. The runner starts
+no worker processes.
+
+### Time limit and stop at a failed trial
+
+```json
+{"workers": 8, "isolation": "threads", "timeout_seconds": 3600, "fail_fast": true}
+```
+
+Both fields are optional.
+
+`timeout_seconds` is the wall limit of the whole study: a positive number of seconds, counted
+from the start of the native run, so without the time that compiling the strategy takes. It is
+passed on as `--max-wall-seconds`. At the limit no further trial starts, and `stop_reason` is
+`deadline`. Trials that are running then may finish. One that still runs 30 seconds later is
+recorded as `trial_timeout`, and the study ends with exit 3 and the result of its finished
+trials. Without the field, or with `null`, there is no limit.
+
+`fail_fast: true` ends the study at its first failed trial. It is passed on as `--fail-fast`. A
+trial has failed when its status is `engine_error`, `objective_error`, `constraint_error`, or
+`trial_error`; a trial that breaks a constraint or is pruned has not. Trials that were already
+proposed are finished. `stop_reason` is `trial_failed` and the exit code 3, even when there is a
+best trial; see [Stopping at a failed trial](batching.md). The default is `false`: a failed trial
+is an ordinary row, and the study goes on.
 
 ### Logical batches and prefix pruning
 
@@ -1143,6 +1162,8 @@ The native executable accepts additional flags without extending StudySpec v1:
   Behavior change: a study with a wall cap whose in-flight trials outlast the default grace
   of 30 seconds now exits 3 with those trials recorded as timeouts; users with long trials
   must pass a larger `--wall-grace-seconds`.
+- `--fail-fast`: end the study at its first failed trial, with `stop_reason: "trial_failed"` and
+  exit 3; see [Stopping at a failed trial](batching.md).
 - `--record-metric PATH`: repeatable extra report metric, validated before
   execution and recorded under the exact path spelling in every trial's `metrics`.
   Unavailable values are `null`; extra metrics do not affect scoring or feasibility.
@@ -1163,15 +1184,16 @@ All terminal trials expose `backtest.magnifier_sample_ticks_total` (zero when
 unavailable). The status set is `ok`, `constraint_violation`, `objective_error`,
 `constraint_error`, `engine_error`, `trial_error`, and `trial_timeout`. Stop reasons
 are `trial_budget_reached`, `search_space_exhausted`, `sampler_stopped`,
-`no_improvement`, `cancelled`, `deadline`, and `trial_timeout`; cooperative stops
-and a latched patience stop override the usual budget/coverage reason without
-fabricating pending records.
+`no_improvement`, `trial_failed`, `cancelled`, `deadline`, and `trial_timeout`; cooperative
+stops, a latched patience stop and a stop at a failed trial override the usual budget/coverage
+reason without fabricating pending records.
 When a progress pipe is full, the writer can observe cancellation or a deadline during
 the final drain with patience enabled or disabled, and the result reports that observed stop.
 
 Exit codes are 0 if a feasible best trial exists, 1 for initialization/I/O failure,
-2 if no feasible trial exists, and 3 on a trial timeout or study wall grace expiry
-even if an earlier trial was feasible. Cooperative stops can write an empty trial table and exit 2.
+2 if no feasible trial exists, and 3 on a trial timeout, on study wall grace expiry, or on a
+failed trial with `--fail-fast`, even if an earlier trial was feasible. Cooperative stops can
+write an empty trial table and exit 2.
 Final JSON is emitted to stdout and to native `--output FILE`, including stop
 paths. `trials_completed` includes timeout terminal records; coverage and best
 selection use only the terminal table. Timeout records cannot be feasible and
@@ -1225,15 +1247,16 @@ finalization or reading failures report `hpo_output_io_failed`; an incomplete sp
 instead of being published as a complete trial array. `best-k` and `none` continue to retain
 only the bounded best-k heap.
 
-The wall and per-trial timeout controls are not forwarded by the Python CLI.
-The Python `run` wrapper does forward `--no-improvement-trials` when nonzero.
-The public Python preparation
+The Python `run` wrapper takes the study's wall limit and `--fail-fast` from the study file's
+`execution`, and forwards `--no-improvement-trials` when nonzero. The wall grace and the per-trial
+timeout are native-only. The wrapper publishes the result of a study that ended with exit 3 like
+any other and returns 3. The public Python preparation
 API `prepare_run(study_path, engine_root, cache_dir)` returns native argv and
 artifact JSON without launching, so callers may append the controls and execute
 the native process directly. Optional `native`, `compiler`, and `eigen_include`
 keywords preserve CLI overrides; `syminfo` and `session_calendar` match the Python
-`run --syminfo` and `--session-calendar` options. `timeout_seconds` remains a rejected reserved
-StudySpec field; it is not an alias for either native wall cap.
+`run --syminfo` and `--session-calendar` options. An appended `--max-wall-seconds` replaces the
+one that comes from `timeout_seconds`.
 
 ## Coverage and result provenance
 
@@ -1257,7 +1280,7 @@ key, and search-space definition:
 | `replay_contract` | `ordered_batches_v1` for the default `batches` schedule. `rolling_completion_v1` for `rolling`, whose result is NOT byte-replayable. |
 | `completion_order` | Present only when `execution.schedule` is `"rolling"`: the finished trial ids, each once, in the order they were fed back. See [Rolling schedule](#rolling-schedule). |
 | `completed_before` | Present only when `execution.schedule` is `"rolling"`: a STUDY-LEVEL array indexed by trial id; `completed_before[i]` is the number of `completion_order` entries the proposal for trial `i` had seen. No per-trial record carries either key. |
-| `early_stop` | Present only when `--no-improvement-trials` is enabled; see the [patience and drain fields](batching.md). |
+| `early_stop` | Present only with `--no-improvement-trials` or `--fail-fast`; see [the fields of both stops](batching.md). |
 | `sobol` | Present only for `sampler: "sobol"`; descriptor, identity and this part's index range, see [Sobol](#sobol). |
 | `candidate_list` | Present only for `sampler: "candidates"`; list identity and terminal-position coverage, see [Candidate list](#candidate-list). |
 | `full_parameter_coverage` | Every vector in the declared finite domain has a terminal trial record. |
@@ -1648,7 +1671,7 @@ binary plus independently encoded new-trial chunks for subsequent continuation.
 
 - portfolio mode and multiple strategies/datasets;
 - account-equity aggregation and allocation optimization;
-- registered custom-objective lookup from JSON;
+- custom C++ objectives in study files;
 - persistence, resume, and worker recovery;
 - continuation or resume of a `candidates` list (its results can seed TPE history only);
 - conditional/hierarchical spaces;

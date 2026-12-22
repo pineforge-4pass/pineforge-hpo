@@ -15,9 +15,9 @@
 #include "batch_executor.hpp"
 #include "candidate_list.hpp"
 #include "continuation.hpp"
+#include "early_stop.hpp"
 #include "failure_json.hpp"
 #include "json.hpp"
-#include "no_improvement.hpp"
 #include "runner_seccomp.hpp"
 #include "sobol_continuation.hpp"
 #include "symbol_feeds.hpp"
@@ -363,6 +363,7 @@ void print_help() {
               << "  --candidate-policy sampler_default|without_replacement|exhaustive\n"
               << "  --max-trials N              0: grid exhaustive; adaptive deadline only\n"
               << "  --no-improvement-trials N   ordered patience; 0 disables (default)\n"
+              << "  --fail-fast                 end the study at its first failed trial; exits 3\n"
               << "  --seed N                    sampler seed; dlib max 2147483647\n"
               << "  --workers N                 execution threads\n"
               << "  --seccomp                   Linux process/exec denylist before plugin load;\n"
@@ -433,10 +434,10 @@ void print_help() {
                  "Trial cap: status/stop_reason trial_timeout.\n"
               << "Wall grace expiry records every unfinished trial as trial_timeout.\n"
               << "Stop reasons: trial_budget_reached, search_space_exhausted, sampler_stopped,\n"
-              << "              no_improvement, cancelled, deadline, trial_timeout.\n"
+              << "              no_improvement, trial_failed, cancelled, deadline, trial_timeout.\n"
               << "Exit codes: 0 best feasible trial; 1 initialization/I/O error;\n"
               << "            2 no feasible trial; 3 trial timeout or wall grace expiry\n"
-              << "            (no worker join);\n"
+              << "            (no worker join), or a failed trial with --fail-fast;\n"
               << "            4 warm-start incompatible; 5 space exhausted.\n";
 }
 
@@ -542,6 +543,8 @@ Options parse_options(int argc, char** argv) {
             if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos)
                 usage_error(option + " requires an unsigned 64-bit integer");
             out.no_improvement_trials = parse_u64(value, option);
+        } else if (option == "--fail-fast") {
+            out.fail_fast = true;
         } else if (option == "--trials-out") {
             out.trials_out = require_value(argc, argv, i, option);
             if (out.trials_out != "all" && out.trials_out != "best-k" && out.trials_out != "none")
@@ -1239,6 +1242,11 @@ void reset_pruning_report(TrialRecord& record) {
 
 bool completed_trial(const TrialRecord& trial) {
     return trial.status == "ok" || trial.status == "constraint_violation";
+}
+
+// The strategy, the objective or a constraint of this trial ended in an error.
+bool failed_trial(const TrialRecord& trial) {
+    return !completed_trial(trial) && trial.status != "pruned";
 }
 
 void validate_trial_return_blocks(const TrialRecord& trial,
@@ -2117,7 +2125,7 @@ pfh::detail::ResultDocument render_results(
     TrialArchive& archive,
     std::uint64_t duplicate_proposals_skipped,
     const std::string& requested_stop_reason = {},
-    const pfh::detail::NoImprovementSnapshot& early_stop = {},
+    const pfh::detail::EarlyStopSnapshot& early_stop = {},
     const CompletionLog* rolling_log = nullptr) {
     const auto* block_layout = options.pbo_blocks != 0 ? archive.return_block_layout() : nullptr;
     if (block_layout) {
@@ -2412,14 +2420,17 @@ pfh::detail::ResultDocument render_results(
     }
     out << ",\n  \"trials_out\":\"" << options.trials_out << "\",\n"
         << "  \"best_k\":" << options.best_k;
-    if (early_stop.patience_trials) {
+    if (early_stop.enabled()) {
+        const auto id = [](const std::optional<std::uint64_t>& trial_id) {
+            return trial_id ? std::to_string(*trial_id) : std::string("null");
+        };
         out << ",\n  \"early_stop\": {\"patience_trials\": " << early_stop.patience_trials
-            << ", \"trigger_trial_id\": "
-            << (early_stop.trigger_trial_id ? std::to_string(*early_stop.trigger_trial_id) : "null")
-            << ", \"drained_through_trial_id\": "
-            << (early_stop.drained_through_trial_id
-                    ? std::to_string(*early_stop.drained_through_trial_id) : "null")
-            << ", \"reference_scope\": \"part\"}";
+            << ", \"trigger_trial_id\": " << id(early_stop.trigger_trial_id)
+            << ", \"drained_through_trial_id\": " << id(early_stop.drained_through_trial_id)
+            << ", \"reference_scope\": \"part\"";
+        if (early_stop.fail_fast)
+            out << ", \"failed_trial_id\": " << id(early_stop.failed_trial_id);
+        out << '}';
     }
     if (options.return_stats_bar || options.return_stats_monthly) {
         // An empty identity is never a valid return_stats result. Admission refuses an unbound
@@ -3248,8 +3259,12 @@ StudyResult run_study_contexts(
     constraint_policy.non_finite_result = pfh::NonFinitePolicy::Reject;
 
     TrialArchive archive(options, space, finite_cardinality.has_value());
-    pfh::detail::NoImprovementStop no_improvement(
-        options.no_improvement_trials, options.direction == Direction::kMinimize);
+    pfh::detail::EarlyStop early_stop(options.no_improvement_trials, options.fail_fast,
+                                      options.direction == Direction::kMinimize);
+    const auto ends_study = [&](const TrialRecord& trial) {
+        return early_stop.observe(trial.trial_id, failed_trial(trial),
+                                  trial.status == "ok" && trial.feasible, trial.objective);
+    };
     std::atomic<std::uint64_t> duplicate_proposals_skipped{0};
     // Completion log of the rolling schedule. The watchdog thread only reads it, under the log's
     // own mutex, while the rolling loop appends.
@@ -3273,7 +3288,7 @@ StudyResult run_study_contexts(
         const auto document = append_process_failure(
             render_results(options, space, finite_cardinality, completed, archive,
                            duplicate_proposals_skipped.load(),
-                           stop_reason, no_improvement.snapshot(),
+                           stop_reason, early_stop.snapshot(),
                            rolling_log_ptr()), failure, 3);
         verify_bound_inputs();
         callbacks.timeout_publish(document);
@@ -3359,11 +3374,9 @@ StudyResult run_study_contexts(
                 feedback(trial);
                 if (trial.status == "pending")
                     continue;
-                if (options.no_improvement_trials && no_improvement.observe(
-                        trial.trial_id, trial.status == "ok" && trial.feasible,
-                        trial.objective)) {
+                if (ends_study(trial)) {
                     // Keep worker claims and all queued feedback through the latched
-                    // frontier. Patience must never set RunState's cancellation flag.
+                    // frontier. An early stop must never set RunState's cancellation flag.
                     exhausted = true;
                 }
                 pruner.observe(trial.rung_scores);
@@ -3377,8 +3390,8 @@ StudyResult run_study_contexts(
     };
     // The rolling schedule keeps every worker busy. It proposes up to one trial per worker with
     // nothing finished, then repeats one pass until nothing is in flight: collect every trial that
-    // is ready in this pass, feed all of them back (the sampler, the completion log, the patience
-    // counter and the pruner see each trial once, in the order the trials finished: every task
+    // is ready in this pass, feed all of them back (the sampler, the completion log, the early
+    // stop and the pruner see each trial once, in the order the trials finished: every task
     // takes a number from a shared counter as its last step and the pass sorts by it), and only
     // then fill each free slot with one new proposal. No proposal is made between two feeds of one
     // pass, so all proposals of a pass see the same prefix of the completion log. There is no
@@ -3390,7 +3403,7 @@ StudyResult run_study_contexts(
         std::vector<std::future<TrialRecord>> inflight;
         std::uint64_t proposed = 0;
         bool exhausted = false;  // budget, space or sampler exhausted, or a stop: drain running
-        bool latched = false;    // patience latched: no further proposal, running trials finish
+        bool latched = false;    // early stop: no further proposal, running trials finish
 
         // Proposes one trial into a free worker slot; false when no further proposal may be made.
         const auto propose_one = [&]() -> bool {
@@ -3477,10 +3490,8 @@ StudyResult run_study_contexts(
                 rolling_log.note_completion(trial.trial_id);
                 if (!rolling_drained_through_id || trial.trial_id > *rolling_drained_through_id)
                     rolling_drained_through_id = trial.trial_id;
-                if (options.no_improvement_trials && no_improvement.observe(
-                        trial.trial_id, trial.status == "ok" && trial.feasible,
-                        trial.objective)) {
-                    // Patience latches: no further proposal. Trials that are still running
+                if (ends_study(trial)) {
+                    // An early stop latches: no further proposal. Trials that are still running
                     // finish and are fed back, at most one fewer than the worker count.
                     latched = true;
                 }
@@ -3624,29 +3635,34 @@ StudyResult run_study_contexts(
 
     const auto render_start = RunState::Clock::now();
     const auto progress_failure = state.progress_error();
-    auto early_stop = no_improvement.snapshot();
+    auto stop = early_stop.snapshot();
     // observe() records the id of the last trial fed back, which in completion order need not be
     // the highest id. Under the rolling schedule the stop drains every running trial, so report
-    // the highest terminal trial id instead. After a patience stop that is the highest proposed
+    // the highest terminal trial id instead. After an early stop that is the highest proposed
     // id; a trial that was proposed but never started because of a deadline or signal is never
     // named.
-    if (rolling && early_stop.patience_trials && rolling_drained_through_id)
-        early_stop.drained_through_trial_id = rolling_drained_through_id;
+    if (rolling && stop.enabled() && rolling_drained_through_id)
+        stop.drained_through_trial_id = rolling_drained_through_id;
     std::string stop_reason = state.stop_reason();
-    if (stop_reason.empty() && early_stop.trigger_trial_id)
+    if (stop.failed_trial_id)
+        stop_reason = "trial_failed";
+    else if (stop_reason.empty() && stop.trigger_trial_id)
         stop_reason = "no_improvement";
     StudyResult result;
     result.best_candidate = archive.selected_candidate();
     result.best_value = archive.best_value;
     result.trials_completed = archive.completed;
     result.progress_failure = progress_failure;
-    result.exit_code = progress_failure ? 1 : (archive.best_trial_id ? 0 : 2);
+    result.exit_code = progress_failure ? 1
+                       : stop.failed_trial_id ? 3
+                       : archive.best_trial_id ? 0
+                                               : 2;
     if (callbacks.before_publish)
         callbacks.before_publish();
     verify_bound_inputs();
     const auto json = append_process_failure(
         render_results(options, space, finite_cardinality, trials, archive,
-                       duplicate_proposals_skipped.load(), stop_reason, early_stop,
+                       duplicate_proposals_skipped.load(), stop_reason, stop,
                        rolling_log_ptr()),
         progress_failure, 1);
     const StudyStatistics statistics{

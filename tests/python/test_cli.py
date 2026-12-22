@@ -1223,6 +1223,29 @@ class CliTests(unittest.TestCase):
         )
         self.assertNotIn("--schedule", default)
 
+    def test_native_command_forwards_the_study_limits_only_when_set(self) -> None:
+        def command(**execution: object) -> list[str]:
+            self._write_study(
+                execution={"workers": 2, "isolation": "threads", **execution}
+            )
+            return _native_command(
+                load_study_spec(self.study_path),
+                native=self.native,
+                plugin=self.root / "strategy.dylib",
+                artifact_key="a" * 64,
+            )
+
+        default = command()
+        self.assertNotIn("--max-wall-seconds", default)
+        self.assertNotIn("--fail-fast", default)
+        self.assertEqual(command(timeout_seconds=None, fail_fast=False), default)
+        limited = command(timeout_seconds=90)
+        self.assertEqual(limited[limited.index("--max-wall-seconds") + 1], "90.0")
+        self.assertNotIn("--fail-fast", limited)
+        stopping = command(fail_fast=True)
+        self.assertNotIn("--max-wall-seconds", stopping)
+        self.assertEqual(stopping.count("--fail-fast"), 1)
+
     def test_candidate_policy_maps_to_native(self) -> None:
         document = json.loads(self.study_path.read_text(encoding="utf-8"))
         document["sampler"] = {
@@ -2493,7 +2516,7 @@ class CliTests(unittest.TestCase):
         with self.assertRaisesRegex(CliError, "above the Pine input maximum"):
             _validate_manifest_inputs(study, inputs)
 
-    def test_unsupported_override_and_execution_controls_fail_at_startup(self) -> None:
+    def test_unsupported_overrides_fail_at_startup(self) -> None:
         study = load_study_spec(self.study_path)
         study.strategy.strategy_overrides["unknown"] = 1
         with self.assertRaisesRegex(CliError, "unsupported strategy overrides"):
@@ -2509,22 +2532,6 @@ class CliTests(unittest.TestCase):
         with self.assertRaisesRegex(CliError, "initial_capital must be positive"):
             _native_command(
                 study,
-                native=self.native,
-                plugin=self.root / "strategy.dylib",
-                artifact_key="a" * 64,
-            )
-
-        self._write_study(
-            execution={
-                "workers": 2,
-                "isolation": "threads",
-                "timeout_seconds": 1,
-            }
-        )
-        timed = load_study_spec(self.study_path)
-        with self.assertRaisesRegex(CliError, "timeout_seconds is not implemented"):
-            _native_command(
-                timed,
                 native=self.native,
                 plugin=self.root / "strategy.dylib",
                 artifact_key="a" * 64,

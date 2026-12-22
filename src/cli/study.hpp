@@ -144,6 +144,7 @@ struct Options {
     std::shared_ptr<ProofCurveWriter> proof_curve_writer;
 #endif
     std::uint64_t no_improvement_trials = 0;
+    bool fail_fast = false;
     unsigned workers = 1;
     bool seccomp = false;
     int progress_fd = -1;

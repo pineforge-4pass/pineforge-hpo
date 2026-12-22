@@ -42,6 +42,14 @@
   means a timezone whose rules are not known. The rules come from the machine's time-zone database.
   UTC values are unchanged. For C++ callers, `chart_months()` lists the months of a timezone and
   `ReturnStatsRequest` gains `months`.
+- `execution.timeout_seconds` and `execution.fail_fast` work in a study; before, `run` refused
+  them. `timeout_seconds` is the wall limit of the whole study. `fail_fast` ends the study at its
+  first failed trial with `stop_reason: "trial_failed"` and exit 3; the native runner gains
+  `--fail-fast` for it.
+- The Python `run` prints and writes the result of a study that ended with exit 3, a trial timeout
+  or a failed trial, and returns 3. Before, it reported an error, and the result was lost.
+- `execution.isolation` no longer takes `processes`, and `objective.kind` no longer takes
+  `registered`; `objective.name` is gone with it. `run` never accepted them.
 - Selected windows accept stable engines from 1.6.2 on; the `transpile` extra allows codegen 2.x.
 - A selected window may start inside a chart bar, as in engine 2.0.0: that bar is left out and the
   window starts with the next one. With 1.16.0 such a start was refused (`boundary_unaligned`).

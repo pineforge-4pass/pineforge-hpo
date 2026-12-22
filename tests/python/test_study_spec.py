@@ -229,6 +229,70 @@ class StudySpecTest(unittest.TestCase):
                         [f"$.objective.{field}: {expected}"],
                     )
 
+    def test_objective_is_an_expression(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "study.json"
+            for change, expected in (
+                ({"kind": "registered"}, ["$.objective.kind: must be expression"]),
+                ({"name": "score"}, ["$.objective.name: unknown field"]),
+                (
+                    {"kind": "registered", "name": "score"},
+                    [
+                        "$.objective.name: unknown field",
+                        "$.objective.kind: must be expression",
+                    ],
+                ),
+            ):
+                with self.subTest(change=change):
+                    document = valid_document()
+                    document["objective"].update(change)
+                    path.write_text(json.dumps(document), encoding="utf-8")
+                    with self.assertRaises(StudySpecError) as caught:
+                        load_study_spec(path)
+                    self.assertEqual(
+                        [str(issue) for issue in caught.exception.issues], expected
+                    )
+
+    def test_execution_limits_and_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "study.json"
+
+            def load(**execution: object):
+                document = valid_document()
+                document["execution"].update(execution)
+                path.write_text(json.dumps(document), encoding="utf-8")
+                return load_study_spec(path).execution
+
+            absent = load()
+            self.assertIsNone(absent.timeout_seconds)
+            self.assertFalse(absent.fail_fast)
+            self.assertIsNone(load(timeout_seconds=None).timeout_seconds)
+            for value in (1, 0.25, 1e9):
+                self.assertEqual(load(timeout_seconds=value).timeout_seconds, value)
+            for value in (False, True):
+                self.assertIs(load(fail_fast=value).fail_fast, value)
+
+            number = "$.execution.timeout_seconds: must be a positive number"
+            for field, value, expected in (
+                *(("timeout_seconds", value, number) for value in (0, -1, 10**400)),
+                *(("timeout_seconds", value, number) for value in (True, "60", [60])),
+                *(
+                    ("fail_fast", value, "$.execution.fail_fast: must be a boolean")
+                    for value in (None, 1, "true")
+                ),
+                (
+                    "isolation",
+                    "processes",
+                    "$.execution.isolation: must be sequential or threads",
+                ),
+            ):
+                with self.subTest(field=field, value=str(value)[:20]):
+                    with self.assertRaises(StudySpecError) as caught:
+                        load(**{field: value})
+                    self.assertEqual(
+                        [str(issue) for issue in caught.exception.issues], [expected]
+                    )
+
     def test_objective_policies_take_fail_trial_or_their_one_other_word(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "study.json"

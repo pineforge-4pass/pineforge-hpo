@@ -500,7 +500,7 @@ The following are not implemented:
 - portfolio accounting and allocation search;
 - strategy/market assignment;
 - process-worker orchestration across separate plugins;
-- registered-objective lookup from StudySpec;
+- custom C++ objectives in a StudySpec;
 - portfolio CLI output.
 
 Completed independent reports also cannot reconstruct a true shared account.
@@ -547,7 +547,7 @@ objective, and constraint inputs.
 - walk-forward and multi-dataset executable studies (a post hoc analysis of finished per-window
   studies exists outside the runner: v1 analyses finished studies; native in-loop walk-forward comes
   later);
-- StudySpec timeout/fail-fast settings and process-worker recovery.
+- process-worker recovery.
 
 ## Licensing boundary
 

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Black-box patience contracts, with an oracle derived from ordinary CLI output.
+"""Black-box contracts of the two early stops, patience and the first failed trial, with an oracle
+derived from ordinary CLI output.
 
 Set PFH_NO_IMPROVEMENT_EVIDENCE to retain every command, stdout, stderr, final
 document, progress stream and trial stream. No runner internals are imported.
@@ -380,6 +381,17 @@ def expected_stop(rows, patience, batch, lag, direction="maximize"):
     return None, rows[-1]["trial_id"] if rows else None
 
 
+def expected_failure(rows, batch, lag):
+    """Find the first failed trial of an independently completed run, and the last trial that the
+    documented batch schedule had already proposed when that one was fed back."""
+    failed = {"engine_error", "objective_error", "constraint_error", "trial_error"}
+    for index, row in enumerate(rows):
+        if row["status"] in failed:
+            frontier = min(len(rows), (index // batch + lag + 1) * batch) - 1
+            return row["trial_id"], rows[frontier]["trial_id"]
+    return None, rows[-1]["trial_id"] if rows else None
+
+
 def raw_trial_array(document: bytes) -> bytes:
     # Retain the original spelling and whitespace, not a JSON reserialization.
     start = document.index(b'  "trials": [') + len(b'  "trials": ')
@@ -482,26 +494,37 @@ class NoImprovementTests(unittest.TestCase):
         return result, directory
 
     def assert_stopped_prefix(self, reference, actual, patience, batch, lag,
-                              direction="maximize"):
+                              direction="maximize", fail_fast=False):
         reference_result, reference_path = reference
         result, directory = actual
         rows = reference_result["trials"]
         trigger, frontier = expected_stop(rows, patience, batch, lag, direction)
+        failed = None
+        if fail_fast:
+            # The earlier of the two stops ends the study. The other one is named only when its
+            # trial had been proposed by then.
+            failed, last = expected_failure(rows, batch, lag)
+            frontier = min(frontier, last)
+            trigger, failed = (trial_id if trial_id is not None and trial_id <= frontier else None
+                               for trial_id in (trigger, failed))
         self.assertEqual(result["early_stop"], {
             "patience_trials": patience,
             "trigger_trial_id": trigger,
             "drained_through_trial_id": frontier,
             "reference_scope": "part",
+            **({"failed_trial_id": failed} if fail_fast else {}),
         })
         count = next((index + 1 for index, row in enumerate(rows)
                       if row["trial_id"] == frontier), 0)
         self.assertEqual(result["trials"], rows[:count])
         self.assertEqual((directory / "progress.jsonl").read_bytes(), b"".join(
             (reference_path / "progress.jsonl").read_bytes().splitlines(keepends=True)[:count]))
-        self.assertEqual(result["stop_reason"], "no_improvement" if trigger is not None
+        self.assertEqual(result["stop_reason"], "trial_failed" if failed is not None
+                         else "no_improvement" if trigger is not None
                          else reference_result["stop_reason"])
-        if trigger is not None:
-            self.assertLessEqual(frontier - trigger, (lag + 1) * batch - 1)
+        first = min((item for item in (trigger, failed) if item is not None), default=None)
+        if first is not None:
+            self.assertLessEqual(frontier - first, (lag + 1) * batch - 1)
             self.assertEqual([row["trial_id"] for row in result["trials"]],
                              list(range(rows[0]["trial_id"], frontier + 1)))
         if result["sampler"] == "tpe":
@@ -684,6 +707,123 @@ class NoImprovementTests(unittest.TestCase):
         self.assertEqual(result["stop_reason"], "deadline")
         self.assertEqual(result["early_stop"], {"patience_trials": 1, "trigger_trial_id": None,
                          "drained_through_trial_id": None, "reference_scope": "part"})
+        result, _ = self.run_cli("--fail-fast", "--max-wall-seconds", "0.000000001", expected=2)
+        self.assertEqual(result["trials_completed"], 0)
+        self.assertEqual(result["stop_reason"], "deadline")
+        self.assertEqual(result["early_stop"], {"patience_trials": 0, "trigger_trial_id": None,
+                         "drained_through_trial_id": None, "reference_scope": "part",
+                         "failed_trial_id": None})
+
+    def test_fail_fast_ends_the_study_at_its_first_failed_trial(self):
+        """The study is the same study without the option, cut at the last trial that had already
+        been proposed when the first failed trial was fed back."""
+        cases = [
+            ("engine_error", "10,10,10,10,10,error,10,10", 4, 0, 24, (), 0),
+            ("objective_error", "10,10,nan,10,10,10,10,10", 4, 1, 24, (), 0),
+            ("constraint_error", "10,20,10,10,10,10,0,10", 2, 1, 24,
+             ("--constraint", "1 / metrics.all.net_profit < 5"), 0),
+            ("engine_error", "error,10,20,30", 4, 0, 24, (), 0),
+            ("engine_error", "10,10,10,10,10,10,error", 4, 0, 7, (), 0),
+            ("engine_error", "error", 1, 0, 24, (), 2),
+        ]
+        for status, score, batch, lag, budget, flags, without in cases:
+            with self.subTest(status=status, score=score):
+                settings = dict(score=score, batch=batch, lag=lag, budget=budget)
+                reference = self.run_cli(*flags, expected=without, **settings)
+                actual = self.run_cli("--fail-fast", *flags, expected=3, **settings)
+                self.assert_stopped_prefix(reference, actual, 0, batch, lag, fail_fast=True)
+                result = actual[0]
+                self.assertEqual(result["stop_reason"], "trial_failed")
+                failed = result["early_stop"]["failed_trial_id"]
+                self.assertEqual(result["trials"][failed]["status"], status)
+                self.assertEqual({row["status"] for row in result["trials"][:failed]}, {"ok"}
+                                 if failed else set())
+
+    def test_fail_fast_goes_on_after_a_trial_that_did_not_fail(self):
+        """A trial that breaks a constraint or is pruned has ended as it should."""
+        cases = [
+            ("constraint_violation", "10,-1,20,-1",
+             ("--constraint", "metrics.all.net_profit >= 0"), 0),
+            ("constraint_violation", "10", ("--constraint", "metrics.all.net_profit < 0"), 2),
+            ("pruned", "10,10,9,8,7,6,5,4", ("--pruner", "median"), 0),
+        ]
+        for status, score, flags, expected in cases:
+            with self.subTest(status=status, score=score):
+                settings = dict(score=score, batch=2, lag=1, budget=24, expected=expected)
+                reference = self.run_cli(*flags, **settings)
+                actual = self.run_cli("--fail-fast", *flags, **settings)
+                self.assertIn(status, {row["status"] for row in actual[0]["trials"]})
+                self.assert_stopped_prefix(reference, actual, 0, 2, 1, fail_fast=True)
+                self.assertIsNone(actual[0]["early_stop"]["failed_trial_id"])
+                self.assertEqual(actual[0]["trials_completed"], 24)
+
+    def test_fail_fast_together_with_patience(self):
+        """Either ends the study. A failed trial among the last ones decides the exit code."""
+        cases = [
+            ("10,10,10,error", 1, 4, 3, (1, 3, 3)),
+            ("10,error,10,10", 2, 4, 3, (2, 1, 3)),
+            ("10,10,10,10,error", 1, 4, 0, (1, None, 3)),
+            ("10,error,20,10,10,10,10,10", 3, 2, 3, (None, 1, 1)),
+        ]
+        for score, patience, batch, expected, ids in cases:
+            with self.subTest(score=score, patience=patience):
+                settings = dict(score=score, batch=batch, budget=24)
+                reference = self.run_cli(**settings)
+                actual = self.run_cli("--fail-fast", patience=patience, expected=expected,
+                                      **settings)
+                self.assert_stopped_prefix(reference, actual, patience, batch, 0, fail_fast=True)
+                stop = actual[0]["early_stop"]
+                self.assertEqual((stop["trigger_trial_id"], stop["failed_trial_id"],
+                                  stop["drained_through_trial_id"]), ids)
+
+    def test_fail_fast_ignores_arrival_order(self):
+        """The first failed trial by id counts, also when a later one has failed before it."""
+        scores = "10,10,nan,10,nan,10,10,10"
+        for lag in (0, 1):
+            reference = self.run_cli(score=scores, budget=24, lag=lag)
+            identity = None
+            for workers in (1, 16):
+                for delays in ("0,0,90,0,0,0,0,0", "90,80,10,0,0,60,20,5"):
+                    with self.subTest(lag=lag, workers=workers, delays=delays):
+                        actual = self.run_cli("--fail-fast", score=scores, delay=delays,
+                                              budget=24, lag=lag, workers=workers, trace=True,
+                                              expected=3)
+                        self.assert_stopped_prefix(reference, actual, 0, 4, lag, fail_fast=True)
+                        self.assertEqual(actual[0]["early_stop"]["failed_trial_id"], 2)
+                        arrivals = [int(line) for line in
+                                    (actual[1] / "arrivals").read_text().splitlines()]
+                        if lag == 1 and workers == 16:
+                            self.assertLess(arrivals.index(4), arrivals.index(2),
+                                            "fixture did not fail ID4 before ID2")
+                        encoded = (actual[1] / "progress.jsonl").read_bytes()
+                        if identity is None:
+                            identity = encoded
+                        self.assertEqual(encoded, identity)
+
+    def test_fail_fast_counts_a_trial_that_was_running_at_the_deadline(self):
+        settings = dict(score="error", delay="3000", workers=1, batch=1, budget=4)
+        ordinary, _ = self.run_cli("--max-wall-seconds", "2", expected=2, **settings)
+        self.assertEqual((ordinary["stop_reason"], ordinary["trials_completed"]), ("deadline", 1))
+        result, _ = self.run_cli("--fail-fast", "--max-wall-seconds", "2", expected=3, **settings)
+        self.assertEqual((result["stop_reason"], result["trials_completed"]), ("trial_failed", 1))
+        self.assertEqual(result["early_stop"]["failed_trial_id"], 0)
+
+    def test_result_that_ended_at_a_failed_trial_is_an_ordinary_parent(self):
+        for sampler in ("random", "tpe"):
+            with self.subTest(sampler=sampler):
+                settings = dict(sampler=sampler, score="10,20,error,30")
+                stopped, stopped_path = self.run_cli("--fail-fast", budget=48, expected=3,
+                                                     **settings)
+                count = stopped["trials_completed"]
+                self.assertLess(count, 48)
+                capped, capped_path = self.run_cli(budget=count, **settings)
+                self.assertEqual(stopped["trials"], capped["trials"])
+                outputs = []
+                for parent in (stopped_path, capped_path):
+                    child, path = self.run_cli(budget=16, warm=parent / "final.json", **settings)
+                    self.assertEqual(child["trials"][0]["trial_id"], count)
+                    outputs.append((path / "trial-array").read_bytes())
+                self.assertEqual(*outputs)
 
     def test_tail_best_with_limited_output(self):
         settings = dict(score="10,10,10,50,10,10,10,10", patience=1, budget=24, lag=1)

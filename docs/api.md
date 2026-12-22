@@ -129,7 +129,7 @@ from this site.
 
 ## Native runner controls
 
-The following native `run` flags are not StudySpec fields or Python CLI pass-throughs:
+Flags of the native `run`. A row says so when a study file or the Python `run` sets one too:
 
 | Flag | Semantics |
 | --- | --- |
@@ -138,7 +138,8 @@ The following native `run` flags are not StudySpec fields or Python CLI pass-thr
 | `--session-calendar FILE` | Engine session calendar JSON (`pineforge-symbol-calendar/v1`), applied as the engine's `symbol_calendar_*` metadata keys after `series_origin_ms` and before `mintick`; rules below. The Python `run` checks and forwards `--session-calendar FILE`. |
 | `--symbol-feeds FILE` | Release-harness JSON index for fixed other-symbol reads and for the chart's own bars of higher timeframes (`own_feeds`). CSV paths are relative to the index; values are validated/hashed once and installed into each fresh trial. Also accepted by `space-info` and `warm-encode`; overrides work.json's `symbol_feeds`. String-input search requires engine/codegen >= 1.1.0 metadata; `input.symbol` dimensions are refused (D7). |
 | `--progress-fd N` | An inherited writable descriptor receives one complete, flushed JSONL object per terminal trial, serialized by one writer in increasing trial-ID order. Objects use the unchanged terminal-trial schema regardless of final retention mode. Consumers must drain a pipe concurrently. |
-| `--max-wall-seconds S` | Positive finite study wall cap, measured from native initialization. Stops new worker claims and adaptive batches at S with `stop_reason: "deadline"`; `--wall-grace-seconds` bounds the drain after the wall cap. SIGTERM/SIGINT also stop new work; without a wall cap or per-trial timeout, a hung trial has no bound. |
+| `--max-wall-seconds S` | Positive finite study wall cap, measured from native initialization. Stops new worker claims and adaptive batches at S with `stop_reason: "deadline"`; `--wall-grace-seconds` bounds the drain after the wall cap. SIGTERM/SIGINT also stop new work; without a wall cap or per-trial timeout, a hung trial has no bound. A study file sets it as `execution.timeout_seconds`. |
+| `--fail-fast` | End the study at its first failed trial (`engine_error`, `objective_error`, `constraint_error` or `trial_error`) with `stop_reason: "trial_failed"` and exit 3, after the trials that were already proposed; see [Stopping at a failed trial](batching.md). A study file sets it as `execution.fail_fast`. |
 | `--wall-grace-seconds G` | Non-negative finite drain grace for the study wall cap; default 30, with 0 allowed. At S + G, if any trials are still active, record each as `trial_timeout` with `failure_code: "hpo_trial_timeout"`, retain `stop_reason: "deadline"` or an earlier `"cancelled"`, publish completed results and unfinished records, then `_exit(3)` without worker joins. Unstarted candidates are excluded. Has no effect without `--max-wall-seconds`. |
 | `--record-metric PATH` | Repeatable extra metric path, validated before the first trial. Keys preserve expression spelling, including aliases, and unavailable values are `null`. |
 | `--trial-timeout-seconds T` | Positive finite per-trial wall cap, starting at worker claim. On the first expiry, record one `trial_timeout`, flush progress and final JSON from terminal trials, and `_exit(3)` without joining any hung worker. Other in-flight/unstarted trials are excluded. |
@@ -220,13 +221,13 @@ unavailable. Symbol info is also available to C++ consumers through
 Trial statuses are `ok`, `constraint_violation`, `objective_error`,
 `constraint_error`, `engine_error`, `trial_error`, and `trial_timeout`. Stop reasons
 are `trial_budget_reached`, `search_space_exhausted`, `sampler_stopped`,
-`no_improvement` (enabled patience), `cancelled` (SIGTERM/SIGINT), `deadline`
-(study cap), and `trial_timeout`.
+`no_improvement` (enabled patience), `trial_failed` (`--fail-fast`), `cancelled`
+(SIGTERM/SIGINT), `deadline` (study cap), and `trial_timeout`.
 
 Exit codes remain 0 (a feasible best trial), 1 (initialization/I/O failure), and
-2 (no feasible trial); 3 denotes a trial timeout or study wall grace expiry regardless of
-earlier feasible results. A timeout may therefore have `ok: true` and a best trial while exiting
-3. Cooperative stops and timeouts publish final JSON to stdout and `--output`
+2 (no feasible trial); 3 denotes a trial timeout, study wall grace expiry, or a failed trial with
+`--fail-fast`, regardless of earlier feasible results. Such a run may therefore have `ok: true`
+and a best trial while exiting 3. All of these stops publish final JSON to stdout and `--output`
 when configured, provided those result destinations remain writable.
 `trials_completed` counts terminal records, including timeout records.
 Cooperative cancellation/deadline stops can validly return an empty table and exit 2.

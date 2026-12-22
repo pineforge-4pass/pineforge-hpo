@@ -328,7 +328,10 @@ def _unavailable_values(
         ),
         (ProducerRole.RETENTION, "StudySpec has no retention member"),
         (ProducerRole.TERMINAL_BUDGET, "trials are not a terminal/resource budget"),
-        (ProducerRole.TIMEOUT_MILLISECONDS, "wrapper refuses timeout_seconds"),
+        (
+            ProducerRole.TIMEOUT_MILLISECONDS,
+            "timeout_seconds limits the whole study, not one record",
+        ),
         (ProducerRole.RECORD_REPORT_OUTPUT_BYTES, "no corresponding encoded records"),
     )
     values = tuple(
