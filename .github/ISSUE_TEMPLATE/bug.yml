@@ -26,7 +26,7 @@ body:
         OS, architecture, compiler, and CMake/Python versions where used. Include the
         actual engine/codegen tags or commits and engine C ABI version; compare the
         pair with the [release notes](https://github.com/pineforge-4pass/pineforge-hpo/blob/main/CHANGELOG.md).
-      placeholder: macOS 15 arm64, AppleClang 17, CMake 4.2, Python 3.13...
+      placeholder: macOS 26 arm64, AppleClang 21, CMake 4.2, Python 3.13...
     validations:
       required: true
   - type: textarea

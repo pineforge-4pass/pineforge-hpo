@@ -51,8 +51,10 @@ subclass, and it does not move transpiler or optimizer behavior into
 
 - Python 3.11 or newer;
 - CMake 3.20 or newer (the projects require 3.17; `ctest --test-dir` needs 3.20) and a
-  C++17 compiler;
-- Linux or macOS;
+  C++17 compiler whose library reads decimal numbers with `std::from_chars`: GCC 11 or newer,
+  or libc++ 20 or newer;
+- Linux, or macOS 26 or newer with Xcode 26 or newer. The C++ library of an older macOS does not
+  have that function for decimal numbers;
 - Git and network access for the first dependency build.
 
 Clone the repository, then initialize the two pinned integration dependencies:
