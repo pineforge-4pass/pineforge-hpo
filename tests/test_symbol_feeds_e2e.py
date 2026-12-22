@@ -783,7 +783,10 @@ start = input.int(0, "Entry bar")
 daily = request.security(syminfo.tickerid, "1D", close)
 bool known = syminfo.type == "futures" and syminfo.country == "TW"
 bool dated = time == {times[13]} and time_close("D") == {midnight + 2 * day + 26 * half_hour}
-if bar_index == start or (bar_index == start + 4 and known) or dated or (bar_index == start + 22 and daily > 1000)
+bool regular = bar_index == start + 8 and na(time(timeframe.period, "regular"))
+bool extended = bar_index == start + 10 and na(time(timeframe.period, "extended"))
+bool known_hours = regular or extended
+if bar_index == start or (bar_index == start + 4 and known) or known_hours or dated or (bar_index == start + 22 and daily > 1000)
     strategy.entry("Long", strategy.long)
 if strategy.position_size > 0
     strategy.close("Long")
@@ -798,6 +801,9 @@ if strategy.position_size > 0
         ("dated-days", {"timezone": "UTC", "session": "0930-1600:23456",
                         "session_holidays": [20300103],
                         "session_corrections": [[20300104, "0930-1300"]]}, None, 2),
+        # On the first day the regular hours end before 13:30 and the extended ones before 14:30.
+        ("hours-texts", {"timezone": "UTC", "session": "0930-1600:23456",
+                         "regular_hours": "0930-1200", "extended_hours": "0930-1400"}, None, 3),
         ("own-daily-bars", {}, {"1D": "market-1D.csv"}, 2),
     ):
         symbol = checked_path(directory / f"{name}-syminfo.json")
