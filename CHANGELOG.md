@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## 2.0.0 (unreleased)
+
+- Targets engine v2.0.0 and codegen v2.0.0; engine ABI version moved from 7 to 10.
+  Modules built against the earlier ABI must be rebuilt.
+- With `syminfo.variable_tick_size`, trades use the declared tick at every price, as in
+  engine 2.0.0; with 1.16.0 they followed the band.
+- The plugin loader checks for engine 2.0.0's ABI 10 before resolving public strategy
+  entries. It refuses libraries built for another ABI.
+  Pins: `external/pineforge-engine` (`4cc8c8b3bc6b185a011ec189fe8206d98b4b19ad`)
+  and `external/pineforge-codegen-oss` (`309ea00cd41c6e1f5fdc9c2941d5c9d7fc0a81c5`).
 - `pineforge-hpo run` gains `--syminfo FILE`, forwarded unread to the native run, and
   `--session-calendar FILE`, an engine session calendar (`pineforge-symbol-calendar/v1`)
   whose trading days are sent as the engine's `symbol_calendar_days`,
@@ -14,13 +24,6 @@
   `--session-calendar` beside such a file is refused before any trial (exit 1,
   `hpo_cli_usage`).
 - Selected windows accept stable engines from 1.6.2 on; the `transpile` extra allows codegen 2.x.
-
-## 2.0.0 (unreleased)
-
-- The plugin loader checks for engine 2.0.0's ABI 10 before resolving public strategy
-  entries. It refuses libraries built for another ABI.
-  Pins awaiting the 2.0.0 update: `external/pineforge-engine` (`3c492b1139e4f709e3f23d7ad69842650038997f`)
-  and `external/pineforge-codegen-oss` (`b6561907b8481c77caa15677ed89f4e5d6c1ef51`).
 
 ## 1.16.0 (2026-12-10)
 

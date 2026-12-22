@@ -676,8 +676,10 @@ if strategy.position_size > 0
     entry, exit_price = prices(banded)
     require(entry < edge < exit_price,
             f"NOT COMPARED T1: harness prices {prices(banded)} do not cross {edge}")
-    require(prices(fixed) != prices(banded),
-            f"NOT COMPARED T1: fixed {prices(fixed)} and variable {prices(banded)} coincide")
+    # Engine 2.0.0 (docs/order-machine.md, "Tick tables"): every order price and tick
+    # distance uses the declared tick, even across a change of band.
+    require(prices(fixed) == prices(banded),
+            f"FAIL T1 tick bands: fixed {prices(fixed)}, variable {prices(banded)}")
     trades = run_json([args.trade_probe, "trade-prices", plugin, chart, symbol, "240"],
                       directory / "tick-trades.json")
     study = run_json([*command, "--syminfo", str(symbol)], directory / "tick-study.json")
