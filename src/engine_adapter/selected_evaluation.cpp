@@ -175,6 +175,7 @@ SelectedEvaluationResult SelectedEvaluation::evaluate(
     const std::optional<std::string>& expected_manifest_version) {
     plugin.require_selected_window(expected_manifest_version);
     validate_request(bars, count, start_ms, end_ms, expected, configuration);
+    const auto months = detail::run_months(configuration, bars, count);
 
     BoundaryContext context;
     detail::TrialResources resources(plugin, plugin.create_strategy());
@@ -221,7 +222,8 @@ SelectedEvaluationResult SelectedEvaluation::evaluate(
     result.observation = observation;
     result.boundary = context.boundary;
     result.effective_settings = std::move(settings);
-    result.report = detail::copy_report(resources.report, capture, capture.pbo_blocks != 0);
+    result.report =
+        detail::copy_report(resources.report, capture, months, capture.pbo_blocks != 0);
     cleanup.finish();
     return result;
 }

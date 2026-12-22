@@ -413,7 +413,8 @@ OHLCV rows with timestamps compatible with PineForge's public bar contract.
   `--verify-bin`;
 - `input_tf`: chart/input timeframe passed to `run_backtest_full()`;
 - `script_tf`: script timeframe; defaults to `input_tf` in the loader;
-- `chart_timezone`: chart timezone; defaults to `UTC`.
+- `chart_timezone`: chart timezone; defaults to `UTC`. A name of the machine's time-zone database
+  (`America/New_York`), an offset (`UTC+8`, `GMT-0530`; plus is east) or a POSIX TZ string.
 
 `ohlcv_bin` is forwarded as `--ohlcv-bin` to the native runner. It maps a regular file
 read-only (`PROT_READ`, `MAP_PRIVATE`) and passes the mapped records directly to the engine.
@@ -558,7 +559,7 @@ curve is used as the engine produced it; no anchor is added).
 | Series | Returns | Period basis P |
 | --- | --- | --- |
 | `bar` | simple returns between adjacent curve points | `(n - 1) / span_years` for `n >= 3` and a positive span, `span_years = (last_time - first_time) / (365.25 * 86400 * 1000)` |
-| `monthly` | simple returns between the last points of consecutive UTC calendar-month buckets | `12` whenever the series can be formed |
+| `monthly` | simple returns between the last points of consecutive calendar-month buckets in the chart timezone | `12` whenever the series can be formed |
 
 A return is `current / prior - 1` in binary64 when the prior equity is positive; a prior at or
 below zero increments `skipped`. `count` is the number of valid returns and does not depend on P.
@@ -571,13 +572,15 @@ positive span for bars, at least two returns and a positive deviation), within f
 summation order.
 
 An undefined field is JSON `null`. `status` is one number per series: `4` an input equity is not
-finite, `7` monthly for a chart timezone other than UTC (bar is unaffected; every monthly field is
-null), `8` a derived return, sum, moment or ratio is not finite, `6` the period or time basis is
+finite, `7` monthly for a chart timezone whose rules are not known (bar is unaffected; every
+monthly field is null), `8` a derived return, sum, moment or ratio is not finite, `6` the period
+or time basis is
 unavailable, `1` fewer than four valid returns, `2` zero variance, `0` otherwise. **`status` is 0
 if and only if every other field of the series is finite**, so a fully finite series with skipped
 returns or a tiny variance has status 0 and a consumer decides what to do with it. A trial
 without a report (an engine error) has every requested metric null, status included. The chart
-timezone is the request's own `--chart-timezone`; nothing changes process timezone state.
+timezone is the request's own `--chart-timezone`; the statistics neither use nor change process
+timezone state. Its rules come from the machine's time-zone database, as the engine's do.
 
 When any series is requested the result carries one object:
 

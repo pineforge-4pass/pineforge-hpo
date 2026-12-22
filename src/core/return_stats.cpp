@@ -11,6 +11,9 @@
 // statements.
 #include <pineforge/hpo/return_stats.hpp>
 
+#include "civil_calendar.hpp"
+
+#include <algorithm>
 #include <array>
 #include <cfloat>
 #include <cmath>
@@ -136,7 +139,7 @@ bool all_equities_finite(const PointReader& in) noexcept {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Signed timestamp arithmetic and the UTC calendar
+// Signed timestamp arithmetic and the calendar
 // ---------------------------------------------------------------------------------------------
 
 // minuend - subtrahend without signed overflow; false when the difference is not representable.
@@ -151,60 +154,29 @@ bool checked_difference(std::int64_t minuend,
     return true;
 }
 
-// Floor division for a positive denominator; truncation toward zero would shift negative epochs.
-std::int64_t floor_div(std::int64_t numerator, std::int64_t denominator) noexcept {
-    std::int64_t quotient = numerator / denominator;
-    if (numerator % denominator < 0)
-        --quotient;
-    return quotient;
-}
-
-// Howard Hinnant's civil_from_days, exact for the day counts of the supported range.
-void civil_from_days(std::int64_t days, std::int64_t& year, unsigned& month) noexcept {
-    days += 719468;
-    const std::int64_t era = (days >= 0 ? days : days - 146096) / 146097;
-    const unsigned day_of_era = static_cast<unsigned>(days - era * 146097);  // [0, 146096]
-    const unsigned year_of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365;
-    const unsigned day_of_year =
-        day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);  // [0, 365]
-    const unsigned shifted_month = (5 * day_of_year + 2) / 153;                  // [0, 11]
-    month = shifted_month < 10 ? shifted_month + 3 : shifted_month - 9;          // [1, 12]
-    year = static_cast<std::int64_t>(year_of_era) + era * 400 + (month <= 2 ? 1 : 0);
-}
-
-// Howard Hinnant's days_from_civil: days since 1970-01-01 of the first of the given month.
-std::int64_t first_day_of_month(std::int64_t year, unsigned month) noexcept {
-    year -= month <= 2 ? 1 : 0;
-    const std::int64_t era = (year >= 0 ? year : year - 399) / 400;
-    const unsigned year_of_era = static_cast<unsigned>(year - era * 400);  // [0, 399]
-    const unsigned day_of_year = (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5;
-    const unsigned day_of_era =
-        year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;  // [0, 146096]
-    return era * 146097 + static_cast<std::int64_t>(day_of_era) - 719468;
-}
-
-// The half-open UTC month interval [begin_ms, end_ms) of the current bucket, clamped to the
-// supported range so that a point inside the interval is supported by construction.
-struct UtcMonth {
-    std::int64_t begin_ms = 0;
-    std::int64_t end_ms = 0;
-};
-
-bool utc_month_containing(std::int64_t time_ms, UtcMonth& month) noexcept {
+// The UTC month of an instant, clamped to the supported range so that a point inside the month is
+// supported by construction. False for an instant outside that range.
+bool utc_month_containing(std::int64_t time_ms, ChartMonth& month) noexcept {
     if (time_ms < kReturnStatsUtcMinMs || time_ms >= kUtcEndMs)
         return false;
-    const std::int64_t days = floor_div(floor_div(time_ms, 1000), 86400);
-    std::int64_t year = 0;
-    unsigned month_of_year = 0;
-    civil_from_days(days, year, month_of_year);
-    const std::int64_t begin_day = first_day_of_month(year, month_of_year);
-    const std::int64_t end_day = month_of_year == 12 ? first_day_of_month(year + 1, 1)
-                                                     : first_day_of_month(year, month_of_year + 1);
-    const std::int64_t begin = begin_day * kMillisecondsPerDay;
-    const std::int64_t end = end_day * kMillisecondsPerDay;
-    month.begin_ms = begin < kReturnStatsUtcMinMs ? kReturnStatsUtcMinMs : begin;
-    month.end_ms = end > kUtcEndMs ? kUtcEndMs : end;
+    month.month = detail::month_of_day(detail::floor_div(time_ms, kMillisecondsPerDay));
+    month.begin_ms = std::max(detail::first_day_of_month(month.month) * kMillisecondsPerDay,
+                              kReturnStatsUtcMinMs);
+    month.end_ms = std::min(detail::first_day_of_month(month.month + 1) * kMillisecondsPerDay,
+                            kUtcEndMs);
+    return true;
+}
+
+// The same from a list of chart_months(). False for an instant that the list does not cover.
+bool listed_month_containing(const std::vector<ChartMonth>& months,
+                             std::int64_t time_ms,
+                             ChartMonth& month) noexcept {
+    const auto next = std::upper_bound(
+        months.begin(), months.end(), time_ms,
+        [](std::int64_t time, const ChartMonth& entry) { return time < entry.begin_ms; });
+    if (next == months.begin() || time_ms >= (next - 1)->end_ms)
+        return false;
+    month = *(next - 1);
     return true;
 }
 
@@ -251,26 +223,31 @@ private:
     const PointReader& in_;
 };
 
-// Consecutive last points of UTC calendar-month buckets. A bucket is a maximal run of
-// consecutive points in one month, which is the calendar bucket of a time-ordered curve.
-// Returns false when a timestamp lies outside the supported UTC range.
+// Consecutive last points of calendar-month buckets, in UTC or, with a list of months, in the
+// timezone that the list was made for. A bucket is a maximal run of consecutive points in one
+// month, as in the engine's own monthly statistics: a month that a clock set back shows twice is
+// two buckets only if a point lies between them. Returns false when a timestamp lies outside the
+// supported UTC range or the list.
 class MonthlyWalk {
 public:
-    explicit MonthlyWalk(const PointReader& in) noexcept : in_(in) {}
+    MonthlyWalk(const PointReader& in, const std::vector<ChartMonth>* months) noexcept
+        : in_(in), months_(months) {}
 
     template <typename Visit>
     bool operator()(Visit&& visit) const noexcept {
         const std::size_t count = in_.size();
-        UtcMonth month;
+        ChartMonth current;
         double run_end = 0.0;
         double previous_end = 0.0;
         bool have_previous = false;
         for (std::size_t index = 0; index < count; ++index) {
             const std::int64_t time_ms = in_.time_ms(index);
-            if (index == 0 || time_ms < month.begin_ms || time_ms >= month.end_ms) {
-                if (!utc_month_containing(time_ms, month))
+            if (index == 0 || time_ms < current.begin_ms || time_ms >= current.end_ms) {
+                const std::int64_t month = current.month;
+                if (months_ != nullptr ? !listed_month_containing(*months_, time_ms, current)
+                                       : !utc_month_containing(time_ms, current))
                     return false;
-                if (index != 0) {
+                if (index != 0 && current.month != month) {
                     if (have_previous)
                         visit(previous_end, run_end);
                     previous_end = run_end;
@@ -286,6 +263,7 @@ public:
 
 private:
     const PointReader& in_;
+    const std::vector<ChartMonth>* months_;
 };
 
 struct Tally {
@@ -362,8 +340,8 @@ ReturnSeriesStats evaluate_series(const Walk& walk,
 
     Tally tally;
     if (!tally_returns(walk, tally)) {
-        // A timestamp outside the supported UTC range: the monthly series cannot be formed,
-        // so nothing about it is interpretable and every field except status is null.
+        // A timestamp without a month: the monthly series cannot be formed, so nothing about it
+        // is interpretable and every field except status is null.
         out.status = ReturnStatsStatus::PeriodUnavailable;
         out.period_failure = ReturnPeriodFailure::UtcRange;
         out.enforce_status_invariant();
@@ -590,8 +568,9 @@ ReturnSeriesStats compute_bar(const PointReader& in) noexcept {
     return evaluate_series(walk, periods_per_year, failure);
 }
 
-ReturnSeriesStats compute_monthly(const PointReader& in) noexcept {
-    const MonthlyWalk walk(in);
+ReturnSeriesStats compute_monthly(const PointReader& in,
+                                  const std::vector<ChartMonth>* months) noexcept {
+    const MonthlyWalk walk(in, months);
     return evaluate_series(walk, kMonthsPerYear, ReturnPeriodFailure::None);
 }
 
@@ -663,14 +642,15 @@ ReturnStatsResult compute_return_stats(const EquityPointsView& points,
             result.bar = ReturnSeriesStats{};
     }
     if (request.monthly) {
+        const bool utc = is_utc_chart_timezone(request.chart_timezone);
         if (!finite) {
             result.monthly = ReturnSeriesStats{};
-        } else if (!is_utc_chart_timezone(request.chart_timezone)) {
+        } else if (!utc && (request.months == nullptr || request.months->empty())) {
             ReturnSeriesStats unsupported;
             unsupported.status = ReturnStatsStatus::UnsupportedTimezone;
             result.monthly = unsupported;
         } else {
-            result.monthly = compute_monthly(reader);
+            result.monthly = compute_monthly(reader, utc ? nullptr : request.months);
         }
     }
     return result;

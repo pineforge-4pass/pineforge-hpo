@@ -648,14 +648,15 @@ def run_json(argv, result_path):
     return json.loads(process.stdout)
 
 
-def harness_report(args, directory, name, plugin, chart, input_tf, *settings, script_tf="240"):
+def harness_report(args, directory, name, plugin, chart, input_tf, *settings, script_tf="240",
+                   chart_tz="UTC"):
     """The engine's own report for the same strategy library and chart."""
     from test_jailed_profile_e2e import checked_path
 
     return run_json(
         [sys.executable, __file__, "--oracle-probe", args.harness, checked_path(directory / name),
          "--so", plugin, "--ohlcv", chart, "--input-tf", input_tf, "--script-tf", script_tf,
-         "--chart-tz", "UTC", *settings],
+         "--chart-tz", chart_tz, *settings],
         directory / f"{name}-report.json",
     )
 
@@ -827,6 +828,52 @@ if strategy.position_size > 0
     require(not failures, f"FAIL market members: {failures}")
 
 
+def monthly_parity(args, directory, document):
+    """The months of a trial's return statistics are those of the engine's own report."""
+    from test_jailed_profile_e2e import checked_path
+
+    # Half-hour bars of fourteen months, from 1 August 2009 UTC.
+    first, half_hour, bars = 1249084800000, 1800000, 426 * 48
+    rows = ["timestamp,open,high,low,close,volume"]
+    for index in range(bars):
+        price = 40000 + index + 3000 * math.sin(index * 0.09)
+        rows.append(f"{first + index * half_hour},{price - 2},{price + 5},{price - 5},{price},100")
+    chart = checked_path(directory / "months-30.csv")
+    chart.write_text("\n".join(rows) + "\n")
+    command, plugin = one_trial(args, directory, document, "months", """//@version=6
+strategy("Months", initial_capital=100000, default_qty_type=strategy.fixed, default_qty_value=1)
+start = input.int(0, "Entry bar")
+if bar_index == start
+    strategy.entry("Long", strategy.long)
+""", chart, "30", "30")
+    sharpe = "returns.monthly.sharpe_per_period"
+    timezone = command.index("--chart-timezone") + 1
+
+    zones = ("UTC", "America/New_York", "Asia/Kolkata", "Australia/Lord_Howe", "UTC+8",
+             "GMT-0330", "America/St_Johns")
+    failures, values = [], set()
+    for zone in zones:
+        name = "months-" + zone.replace("/", "-")
+        report = harness_report(
+            args, directory, name, plugin, chart, "30", script_tf="30", chart_tz=zone
+        )
+        # The report keeps the ratio's name from before 1.0, and annualizes it.
+        engine = report["metrics"]["equity"]["sharpe_tv"]
+        command[timezone] = zone
+        study = run_json([*command, "--record-metric", sharpe], directory / f"{name}-study.json")
+        require([trial["status"] for trial in study["trials"]] == ["ok"],
+                f"NOT COMPARED {name}: expected one good trial, got {study['trials']}")
+        hpo = study["trials"][0]["metrics"][sharpe]
+        same = hpo is not None and math.isclose(hpo * math.sqrt(12), engine, rel_tol=1e-9)
+        detail = f"{name}: monthly Sharpe ratio: HPO {hpo} per month, harness {engine} per year"
+        print(f"{'PASS' if same else 'FAIL'} {detail}", flush=True)
+        if not same:
+            failures.append(detail)
+        values.add(engine)
+    require(len(values) == len(zones), f"NOT COMPARED months: some zones agree: {values}")
+    require(not failures, f"FAIL months: {failures}")
+
+
 def main():
     from pineforge_hpo.cli import prepare_run
     from test_jailed_profile_e2e import checked_path
@@ -874,6 +921,7 @@ def main():
         return
     bar_magnifier_parity(args, directory, document)
     market_parity(args, directory, document)
+    monthly_parity(args, directory, document)
     chart = write_csv(
         "btcusdt-240.csv",
         1440,

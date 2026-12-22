@@ -37,6 +37,11 @@
   a requested symbol also takes `country`, `trading_hours`, `regular_hours`, `extended_hours`,
   `pro_name`, `pointvalue`, `session_corrections` and `session_holidays`. Results of an earlier
   version can't be continued once the index holds one of these.
+- `returns.monthly.*` follow the chart timezone, as the engine's `metrics.equity.sharpe_monthly`
+  does. Before, any chart timezone other than UTC gave null values and status 7; that status now
+  means a timezone whose rules are not known. The rules come from the machine's time-zone database.
+  UTC values are unchanged. For C++ callers, `chart_months()` lists the months of a timezone and
+  `ReturnStatsRequest` gains `months`.
 - Selected windows accept stable engines from 1.6.2 on; the `transpile` extra allows codegen 2.x.
 - A selected window may start inside a chart bar, as in engine 2.0.0: that bar is left out and the
   window starts with the next one. With 1.16.0 such a start was refused (`boundary_unaligned`).

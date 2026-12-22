@@ -39,8 +39,10 @@ inline constexpr std::size_t kReturnStatsMetricCount = 18;
 
 /// Return frequency of one statistics series.
 enum class ReturnSeries : std::uint8_t {
-    Bar,      ///< Simple returns between adjacent curve points.
-    Monthly,  ///< Simple returns between consecutive last points of UTC calendar-month buckets.
+    Bar,  ///< Simple returns between adjacent curve points.
+    /// Simple returns between consecutive last points of calendar-month buckets in the chart
+    /// timezone.
+    Monthly,
 };
 
 /// One published field of a series. Declaration order is the wire order of the metric names.
@@ -68,7 +70,7 @@ enum class ReturnStatsStatus : std::uint8_t {
     ZeroVariance = 2,       ///< The computed variance is exactly zero.
     NonfiniteInput = 4,     ///< An input equity is not finite, or the view is unusable; all null.
     PeriodUnavailable = 6,  ///< The period or time basis is unavailable.
-    UnsupportedTimezone = 7,  ///< Monthly series requested for a chart timezone other than UTC.
+    UnsupportedTimezone = 7,  ///< The monthly series lacks the months of the chart timezone.
     DerivedNonfinite = 8,   ///< A derived return, sum, moment or ratio is not finite.
 };
 
@@ -78,7 +80,8 @@ enum class ReturnPeriodFailure : std::uint8_t {
     TooFewPoints,     ///< Bar series with fewer than three points.
     NonPositiveSpan,  ///< Bar series whose last timestamp does not exceed its first.
     SpanOverflow,     ///< Bar series whose timestamp difference overflows 64 bits.
-    UtcRange,         ///< Monthly series with a timestamp outside the supported UTC range.
+    /// Monthly series with a timestamp outside the supported UTC range or the given months.
+    UtcRange,
 };
 
 /// Borrowed, strided view of an ordered array of records holding `(time_ms, equity)`.
@@ -116,13 +119,39 @@ EquityPointsView make_equity_points_view(const Record* records,
     return view;
 }
 
+/// A stretch of time for which a clock shows one calendar month.
+struct ChartMonth {
+    std::int64_t begin_ms = 0;  ///< First instant, in Unix milliseconds.
+    std::int64_t end_ms = 0;    ///< First instant after the stretch.
+    std::int64_t month = 0;     ///< Twelve times the year, plus 0 for January to 11 for December.
+};
+
+/// Lists the months that a timezone's clock shows from `first_ms` to `last_ms`, both included.
+///
+/// The stretches are in time order, without a gap, and two neighbours show different months. A
+/// month can come back: a clock set back over the midnight that began a month shows the end of
+/// the month before it a second time.
+///
+/// `timezone` is what the engine accepts as its chart timezone: a name of the machine's time-zone
+/// database such as `America/New_York`, an offset such as `UTC+8` or `GMT-0530` (plus is east), or
+/// a POSIX TZ string with its rules, `EST5EDT,M3.2.0,M11.1.0`. The database is the folder that the
+/// C library reads: `/usr/share/zoneinfo`, or with the GNU C library the one that `TZDIR` names.
+/// Reading it uses no process timezone state. The list is empty when the timezone is not known or
+/// its rules can't be read, and when no instant between `first_ms` and `last_ms` lies in the
+/// supported range.
+std::vector<ChartMonth> chart_months(std::string_view timezone,
+                                     std::int64_t first_ms,
+                                     std::int64_t last_ms);
+
 /// Selects the series to compute. A series that is not requested costs nothing.
 struct ReturnStatsRequest {
     bool bar = false;      ///< Compute the bar series.
     bool monthly = false;  ///< Compute the monthly series.
-    /// Chart timezone name. Empty, `UTC` and `Etc/UTC` select UTC; any other name makes the
-    /// monthly series undefined (status 7). The reducer never changes process timezone state.
+    /// Chart timezone name. Empty, `UTC` and `Etc/UTC` select UTC, which needs no `months`.
     std::string_view chart_timezone;
+    /// Borrowed months of any other chart timezone, from chart_months(). Without them, or with an
+    /// empty list, the monthly series of such a timezone is undefined (status 7).
+    const std::vector<ChartMonth>* months = nullptr;
 };
 
 /// All published fields of one series plus diagnostics.
@@ -184,7 +213,7 @@ struct ReturnStatsResult {
 ReturnStatsResult compute_return_stats(const EquityPointsView& points,
                                        const ReturnStatsRequest& request) noexcept;
 
-/// True for the chart timezone names that select UTC bucketing: empty, `UTC` and `Etc/UTC`.
+/// True for the chart timezone names that need no list of months: empty, `UTC` and `Etc/UTC`.
 bool is_utc_chart_timezone(std::string_view chart_timezone) noexcept;
 
 /// Returns the wire metric name, for example `returns.bar.sharpe_per_period`.

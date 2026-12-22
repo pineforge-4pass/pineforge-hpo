@@ -138,6 +138,11 @@ target_compile_options(pineforge_hpo_test_return_stats PRIVATE
     -fno-fast-math -ffp-contract=off -Wall -Wextra -Wpedantic)
 add_test(NAME pineforge_hpo_return_stats COMMAND pineforge_hpo_test_return_stats)
 
+add_executable(pineforge_hpo_test_chart_months test_chart_months.cpp)
+target_link_libraries(pineforge_hpo_test_chart_months PRIVATE PineForgeHPO::core)
+target_compile_options(pineforge_hpo_test_chart_months PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME pineforge_hpo_chart_months COMMAND pineforge_hpo_test_chart_months)
+
 # The block reducer lives in the same strict translation unit as the statistics reducer, and this
 # test freezes exact dyadic literals, so it needs the same two flags.
 add_executable(pineforge_hpo_test_return_blocks test_return_blocks.cpp)

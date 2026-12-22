@@ -48,9 +48,8 @@ struct BacktestConfiguration {
     /// docs/return-stats.md). Both return-statistics flags false, the default, means no
     /// reduction, no canary and no stored value: the executor behaves as before.
     bool return_stats_bar = false;
-    /// Computes the `returns.monthly` statistics; the chart timezone above selects the
-    /// calendar (only UTC is defined) and is read from this configuration, never from the
-    /// process environment.
+    /// Computes the `returns.monthly` statistics. Their months are those of the chart timezone
+    /// above, never of the process's own timezone; its rules are read once, before any trial.
     bool return_stats_monthly = false;
     /// Number of blocks S of the `bar` series to reduce per completed trial, and 0, the default,
     /// means the blocks are not requested.
@@ -195,9 +194,13 @@ private:
 void apply_trial_settings(const StrategyPlugin& plugin, pf_strategy_t strategy,
                           const ParameterValues& inputs, const ParameterValues& overrides,
                           const BacktestConfiguration& configuration);
-/// Internal checked snapshot capture while the engine report is still alive.
+/// Internal months of the chart timezone for the requested monthly statistics of runs over `bars`.
+std::vector<ChartMonth> run_months(const BacktestConfiguration& configuration,
+                                   const pf_bar_t* bars, std::size_t count);
+/// Internal checked snapshot capture while the engine report is still alive; `months` is what
+/// run_months() gives for the run.
 ReportSnapshot copy_report(const pf_report_t& report, const BacktestConfiguration& configuration,
-                           bool reduce_blocks);
+                           const std::vector<ChartMonth>& months, bool reduce_blocks);
 
 }  // namespace detail
 
@@ -271,6 +274,7 @@ private:
     std::shared_ptr<const StrategyPlugin> plugin_;
     DatasetView view_;
     BacktestConfiguration configuration_;
+    std::vector<ChartMonth> months_;
 };
 
 }  // namespace hpo

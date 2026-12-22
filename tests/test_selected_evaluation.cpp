@@ -966,9 +966,20 @@ void test_return_statistics(const char* path) {
             if (row.bar)
                 require(result.report.return_bar.values[status_index] == expected_status,
                         "bar return series status changed");
-            if (row.monthly)
+            if (row.monthly) {
                 require(result.report.return_monthly.values[status_index] == expected_status,
                         "monthly return series status changed");
+                // Three minutes to the west, January begins with the curve's second point.
+                const auto count_index = static_cast<std::size_t>(ReturnStatistic::Count);
+                require(result.report.return_monthly.values[count_index] == 0.0,
+                        "the selected curve is not one month in UTC");
+                require_cleanup(fixture);
+                fixture.reset("");
+                config.chart_timezone = "ABC0:03";
+                const auto west = evaluate(plugin, bars, config);
+                require(west.report.return_monthly.values[count_index] == 1.0,
+                        "a selected window's months are not those of the chart timezone");
+            }
             if (row.blocks != 0) {
                 // K=2 intervals, S=2: the smallest half holds 1 interval, below the required 2.
                 // A skipped reduction leaves NotRequested, so it cannot satisfy this assertion.

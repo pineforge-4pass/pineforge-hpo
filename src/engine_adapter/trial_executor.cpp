@@ -173,12 +173,14 @@ EquityPointsView report_curve_view(const pf_report_t& report) noexcept {
 // the C-ABI report is still alive; only the resulting numbers are kept in the snapshot.
 void compute_report_return_stats(const pf_report_t& report,
                                  const BacktestConfiguration& configuration,
+                                 const std::vector<ChartMonth>& months,
                                  ReportSnapshot* snapshot) {
     const EquityPointsView view = report_curve_view(report);
     ReturnStatsRequest request;
     request.bar = configuration.return_stats_bar;
     request.monthly = configuration.return_stats_monthly;
     request.chart_timezone = configuration.chart_timezone;
+    request.months = &months;
     const ReturnStatsResult result = compute_return_stats(view, request);
     if (result.bar)
         store_series(&snapshot->return_bar, *result.bar);
@@ -203,8 +205,23 @@ void compute_report_return_blocks(const pf_report_t& report,
 
 namespace detail {
 
+std::vector<ChartMonth> run_months(const BacktestConfiguration& configuration,
+                                   const pf_bar_t* bars, std::size_t count) {
+    if (!configuration.return_stats_monthly || count == 0 ||
+        is_utc_chart_timezone(configuration.chart_timezone))
+        return {};
+    // A curve point bears the open of its script bar. That can lie before the first input bar, by
+    // less than one script bar, and script bars last a year at most.
+    constexpr std::int64_t more_than_a_year = std::int64_t{400} * 86'400'000;
+    return chart_months(
+        configuration.chart_timezone,
+        std::max(bars[0].timestamp, kReturnStatsUtcMinMs + more_than_a_year) - more_than_a_year,
+        bars[count - 1].timestamp);
+}
+
 ReportSnapshot copy_report(const pf_report_t& report,
                            const BacktestConfiguration& configuration,
+                           const std::vector<ChartMonth>& months,
                            bool reduce_blocks) {
     const bool capture_equity_curve = configuration.capture_equity_curve;
     const bool capture_trades = configuration.capture_trades;
@@ -267,7 +284,7 @@ ReportSnapshot copy_report(const pf_report_t& report,
                                      report.equity_curve + report.equity_curve_len);
     }
     if (configuration.return_stats_bar || configuration.return_stats_monthly)
-        compute_report_return_stats(report, configuration, &snapshot);
+        compute_report_return_stats(report, configuration, months, &snapshot);
     if (reduce_blocks)
         compute_report_return_blocks(report, configuration.pbo_blocks, &snapshot);
     return snapshot;
@@ -392,6 +409,7 @@ TrialExecutor::TrialExecutor(std::shared_ptr<const StrategyPlugin> plugin,
             throw TypedHpoError<std::logic_error>(
                 "hpo_invariant", {},
                 "return statistics need a build without floating-point contraction");
+        months_ = detail::run_months(configuration_, view_.data(), view_.size());
     }
     if (configuration_.symbol_feeds && !configuration_.symbol_feeds->empty()) {
         detail::TrialResources validation(*plugin_, plugin_->create_strategy());
@@ -488,7 +506,8 @@ TrialExecutionResult TrialExecutor::execute_prefix(const ParameterValues& inputs
 
     TrialExecutionResult succeeded;
     succeeded.status = TrialExecutionStatus::kSucceeded;
-    succeeded.report = detail::copy_report(resources.report, configuration_, reduce_blocks);
+    succeeded.report =
+        detail::copy_report(resources.report, configuration_, months_, reduce_blocks);
     return succeeded;
 }
 

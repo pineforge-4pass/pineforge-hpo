@@ -18,6 +18,8 @@ record (`pf_equity_point_t`, 24 bytes with an extra `open_profit` member) is rea
 through the view; nothing is copied, no return vector or compact curve is built, and no
 pointer is kept after the call. The function allocates nothing, throws nothing and holds no
 state, so concurrent calls on shared immutable input are safe. It includes no engine header.
+For a chart timezone other than UTC the monthly series needs the timezone's calendar, which
+`chart_months` lays out as a list of months once, before any trial.
 
 Only the requested series are computed. With neither series requested the function returns at
 once and does not read the view.
@@ -27,18 +29,26 @@ once and does not read the view.
 | Series | Points used | Period basis P |
 | --- | --- | --- |
 | `bar` | every adjacent pair of curve points | `(n - 1) / span_years` for `n >= 3` and a positive span |
-| `monthly` | consecutive last points of UTC calendar-month buckets | `12` whenever the series can be formed |
+| `monthly` | consecutive last points of calendar-month buckets in the chart timezone | `12` whenever the series can be formed |
 
 * `span_years = (last_time - first_time) / (365.25 * 86400 * 1000)`; the timestamp difference
   is taken without signed overflow. Missing bars are never synthesized.
-* A monthly bucket is a maximal run of consecutive points in one UTC month, which is the
+* A monthly bucket is a maximal run of consecutive points in one month, which is the
   calendar bucket of a time-ordered curve. Months are floored, so negative epochs are valid
   (`-1` ms is December 1969). A timestamp outside `kReturnStatsUtcMinMs` to
-  `kReturnStatsUtcMaxMs` (about 34,800 years each way) is refused explicitly: the monthly
-  series gets status 6 with every field null. The bar series does not need a calendar.
-* A chart timezone other than empty, `UTC` or `Etc/UTC` makes the monthly series undefined
-  (status 7, every field null). The bar series is unaffected. The reducer never changes
-  process timezone state.
+  `kReturnStatsUtcMaxMs` (about 34,800 years each way), or outside the listed months, is refused
+  explicitly: the monthly series gets status 6 with every field null. The bar series does not
+  need a calendar.
+* The months are those of the chart timezone, as in the engine's `sharpe_monthly`. Empty, `UTC`
+  and `Etc/UTC` need no list. Any other name takes its rules from the machine's time-zone database
+  (`/usr/share/zoneinfo`, or with the GNU C library the folder that `TZDIR` names), from the
+  offset it states (`UTC+8`, `GMT-0530`; plus is east), or from the POSIX TZ string that it is
+  (`EST5EDT,M3.2.0,M11.1.0`). When a clock is set back over the midnight that began a month, the
+  month before comes back for a while; its points are then a bucket of their own only if a point
+  of the new month lies between.
+* A timezone that is not known, or whose rules can't be read, makes the monthly series undefined
+  (status 7, every field null). The bar series is unaffected. Neither the reducer nor the list
+  uses or changes process timezone state.
 * The reducer reads the engine's canonical, time-ordered curve. Its behaviour on a curve in any
   other order is not specified and is not a product guarantee.
 * For finite endpoints and a positive prior equity, `r = current / prior - 1` in binary64.
@@ -97,7 +107,7 @@ One numeric code per series. The first matching row wins.
 | Code | Meaning |
 | --- | --- |
 | 4 | an input equity is not finite, or the view is unusable (all fields null) |
-| 7 | monthly series for a chart timezone other than UTC (all fields null) |
+| 7 | monthly series for a chart timezone whose rules are not known (all fields null) |
 | 8 | a derived return, sum, moment or ratio is not finite |
 | 6 | the period or time basis is unavailable |
 | 1 | fewer than four valid returns: the full set is undefined |
@@ -136,14 +146,16 @@ including status, is null for it.
 
 ## Integration (wired)
 
-* `CMakeLists.txt` compiles `src/core/return_stats.cpp` into `pineforge_hpo_core` and calls the
+* `CMakeLists.txt` compiles `src/core/return_stats.cpp` and `src/core/chart_months.cpp` into
+  `pineforge_hpo_core` and calls the
   build-identity helper, whose per-source options (`-fno-fast-math -ffp-contract=off
   -frounding-math -fno-builtin -fno-lto`) are bound into the statistics identity. The TPE flag
   recipe and `numeric_build_identity` are not touched.
 * `trial_executor.cpp` calls `compute_return_stats` inside `copy_report` while the report still
   owns the curve, through an in-place view built with `offsetof` over `pf_equity_point_t`, for the
   requested series only, and stores nine numbers per series in the snapshot. Nothing of the curve
-  is copied or kept. The chart timezone is the executor configuration's own. A trial that failed
+  is copied or kept. The chart timezone is the executor configuration's own; its months are listed
+  when the executor is made, over the time of its bars. A trial that failed
   in the engine never reaches the reducer.
 * `ReportSnapshot::metric()` resolves the eighteen names (a series that was not computed reads
   NaN, published as null); `--record-metric` and expression validation use it, so a near-miss
@@ -171,7 +183,9 @@ including status, is null for it.
 The tests in `tests/test_return_stats.cpp` combine hand-derived analytic cases, the frozen
 bit patterns of the author lane's stand-alone reference transcription (`fixtures_x3.py`, not
 product measurements), and a differential sweep against an independent in-file oracle with its
-own table-driven UTC calendar. They must be built and run in the proof phase, on x86-64 and on
+own table-driven UTC calendar. `tests/test_chart_months.cpp` compares the listed months with the
+C library's own clock, for every timezone of the machine's database. They must be built and run
+in the proof phase, on x86-64 and on
 aarch64 separately, before any claim is made. Still required beyond them: independent
 high-precision (arbitrary-precision) comparison for magnitudes the unit tests cannot hold,
 the full command-line off-byte comparison, reconciliation with the engine's canonical curve and

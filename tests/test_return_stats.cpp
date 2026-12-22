@@ -204,11 +204,13 @@ void check_invariants(int line, const ReturnSeriesStats& s) {
         fail(line, "series invariant violated (status " + std::to_string(code) + ")");
 }
 
-ReturnStatsResult run(const Curve& curve, bool bar, bool monthly, std::string_view tz = {}) {
+ReturnStatsResult run(const Curve& curve, bool bar, bool monthly, std::string_view tz = {},
+                      const std::vector<ChartMonth>* months = nullptr) {
     ReturnStatsRequest request;
     request.bar = bar;
     request.monthly = monthly;
     request.chart_timezone = tz;
+    request.months = months;
     const EquityPointsView view = make_equity_points_view(curve.data(), curve.size(),
                                                           &Point::time_ms, &Point::equity);
     return compute_return_stats(view, request);
@@ -223,8 +225,9 @@ ReturnSeriesStats bar_series(const Curve& curve, int line) {
     return *result.bar;
 }
 
-ReturnSeriesStats monthly_series(const Curve& curve, int line, std::string_view tz = {}) {
-    const ReturnStatsResult result = run(curve, false, true, tz);
+ReturnSeriesStats monthly_series(const Curve& curve, int line, std::string_view tz = {},
+                                 const std::vector<ChartMonth>* months = nullptr) {
+    const ReturnStatsResult result = run(curve, false, true, tz, months);
     check(line, result.monthly.has_value() && !result.bar.has_value(),
           "only monthly was produced");
     if (!result.monthly.has_value())
@@ -901,23 +904,65 @@ void case_timezone_monthly() {
     const Curve curve = curve_at({january, january + 31 * kDay, january + 60 * kDay,
                                   january + 91 * kDay, january + 121 * kDay},
                                  {1.0, 2.0, 1.0, 2.0, 1.0});
-    const ReturnStatsResult zoned = run(curve, true, true, "America/New_York");
-    EXPECT(zoned.bar.has_value() && zoned.monthly.has_value());
-    if (zoned.bar.has_value() && zoned.monthly.has_value()) {
-        check_invariants(__LINE__, *zoned.bar);
-        check_invariants(__LINE__, *zoned.monthly);
-        EXPECT(zoned.bar->status != ReturnStatsStatus::UnsupportedTimezone);
-        EXPECT(zoned.bar->count.has_value());
-        EXPECT(zoned.monthly->status == ReturnStatsStatus::UnsupportedTimezone);
-        EXPECT(!zoned.monthly->count.has_value());
-        EXPECT_NULL(zoned.monthly->periods_per_year);
+    const std::vector<ChartMonth> none;
+    for (const std::vector<ChartMonth>* months :
+         {static_cast<const std::vector<ChartMonth>*>(nullptr), &none}) {
+        const ReturnStatsResult zoned = run(curve, true, true, "America/New_York", months);
+        EXPECT(zoned.bar.has_value() && zoned.monthly.has_value());
+        if (zoned.bar.has_value() && zoned.monthly.has_value()) {
+            check_invariants(__LINE__, *zoned.bar);
+            check_invariants(__LINE__, *zoned.monthly);
+            EXPECT(zoned.bar->status != ReturnStatsStatus::UnsupportedTimezone);
+            EXPECT(zoned.bar->count.has_value());
+            EXPECT(zoned.monthly->status == ReturnStatsStatus::UnsupportedTimezone);
+            EXPECT(!zoned.monthly->count.has_value());
+            EXPECT_NULL(zoned.monthly->periods_per_year);
+        }
     }
     const ReturnSeriesStats empty = MONTHLY(curve);
     const ReturnSeriesStats utc = monthly_series(curve, __LINE__, "UTC");
-    const ReturnSeriesStats etc_utc = monthly_series(curve, __LINE__, "Etc/UTC");
+    const ReturnSeriesStats etc_utc = monthly_series(curve, __LINE__, "Etc/UTC", &none);
     EXPECT(series_equal(empty, utc));
     EXPECT(series_equal(empty, etc_utc));
     EXPECT(empty.status != ReturnStatsStatus::UnsupportedTimezone);
+}
+
+void case_listed_months() {
+    g_case = "months from a list";
+    // The clock of St. John's in 2009 showed one minute of November and then again the last 59
+    // minutes of October.
+    const std::int64_t first = 1254364200000, minute = 1257042600000, again = 1257042660000,
+                       november = 1257046200000, end = 1259638200000;
+    const std::int64_t october = 2009 * 12 + 9;
+    const std::vector<ChartMonth> months = {{first, minute, october},
+                                            {minute, again, october + 1},
+                                            {again, november, october},
+                                            {november, end, october + 1}};
+    const auto series = [&months](const std::vector<std::int64_t>& times,
+                                  const std::vector<double>& equity) {
+        return monthly_series(curve_at(times, equity), __LINE__, "America/St_Johns", &months);
+    };
+    // October ends at 100 and November at 200, whichever October the last point lies in.
+    for (const std::int64_t last : {minute - 1, again, november - 1}) {
+        const ReturnSeriesStats s =
+            series({first, last, november, end - 1}, {300.0, 100.0, 600.0, 200.0});
+        EXPECT(s.count == 1 && s.skipped == 0);
+        EXPECT_BITS(s.mean, 1.0);
+        EXPECT_BITS(s.periods_per_year, 12.0);
+    }
+    // October on both sides of a minute without a point is one bucket, with a point it is two.
+    EXPECT(series({minute - 1, again}, {100.0, 200.0}).count == 0);
+    const ReturnSeriesStats split =
+        series({first, minute, again, november}, {100.0, 200.0, 400.0, 800.0});
+    EXPECT(split.count == 3);
+    EXPECT_BITS(split.mean, 1.0);
+    // A point that the list does not cover has no month.
+    for (const std::int64_t outside : {first - 1, end}) {
+        const ReturnSeriesStats s = series({minute, outside}, {1.0, 2.0});
+        EXPECT(s.status == ReturnStatsStatus::PeriodUnavailable);
+        EXPECT(s.period_failure == ReturnPeriodFailure::UtcRange);
+        EXPECT(!s.count.has_value());
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1195,6 +1240,9 @@ void case_differential_sweep() {
     starts.insert(starts.end(), pre_epoch.begin(), pre_epoch.end());
     const std::vector<std::int64_t> century = oracle_month_starts(1899, 1901);
     starts.insert(starts.end(), century.begin(), century.end());
+    const auto [earliest, latest] = std::minmax_element(starts.begin(), starts.end());
+    const std::vector<ChartMonth> east =
+        chart_months("UTC+8", *earliest - kDay, *latest + 31 * kDay);
     Lcg rng(20261009);
     int compared = 0;
     for (int sample = 0; sample < 600; ++sample) {
@@ -1217,6 +1265,13 @@ void case_differential_sweep() {
         check(__LINE__, series_fields_equal(*result.monthly, expected_monthly),
               ("monthly series differs from the oracle on sample " + std::to_string(sample))
                   .c_str());
+        // Eight hours earlier a clock eight hours to the east shows what UTC showed.
+        Curve earlier = curve;
+        for (Point& point : earlier)
+            point.time_ms -= 8 * kHour;
+        check(__LINE__,
+              series_equal(monthly_series(earlier, __LINE__, "UTC+8", &east), *result.monthly),
+              ("months of UTC+8 differ on sample " + std::to_string(sample)).c_str());
         ++compared;
     }
     EXPECT(compared == 600);
@@ -1247,6 +1302,7 @@ int main() {
     case_month_boundaries();
     case_utc_range();
     case_timezone_monthly();
+    case_listed_months();
     case_status_invariant();
     case_precedence();
     case_repeats_and_threads();
