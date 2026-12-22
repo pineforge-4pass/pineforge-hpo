@@ -758,6 +758,30 @@ def scenario_executed_command(repository, base, generator):
     print(f"PASS [{generator}]: the executed compile command equals the database entry")
 
 
+def scenario_rebuild(repository, base, generator):
+    """One build after a change of the reducer is enough for its consumer to name the new one."""
+    tag = generator.replace(" ", "-")
+    source = base / f"rebuild-{tag}"
+    write_fixture(source, repository)
+    build = base / f"rb-{tag}"
+    configure(source, build, generator=generator)
+    identities = []
+    for text in (REDUCER_CPP, REDUCER_CPP.replace("total = 0.0", "total = -0.0"), REDUCER_CPP):
+        (source / "reducer.cpp").write_text(text)
+        build_target(build, "x_probe")
+        identity = (outputs(build) / "return_stats_identity.txt").read_text().strip()
+        reported = run([build / "x_probe"]).stdout
+        require(f"\nidentity={identity}\n" in reported,
+                f"[{generator}] the consumer does not name this build, {identity}:\n{reported}")
+        identities.append(identity)
+    require(identities[0] == identities[2] != identities[1],
+            f"[{generator}] the identity does not follow the reducer: {identities}")
+    unchanged = build_target(build, "x_probe")
+    require("Building CXX" not in unchanged.stdout + unchanged.stderr,
+            f"[{generator}] an unchanged build compiles the consumer again:\n{unchanged.stdout}")
+    print(f"PASS [{generator}]: the consumer names the reducer of its own build")
+
+
 def scenario_not_circular(repository, base, generator):
     source = base / "circular"
     write_fixture(source, repository)
@@ -1055,6 +1079,8 @@ def scenario_plan(dlib, generators):
                       lambda base, g=generator: scenario_fixture(REPOSITORY, base, g)))
         steps.append((f"executed:{label}",
                       lambda base, g=generator: scenario_executed_command(REPOSITORY, base, g)))
+        steps.append((f"rebuild:{label}",
+                      lambda base, g=generator: scenario_rebuild(REPOSITORY, base, g)))
     steps.append(("not_circular",
                   lambda base: scenario_not_circular(REPOSITORY, base, generators[0])))
     steps.append(("api", lambda base: scenario_api(REPOSITORY, base, generators[0])))

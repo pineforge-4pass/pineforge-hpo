@@ -50,6 +50,9 @@
   or a failed trial, and returns 3. Before, it reported an error, and the result was lost.
 - `execution.isolation` no longer takes `processes`, and `objective.kind` no longer takes
   `registered`; `objective.name` is gone with it. `run` never accepted them.
+- A build with Ninja in an existing build folder gives the runner the identity of its own sources.
+  Before, after a change of the return-statistics or Sobol sources alone, results named the build
+  before it until the next build.
 - Selected windows accept stable engines from 1.6.2 on; the `transpile` extra allows codegen 2.x.
 - A selected window may start inside a chart bar, as in engine 2.0.0: that bar is left out and the
   window starts with the next one. With 1.16.0 such a start was refused (`boundary_unaligned`).

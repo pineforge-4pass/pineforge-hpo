@@ -224,6 +224,18 @@ function(pfh_return_stats_identity)
         cmake_language(EVAL CODE "${deferred_call})")
     endif()
 
+    # Ninja decides what to compile before this target has run. Named as an output of the target,
+    # a header that changes reaches the consumers in the same build; without that they would keep
+    # the identity of the build before. A multi-configuration generator binds no identity.
+    set(generated_header "")
+    if(NOT multi_config)
+        set(active_configuration none)
+        if(CMAKE_BUILD_TYPE)
+            set(active_configuration "${CMAKE_BUILD_TYPE}")
+        endif()
+        set(generated_header BYPRODUCTS
+            "${output_directory}/${active_configuration}/return_stats_identity_generated.hpp")
+    endif()
     set(identity_target "${RSI_TARGET}_return_stats_identity")
     add_custom_target(${identity_target}
         COMMAND "${CMAKE_COMMAND}"
@@ -231,6 +243,7 @@ function(pfh_return_stats_identity)
             "-DPFH_RSI_OUTPUT_DIR=${output_directory}/${configuration}"
             "-DPFH_RSI_CONTRACT=${RSI_CONTRACT}"
             -P "${PFH_RSI_GENERATOR_SCRIPT}"
+        ${generated_header}
         COMMENT "Binding the return-statistics build identity"
         VERBATIM)
     foreach(consumer IN LISTS RSI_CONSUMERS)

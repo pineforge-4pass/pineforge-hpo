@@ -144,7 +144,8 @@ pfh_return_stats_identity(
 The helper creates the custom target `<target>_return_stats_identity`. Each consumer gets a
 dependency on it and the per-configuration output directory as a private include directory. The
 target runs `cmake/GenerateReturnStatsIdentity.cmake` on every build. It rewrites its three
-outputs only when their bytes change, so an unchanged build does not recompile its consumers.
+outputs only when their bytes change, so an unchanged build does not recompile its consumers. A
+build that changes the identity recompiles them itself, also with Ninja.
 Outputs in the per-configuration directory (`PFH_RETURN_STATS_IDENTITY_DIRECTORY`):
 
 | File | Content |

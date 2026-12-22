@@ -921,6 +921,32 @@ def scenario_executed(base, generator):
     print(f"PASS [{generator}]: executed C++ and C commands equal the database entries")
 
 
+def scenario_rebuild(base, generator):
+    """One build after a change of a bound source is enough for the core to carry the new digest."""
+    tag = generator.replace(" ", "-")
+    source = base / f"rebuild-{tag}"
+    write_fixture(source)
+    build = base / f"rb-{tag}"
+    configure(source, build, generator=generator)
+    mapper = source / "src/core/sobol_mapper.cpp"
+    first = mapper.read_text()
+    digests = []
+    for text in (first, first.replace("return 1", "return 2"), first):
+        mapper.write_text(text)
+        build_target(build, "x_probe")
+        digest = (outputs(build) / "sobol_identity.txt").read_text().strip()
+        reported = run([build / "x_probe"]).stdout.strip()
+        require(reported == digest,
+                f"[{generator}] the core carries {reported}, this build is {digest}")
+        digests.append(digest)
+    require(digests[0] == digests[2] != digests[1],
+            f"[{generator}] the digest does not follow the source: {digests}")
+    unchanged = build_target(build, "x_probe")
+    require("Building CXX" not in unchanged.stdout + unchanged.stderr,
+            f"[{generator}] an unchanged build compiles something again:\n{unchanged.stdout}")
+    print(f"PASS [{generator}]: the core carries the digest of its own build")
+
+
 def fixture_declarations(source):
     """What the fixture's own build file declares for the helper call, read back from that file."""
     text = (source / "CMakeLists.txt").read_text()
@@ -1322,6 +1348,7 @@ def scenario_plan(dlib, generators):
         label = GENERATOR_TOKEN[generator]
         steps.append((f"fixture:{label}", lambda base, g=generator: scenario_fixture(base, g)))
         steps.append((f"executed:{label}", lambda base, g=generator: scenario_executed(base, g)))
+        steps.append((f"rebuild:{label}", lambda base, g=generator: scenario_rebuild(base, g)))
     steps.append(("not_circular", lambda base: scenario_not_circular()))
     for generator in generators:
         steps.append((f"real_core:{GENERATOR_TOKEN[generator]}",
