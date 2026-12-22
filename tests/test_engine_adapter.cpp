@@ -46,6 +46,11 @@ struct FakeStrategy {
     std::map<std::string, std::string> symbol_facts;
     std::map<std::string, std::vector<pf_bar_t>> symbol_feeds;
     std::map<std::string, std::vector<pf_bar_t>> chart_feeds;
+    int64_t trade_start_ms = 0;
+    // Lent, not copied: the run reads the caller's own rows.
+    const pf_bar_t* finer_bars = nullptr;
+    int finer_count = 0;
+    std::string finer_timeframe;
     bool scratch_tables_installed = false;
 };
 
@@ -321,6 +326,26 @@ PF_API int strategy_set_native_security_feed(pf_strategy_t strategy, const char*
     fake(strategy)->chart_feeds[timeframe].assign(bars, bars + count);
     return 0;
 }
+
+PF_API void strategy_set_trade_start_time(pf_strategy_t strategy, int64_t timestamp_ms) {
+    record_scratch("trade_start");
+    fake(strategy)->trade_start_ms = timestamp_ms;
+}
+
+PF_API int strategy_set_aux_security_feed_borrowed_v1(pf_strategy_t strategy, const pf_bar_t* bars,
+                                                      int count, const char* timeframe) {
+    record_scratch("finer_bars");
+    auto* state = fake(strategy);
+    if (std::strcmp(timeframe, "REFUSE") == 0) {
+        state->error = "deliberate finer bars refusal";
+        state->error_code = "security_feed_refused";
+        return -1;
+    }
+    state->finer_bars = bars;
+    state->finer_count = count;
+    state->finer_timeframe = timeframe;
+    return 0;
+}
 #endif
 
 #ifndef PFH_FAKE_BACKTEST
@@ -528,6 +553,11 @@ PF_API void PFH_FAKE_BACKTEST(pf_strategy_t strategy,
         for (const auto& bar : feed.second)
             feed_bonus += 10.0 * bar.close;
     }
+    if (state->finer_timeframe == "15S") {
+        for (int index = 0; index < state->finer_count; ++index)
+            feed_bonus += 100.0 * state->finer_bars[index].close;
+    }
+    feed_bonus += static_cast<double>(state->trade_start_ms);
     double score = sequence_score.empty()
         ? static_cast<double>(length) + initial_capital / 1'000.0 + timezone_bonus +
               symbol_bonus + metadata_bonus + feed_bonus
@@ -865,6 +895,7 @@ PF_API void fake_scratch_refuse(const char* code, const char* args) {
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -1083,6 +1114,20 @@ void test_dataset_loader() {
     require_near(dataset.bars()[0].close, 101.0, "integer-form CSV close mapping failed");
     require_near(dataset.bars()[0].volume, 10.0, "integer-form CSV volume mapping failed");
     require(dataset.bars()[1].timestamp == 1'700'000'060'000LL, "CSV timestamp mapping failed");
+
+    // A market without volumes.
+    TemporaryCsv without_volume("timestamp,open,high,low,close,volume\n"
+                                "1700000000000,100,102,99,101,NaN\n"
+                                "1700000060000,101,103,100,102, nan \n");
+    const Dataset index = Dataset::load_csv(without_volume.path());
+    require(index.size() == 2 && std::isnan(index.bars()[0].volume) &&
+                std::isnan(index.bars()[1].volume),
+            "a CSV volume that is no number did not arrive as NaN");
+    for (const std::string row : {"100,nan,99,101,10", "100,102,99,101,inf", "100,102,99,101,"}) {
+        TemporaryCsv bad("timestamp,open,high,low,close,volume\n1700000000000," + row + "\n");
+        require_throws_containing([&] { (void)Dataset::load_csv(bad.path()); },
+                                  "value on line 2", "a CSV row without its numbers was accepted");
+    }
 
     std::vector<pf_bar_t> unordered(2);
     unordered[0].timestamp = 20;
@@ -1820,6 +1865,63 @@ void test_chart_feeds(const std::filesystem::path& plugin_path,
     require(counters.lifetime_violations() == 0, "chart feeds broke teardown ordering");
 }
 
+void test_trade_start_and_finer_bars(const std::filesystem::path& plugin_path,
+                                     const std::filesystem::path& legacy_path) {
+    using pineforge::hpo::EngineError;
+    StrategyPlugin source(plugin_path);
+    StrategyPlugin moved(std::move(source));
+    StrategyPlugin assigned(plugin_path);
+    assigned = std::move(moved);
+    auto plugin = std::make_shared<const StrategyPlugin>(std::move(assigned));
+    FakeCounters counters(plugin_path);
+    const auto configured = [](std::optional<std::int64_t> start, const std::string& timeframe) {
+        auto configuration = test_configuration();
+        configuration.chart_timezone.clear();
+        configuration.trade_start_ms = start;
+        if (!timeframe.empty()) {
+            configuration.aux_security_feed = test_dataset();
+            configuration.aux_security_input_timeframe = timeframe;
+        }
+        return configuration;
+    };
+    // The fake adds the start as a number, and 100 times each close of the finer bars.
+    for (const auto& [start, timeframe, profit] :
+         std::vector<std::tuple<std::optional<std::int64_t>, std::string, double>>{
+             {std::nullopt, "", 114.0},
+             {7000, "", 7114.0},
+             {-7000, "", -6886.0},
+             {std::nullopt, "15S", 20414.0},
+             {7000, "15S", 27414.0}}) {
+        TrialExecutor executor(plugin, test_dataset(), configured(start, timeframe));
+        for (int repeat = 0; repeat < 2; ++repeat) {
+            const auto trial = executor.execute({{"Length", "14"}});
+            require(trial.succeeded(), "a trade start or finer bars failed a trial: " + trial.error);
+            require_near(trial.report.net_profit, profit, "a trade start or finer bars got lost");
+        }
+    }
+    bool refused = false;
+    try {
+        TrialExecutor executor(plugin, test_dataset(), configured(std::nullopt, "REFUSE"));
+    } catch (const EngineError& error) {
+        refused = error.code() == "security_feed_refused" &&
+                  std::string(error.what()) == "--aux-security-feed: the engine refused the bars: "
+                                               "deliberate finer bars refusal";
+    }
+    require(refused, "finer bars that the engine refuses did not stop the study before a trial");
+    const auto legacy = std::make_shared<const StrategyPlugin>(legacy_path);
+    require_throws_containing(
+        [&] { TrialExecutor missing(legacy, test_dataset(), configured(7000, "")); },
+        "strategy library has no strategy_set_trade_start_time",
+        "a trade start was accepted without its setter");
+    require_throws_containing(
+        [&] { TrialExecutor missing(legacy, test_dataset(), configured(std::nullopt, "15S")); },
+        "strategy library has no strategy_set_aux_security_feed",
+        "finer bars were accepted without their setter");
+    require(counters.active_handles() == 0, "a trade start or finer bars leaked a strategy handle");
+    require(counters.lifetime_violations() == 0,
+            "a trade start or finer bars broke teardown ordering");
+}
+
 void test_optional_failure_symbols(const std::filesystem::path& legacy_path,
                                    const std::filesystem::path& coded_path,
                                    const std::filesystem::path& status_path) {
@@ -2099,6 +2201,7 @@ int main(int argc, char** argv) {
         test_session_calendar_metadata(argv[1]);
         test_symbol_members(argv[1]);
         test_chart_feeds(argv[1], argv[3]);
+        test_trade_start_and_finer_bars(argv[4], argv[3]);
         test_missing_timezone_symbol(argv[2]);
         test_missing_metadata_symbol(argv[3]);
         test_optional_failure_symbols(argv[1], argv[4], argv[5]);

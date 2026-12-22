@@ -828,6 +828,69 @@ if strategy.position_size > 0
     require(not failures, f"FAIL market members: {failures}")
 
 
+def run_settings_parity(args, directory, document):
+    """A trade start, finer bars of the chart's symbol and a chart without volumes."""
+    from test_jailed_profile_e2e import checked_path
+
+    first, half_hour = 1893542400000, 1800000
+
+    def write_bars(name, count, step, price, volume):
+        path = checked_path(directory / name)
+        rows = ["timestamp,open,high,low,close,volume"]
+        for index in range(count):
+            value = price(index)
+            rows.append(f"{first + index * step},{value},{value + 1},{value - 1},{value},{volume}")
+        path.write_text("\n".join(rows) + "\n")
+        return path
+
+    chart = write_bars("settings-30.csv", 16, half_hour, lambda index: 37 + index, 100)
+    silent = write_bars("settings-30-nan.csv", 16, half_hour, lambda index: 37 + index, "nan")
+    finer = write_bars("settings-10.csv", 48, half_hour // 3, lambda index: 10 + index / 4, "NaN")
+    study = copy.deepcopy(document)
+    study["datasets"][0].update(aux_security_feed=finer.name, aux_security_input_tf="10")
+    # Each trade earns its size, which is the last of the three finer closes of its signal's bar.
+    command, plugin = one_trial(args, directory, study, "run-settings", """//@version=6
+strategy("Run settings", initial_capital=100000)
+start = input.int(0, "Entry bar")
+finer = request.security(syminfo.tickerid, "10", close)
+if bar_index % 4 == start and (bar_index != 4 or na(volume))
+    strategy.entry("Long", strategy.long, qty=finer)
+if strategy.position_size > 0
+    strategy.close("Long")
+""", chart, "30", "30")
+
+    failures = []
+    for name, bars, settings, expected in (
+        ("finer-bars", chart, [], (3, 46.5)),
+        ("trade-start", chart, ["--trade-start-ms", str(first + 7 * half_hour)], (2, 36)),
+        ("no-volumes", silent, [], (4, 60)),
+    ):
+        report = harness_report(
+            args, directory, name, plugin, bars, "30", "--aux-security-feed", finer,
+            "--aux-security-input-tf", "10", *settings, script_tf="30",
+        )
+        engine = (len(report["trades"]), report["metrics"]["all"]["net_profit"])
+        require(engine == expected, f"NOT COMPARED {name}: expected {expected}, got {engine}")
+        command[command.index("--ohlcv") + 1] = str(bars)
+        result = run_json([*command, *settings], directory / f"{name}-study.json")
+        require([trial["status"] for trial in result["trials"]] == ["ok"],
+                f"NOT COMPARED {name}: expected one good trial, got {result['trials']}")
+        trial = result["trials"][0]
+        hpo = (trial["total_trades"], trial["objective"])
+        # The report also names the file's own digest.
+        reported = report["applied_runtime"]
+        recorded = result["applied_runtime"]["symbol_feeds"]["aux_security_feed"]
+        same = (hpo == engine and
+                result["applied_runtime"].get("trade_start_ms") == reported["trade_start_ms"] and
+                all(recorded[key] == reported["aux_security_feed"][key]
+                    for key in ("input_tf", "source_values_sha256")))
+        detail = f"{name}: trades and net profit: HPO {hpo}, harness {engine}"
+        print(f"{'PASS' if same else 'FAIL'} {detail}", flush=True)
+        if not same:
+            failures.append(detail)
+    require(not failures, f"FAIL run settings: {failures}")
+
+
 def monthly_parity(args, directory, document):
     """The months of a trial's return statistics are those of the engine's own report."""
     from test_jailed_profile_e2e import checked_path
@@ -922,6 +985,7 @@ def main():
     bar_magnifier_parity(args, directory, document)
     market_parity(args, directory, document)
     monthly_parity(args, directory, document)
+    run_settings_parity(args, directory, document)
     chart = write_csv(
         "btcusdt-240.csv",
         1440,

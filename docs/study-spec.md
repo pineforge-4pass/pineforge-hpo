@@ -214,6 +214,11 @@ as five binary64 OHLCV values and two int64 open/close times (`<5dqq`). Paths do
 identity. Warm continuation refuses changed/added/removed feeds/facts before any new trial, so
 results of an earlier version can't be continued once the index holds facts or `own_feeds` that
 it didn't read.
+The finer bars of a dataset (`aux_security_feed`, see [Dataset](#dataset)) stand in the same record
+under that name: `input_tf`, `bars`, `first_ts`, `last_ts` and `source_values_sha256`, here the value
+hash of the engine's own report (SHA-256 of `pineforge:ohlcv:barc-le:v1` plus NUL, then rows packed
+as `<5dq`). A dataset's `trade_start_ms` is recorded as `applied_runtime.trade_start_ms`; warm
+continuation doesn't compare it.
 `space_hash` remains parameters/objective-only; feed identity is separate. No feeds add no
 feed-specific fields; TPE's numeric-identity provenance is independent of symbol feeds.
 
@@ -403,7 +408,8 @@ requests participate in duplicate prevention.
 ```
 
 The current run command accepts one dataset. The CSV loader expects normalized
-OHLCV rows with timestamps compatible with PineForge's public bar contract.
+OHLCV rows with timestamps compatible with PineForge's public bar contract. A volume
+may be `nan`.
 
 - `id`: unique non-empty ID referenced by the strategy;
 - `ohlcv`: CSV path relative to the StudySpec;
@@ -414,7 +420,14 @@ OHLCV rows with timestamps compatible with PineForge's public bar contract.
 - `input_tf`: chart/input timeframe passed to `run_backtest_full()`;
 - `script_tf`: script timeframe; defaults to `input_tf` in the loader;
 - `chart_timezone`: chart timezone; defaults to `UTC`. A name of the machine's time-zone database
-  (`America/New_York`), an offset (`UTC+8`, `GMT-0530`; plus is east) or a POSIX TZ string.
+  (`America/New_York`), an offset (`UTC+8`, `GMT-0530`; plus is east) or a POSIX TZ string;
+- `trade_start_ms`: optional Unix milliseconds. The script runs and warms up on earlier bars,
+  but its order commands have no effect there. Forwarded as `--trade-start-ms`;
+- `aux_security_feed` and `aux_security_input_tf`: optional, both or neither. A CSV path relative
+  to the StudySpec with finer bars of the chart's own symbol, which only the script's
+  `request.security` calls read, and their timeframe, which must divide the chart's evenly. The
+  engine's contract for such bars is a run with `input_tf` equal to `script_tf` and without the
+  bar magnifier. Forwarded as `--aux-security-feed` and `--aux-security-input-tf`.
 
 `ohlcv_bin` is forwarded as `--ohlcv-bin` to the native runner. It maps a regular file
 read-only (`PROT_READ`, `MAP_PRIVATE`) and passes the mapped records directly to the engine.

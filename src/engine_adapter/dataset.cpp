@@ -172,6 +172,13 @@ double parse_finite_double(const std::string& text, const char* column, std::siz
     return result;
 }
 
+double parse_volume(const std::string& text, std::size_t line_number) {
+    // A market without volumes, as an index.
+    if (text.size() == 3 && normalize_header(text, false) == "nan")
+        return std::numeric_limits<double>::quiet_NaN();
+    return parse_finite_double(text, "volume", line_number);
+}
+
 std::int64_t parse_timestamp(const std::string& text, std::size_t line_number) {
     std::int64_t result = 0;
     const char* const begin = text.data();
@@ -197,7 +204,7 @@ Dataset::Dataset(std::vector<pf_bar_t> bars) : bars_(std::move(bars)) {
     for (std::size_t index = 0; index < bars_.size(); ++index) {
         const pf_bar_t& bar = bars_[index];
         if (!std::isfinite(bar.open) || !std::isfinite(bar.high) || !std::isfinite(bar.low) ||
-            !std::isfinite(bar.close) || !std::isfinite(bar.volume)) {
+            !std::isfinite(bar.close) || std::isinf(bar.volume)) {
             throw TypedHpoError<std::invalid_argument>(
                 "hpo_dataset_invalid", {},
                 "dataset contains a non-finite OHLCV value at index " + std::to_string(index));
@@ -273,7 +280,7 @@ Dataset Dataset::load_csv(const std::filesystem::path& path) {
         bar.high = parse_finite_double(field("high"), "high", line_number);
         bar.low = parse_finite_double(field("low"), "low", line_number);
         bar.close = parse_finite_double(field("close"), "close", line_number);
-        bar.volume = parse_finite_double(field("volume"), "volume", line_number);
+        bar.volume = parse_volume(field("volume"), line_number);
         bars.push_back(bar);
     }
 

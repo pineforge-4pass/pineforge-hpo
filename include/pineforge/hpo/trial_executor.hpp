@@ -65,6 +65,15 @@ struct BacktestConfiguration {
     /// Fixed bars of other symbols and the chart's own bars of other timeframes, loaded once,
     /// validated before trials, and shared read-only.
     std::shared_ptr<const SymbolFeeds> symbol_feeds;
+    /// The script's order commands have no effect on bars before this time, in Unix milliseconds.
+    /// A selected window sets its own start and refuses this one.
+    std::optional<std::int64_t> trade_start_ms;
+    /// Bars of the chart's own symbol, finer than the chart, for the script's `request.security`
+    /// calls. The engine's contract for them wants the chart's own bars as input and no bar
+    /// magnifier. Offered to the engine once before trials, and shared read-only.
+    std::shared_ptr<const Dataset> aux_security_feed;
+    /// Timeframe of aux_security_feed.
+    std::string aux_security_input_timeframe;
 };
 
 /// Refuses return statistics in a build whose identity is unbound.

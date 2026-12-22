@@ -170,6 +170,21 @@ public:
     /// @throws std::runtime_error naming a missing setter or refused symbol/timeframe.
     void set_symbol_feeds(pf_strategy_t strategy, const SymbolFeeds& symbols) const;
 
+    /// Ignores the script's order commands on bars before @p timestamp_ms (Unix milliseconds).
+    /// Those bars still run the script and warm up its indicators.
+    /// @throws std::runtime_error when the loaded plugin lacks the setter.
+    void set_trade_start_time(pf_strategy_t strategy, std::int64_t timestamp_ms) const;
+
+    /// Installs finer bars of the chart's own symbol. Only the script's `request.security` calls
+    /// on that symbol read them; the chart and its fills stay on the chart's own bars.
+    ///
+    /// The engine reads @p bars where they are: keep them alive and unchanged until
+    /// free_strategy(). A plugin without the borrowing setter copies them.
+    /// @throws std::runtime_error when the loaded plugin lacks both setters.
+    /// @throws EngineError when the engine refuses the bars or their timeframe.
+    void set_aux_security_feed(pf_strategy_t strategy, const pf_bar_t* bars, std::size_t bar_count,
+                               const std::string& input_timeframe) const;
+
     /// Installs backend 1 with all-zero maxima; the engine expands its default tier at begin.
     /// @throws HpoError with engine code `strategy_library_incompatible` if the setter is absent.
     /// @throws EngineError when the engine refuses the descriptor.
@@ -270,6 +285,8 @@ private:
     using StrategySetSymbolFeedFn = int (*)(pf_strategy_t, const char*, const char*,
                                            const pf_bar_t*, const std::int64_t*, std::int32_t);
     using StrategySetChartFeedFn = int (*)(pf_strategy_t, const char*, const pf_bar_t*, int);
+    using StrategySetTradeStartFn = void (*)(pf_strategy_t, std::int64_t);
+    using StrategySetAuxFeedFn = int (*)(pf_strategy_t, const pf_bar_t*, int, const char*);
     // Mirror the additive C descriptor without requiring its declaration in older engine headers.
     struct ScratchTablesV1 {
         std::uint32_t struct_size;
@@ -329,6 +346,8 @@ private:
     StrategySetSymbolFactsFn strategy_set_symbol_facts_ = nullptr;
     StrategySetSymbolFeedFn strategy_set_symbol_feed_ = nullptr;
     StrategySetChartFeedFn strategy_set_native_security_feed_ = nullptr;
+    StrategySetTradeStartFn strategy_set_trade_start_time_ = nullptr;
+    StrategySetAuxFeedFn strategy_set_aux_security_feed_ = nullptr;
     StrategySetScratchTablesFn strategy_set_scratch_tables_v1_ = nullptr;
     StrategyRequireScratchArenaFn strategy_require_report_scratch_arena_v1_ = nullptr;
     RunBacktestFullFn run_backtest_full_ = nullptr;

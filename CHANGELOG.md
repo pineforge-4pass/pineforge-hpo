@@ -37,6 +37,14 @@
   a requested symbol also takes `country`, `trading_hours`, `regular_hours`, `extended_hours`,
   `pro_name`, `pointvalue`, `session_corrections` and `session_holidays`. Results of an earlier
   version can't be continued once the index holds one of these.
+- `--trade-start-ms`, `--aux-security-feed` and `--aux-security-input-tf` give a trial the settings of
+  the same names in the engine's own report; before, a trial could not take them. In a study file they
+  are the dataset's `trade_start_ms`, `aux_security_feed` and `aux_security_input_tf`. A result names
+  them in `applied_runtime`, and can only be continued with the same finer bars. For C++ callers
+  `BacktestConfiguration` gains `trade_start_ms`, `aux_security_feed` and
+  `aux_security_input_timeframe`.
+- A volume in a CSV file may be `nan`, as in the engine's own report and in binary bars. Before, such
+  a file was refused.
 - `returns.monthly.*` follow the chart timezone, as the engine's `metrics.equity.sharpe_monthly`
   does. Before, any chart timezone other than UTC gave null values and status 7; that status now
   means a timezone whose rules are not known. The rules come from the machine's time-zone database.
@@ -53,7 +61,7 @@
 - A build with Ninja in an existing build folder gives the runner the identity of its own sources.
   Before, after a change of the return-statistics or Sobol sources alone, results named the build
   before it until the next build.
-- Selected windows accept stable engines from 1.6.2 on; the `transpile` extra allows codegen 2.x.
+- The `transpile` extra allows codegen 2.x.
 - A selected window may start inside a chart bar, as in engine 2.0.0: that bar is left out and the
   window starts with the next one. With 1.16.0 such a start was refused (`boundary_unaligned`).
   The planner helper's load-time check is now `selected-plan-utc-six-hours/v2`.

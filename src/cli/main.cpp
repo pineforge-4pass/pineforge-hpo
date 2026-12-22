@@ -420,6 +420,10 @@ void print_help() {
               << "  --syminfo FILE              flat or wrapped instrument JSON\n"
               << "  --session-calendar FILE     engine session calendar JSON\n"
               << "  --input-tf TF --script-tf TF --chart-timezone TZ\n"
+              << "  --trade-start-ms MS         orders only on bars from this Unix time on\n"
+              << "  --aux-security-feed FILE    the chart symbol's finer CSV bars for"
+                 " request.security\n"
+              << "  --aux-security-input-tf TF  timeframe of these bars; both or neither\n"
               << "  --bar-magnifier true|false  default: use_bar_magnifier of the script\n"
               << "  --magnifier-samples N\n"
               << "  --magnifier-distribution "
@@ -675,6 +679,12 @@ Options parse_options(int argc, char** argv) {
             out.script_timeframe = require_value(argc, argv, i, option);
         } else if (option == "--chart-timezone") {
             out.chart_timezone = require_value(argc, argv, i, option);
+        } else if (option == "--trade-start-ms") {
+            out.trade_start_ms = parse_i64(require_value(argc, argv, i, option), option);
+        } else if (option == "--aux-security-feed") {
+            out.aux_security_path = require_value(argc, argv, i, option);
+        } else if (option == "--aux-security-input-tf") {
+            out.aux_security_feed.input_tf = require_value(argc, argv, i, option);
         } else if (option == "--bar-magnifier") {
             out.bar_magnifier = parse_bool(require_value(argc, argv, i, option), option);
         } else if (option == "--magnifier-samples") {
@@ -774,6 +784,8 @@ Options parse_options(int argc, char** argv) {
         usage_error("one of --ohlcv or --ohlcv-bin is required");
     if (verify_bin_given && !ohlcv_bin_given)
         usage_error("--verify-bin requires --ohlcv-bin");
+    if (out.aux_security_path.empty() != out.aux_security_feed.input_tf.empty())
+        usage_error("--aux-security-feed and --aux-security-input-tf must be set together");
     if (out.objective.empty())
         usage_error("--objective is required");
     pfh::detail::require_candidate_list_settings(
@@ -2183,6 +2195,10 @@ pfh::detail::ResultDocument render_results(
         << "  \"space\": " << *options.space_json << ",\n"
         << "  \"pineforge_hpo_version\": \"" << PINEFORGE_HPO_VERSION << "\",\n"
         << "  \"sampler_implementation\": \"" << sampler_implementation << "\",\n";
+    std::string runtime;
+    const auto applied_runtime = [&runtime](const std::string& name, const std::string& json) {
+        runtime += (runtime.empty() ? "\"" : ", \"") + name + "\": " + json;
+    };
     if (options.context_selector) {
         const auto& catalogue = options.context_selector->catalogue();
         out << "  \"dataset_id\": null,\n  \"dataset_ids\": [";
@@ -2192,22 +2208,18 @@ pfh::detail::ResultDocument render_results(
                 out << ", ";
             out << '"' << json_escape(context.identity.id) << '"';
         }
-        out << "],\n  \"data_context_sha256\": \"" << catalogue.data_context_sha256()
-            << "\",\n  \"applied_runtime\": {\"data_context\": "
-            << catalogue.canonical_descriptor();
-        if (options.symbol_feeds_record)
-            out << ", \"symbol_feeds\": "
-                << pfh::detail::dump_json(*options.symbol_feeds_record);
-        out << "},\n";
-        if (options.symbol_feeds_record)
-            out << "  \"runtime_sha256\": \""
-                << pfh::detail::symbol_feeds_identity(&*options.symbol_feeds_record) << "\",\n";
-    } else if (options.symbol_feeds_record) {
-        out << "  \"applied_runtime\": {\"symbol_feeds\": "
-            << pfh::detail::dump_json(*options.symbol_feeds_record) << "},\n"
-            << "  \"runtime_sha256\": \""
-            << pfh::detail::symbol_feeds_identity(&*options.symbol_feeds_record) << "\",\n";
+        out << "],\n  \"data_context_sha256\": \"" << catalogue.data_context_sha256() << "\",\n";
+        applied_runtime("data_context", catalogue.canonical_descriptor());
     }
+    if (options.symbol_feeds_record)
+        applied_runtime("symbol_feeds", pfh::detail::dump_json(*options.symbol_feeds_record));
+    if (options.trade_start_ms)
+        applied_runtime("trade_start_ms", std::to_string(*options.trade_start_ms));
+    if (!runtime.empty())
+        out << "  \"applied_runtime\": {" << runtime << "},\n";
+    if (options.symbol_feeds_record)
+        out << "  \"runtime_sha256\": \""
+            << pfh::detail::symbol_feeds_identity(&*options.symbol_feeds_record) << "\",\n";
     out
         << "  \"ok\": " << (archive.best_trial_id ? "true" : "false") << ",\n"
         << "  \"artifact_key\": \"" << json_escape(options.artifact_key) << "\",\n"
@@ -2771,7 +2783,7 @@ void validate_study_outputs(const StudyOutputs& outputs, const Options& admitted
         admitted.trials_file, admitted.output, admitted.scheduler_stats, admitted.strategy,
         admitted.ohlcv, admitted.ohlcv_bin, admitted.warm_start, admitted.candidates,
         admitted.syminfo, admitted.session_calendar, admitted.symbol_feeds_path,
-        admitted.symbol_feeds_spec,
+        admitted.symbol_feeds_spec, admitted.aux_security_path,
 #ifdef PINEFORGE_HPO_PROOF_CURVES
         admitted.proof_curves,
 #endif
@@ -2930,10 +2942,16 @@ PreparedStudy prepare(Options options) {
             !options.symbol_feeds_spec.empty() ?
                 pfh::detail::load_symbol_feeds_spec(options.symbol_feeds_spec) :
                 pfh::detail::load_symbol_feeds(options.symbol_feeds_path));
-        if (!feeds->empty()) {
-            options.symbol_feeds_record = pfh::detail::symbol_feeds_record(*feeds);
+        if (!feeds->empty())
             options.symbol_feeds = std::move(feeds);
-        }
+    }
+    if (!options.aux_security_path.empty())
+        options.aux_security_feed.bars = std::make_shared<const pfh::Dataset>(
+            pfh::Dataset::load_csv(options.aux_security_path));
+    if (options.symbol_feeds || options.aux_security_feed.bars) {
+        const pfh::SymbolFeeds none;
+        options.symbol_feeds_record = pfh::detail::symbol_feeds_record(
+            options.symbol_feeds ? *options.symbol_feeds : none, options.aux_security_feed);
     }
     auto recorded = pfh::detail::recorded_space(space, options.objective,
         options.direction == Direction::kMaximize ? "maximize" : "minimize", options.constraints);
@@ -3092,6 +3110,9 @@ PreparedStudy prepare(Options options) {
     configuration.return_stats_monthly = options.return_stats_monthly;
     configuration.pbo_blocks = options.pbo_blocks;
     configuration.symbol_feeds = options.symbol_feeds;
+    configuration.trade_start_ms = options.trade_start_ms;
+    configuration.aux_security_feed = options.aux_security_feed.bars;
+    configuration.aux_security_input_timeframe = options.aux_security_feed.input_tf;
     if (!options.syminfo.empty())
         configuration.symbol_info =
             read_symbol_info(options.syminfo, !options.session_calendar.empty());

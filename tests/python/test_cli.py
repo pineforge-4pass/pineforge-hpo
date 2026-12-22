@@ -1142,6 +1142,58 @@ class CliTests(unittest.TestCase):
                 with self.assertRaisesRegex(StudySpecError, "verify_bin"):
                     load_study_spec(self.study_path)
 
+    def test_dataset_trade_start_and_finer_bars_are_forwarded(self) -> None:
+        bars = {"id": "bars", "ohlcv": "bars.csv", "input_tf": "60"}
+        finer = {"aux_security_feed": "finer.csv", "aux_security_input_tf": "5"}
+
+        def command(dataset):
+            self._write_study(datasets=[dataset])
+            return _native_command(
+                load_study_spec(self.study_path),
+                native=self.native,
+                plugin=self.root / "strategy.dylib",
+                artifact_key="a" * 64,
+            )
+
+        given = command({**bars, **finer, "trade_start_ms": -5})
+        for flag, value in (
+            ("--trade-start-ms", "-5"),
+            ("--aux-security-feed", str((self.root / "finer.csv").resolve())),
+            ("--aux-security-input-tf", "5"),
+        ):
+            self.assertEqual(given[given.index(flag) + 1], value)
+        absent = command({**bars, "trade_start_ms": None})
+        self.assertNotIn("--trade-start-ms", absent)
+        self.assertNotIn("--aux-security-feed", absent)
+        self.assertNotIn("--aux-security-input-tf", absent)
+
+    def test_dataset_trade_start_and_finer_bars_refusals(self) -> None:
+        integer = "trade_start_ms: must be an integer"
+        together = "aux_security_feed and aux_security_input_tf must be set together"
+        finer = {"aux_security_feed": "finer.csv", "aux_security_input_tf": "5"}
+        for fields, message in (
+            ({"trade_start_ms": 1.5}, integer),
+            ({"trade_start_ms": True}, integer),
+            ({"trade_start_ms": "1"}, integer),
+            ({"trade_start_ms": 1 << 63}, integer),
+            ({"aux_security_feed": "finer.csv"}, together),
+            ({"aux_security_input_tf": "5"}, together),
+            ({**finer, "aux_security_feed": None}, "aux_security_feed: must be"),
+            ({**finer, "aux_security_input_tf": ""}, "aux_security_input_tf: must be"),
+        ):
+            with self.subTest(fields=fields):
+                bars = {"id": "bars", "ohlcv": "bars.csv", "input_tf": "60"}
+                self._write_study(datasets=[{**bars, **fields}])
+                with self.assertRaisesRegex(StudySpecError, message):
+                    load_study_spec(self.study_path)
+        self._write_study(
+            datasets=[{"id": "bars", "ohlcv": "bars.csv", "input_tf": "60", **finer}]
+        )
+        with self.assertRaisesRegex(
+            StudySpecError, r"aux_security_feed: file does not exist: .*finer\.csv"
+        ):
+            load_study_spec(self.study_path, require_files=True)
+
     def test_dataset_csv_and_binary_sources_are_mutually_exclusive(self) -> None:
         self._write_study(
             datasets=[

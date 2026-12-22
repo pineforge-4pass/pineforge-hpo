@@ -7,6 +7,7 @@ import copy
 import hashlib
 import importlib.util
 import json
+import math
 from pathlib import Path
 import re
 import shutil
@@ -651,7 +652,113 @@ def main():
                 "--symbol-feeds", str(index), "--warm-start", str(warm), feeds=False,
                 refused="symbol feeds differ from parent",
             )
+        # Finer bars of the chart's symbol are part of the same record; a trade start is named.
         index.write_text(json.dumps(document))
+        finer = directory / "finer.csv"
+        finer_csv = (
+            "timestamp,open,high,low,close,volume\n"
+            "1700000000000,3,4,2,3,nan\n1700000015000,4,5,3,4,7\n"
+        )
+        finer.write_text(finer_csv)
+        finer_bars = ("--aux-security-feed", str(finer), "--aux-security-input-tf", "15S")
+        settings = (*finer_bars, "--trade-start-ms", "7000")
+        finer_hash = hashlib.sha256(b"pineforge:ohlcv:barc-le:v1\0")
+        for row in ((3, 4, 2, 3, math.nan, 1700000000000), (4, 5, 3, 4, 7, 1700000015000)):
+            finer_hash.update(struct.pack("<5dq", *row))
+        finer_record = {
+            "bars": 2,
+            "first_ts": 1700000000000,
+            "last_ts": 1700000015000,
+            "input_tf": "15S",
+            "source_values_sha256": finer_hash.hexdigest(),
+        }
+        finer_process, finer_trials = run(*settings)
+        finer_result = json.loads(finer_process.stdout)
+        require(
+            finer_result["applied_runtime"]
+            == {
+                "symbol_feeds": {**record, "aux_security_feed": finer_record},
+                "trade_start_ms": 7000,
+            },
+            "the finer bars or the trade start are not recorded as given",
+        )
+        # The fake adds the start as a number, and 100 times each close of the finer bars.
+        require(
+            [trial["net_profit"] for trial in finer_result["trials"]]
+            == [trial["net_profit"] + 7700 for trial in parent["trials"]],
+            "a trial ran without the trade start or the finer bars",
+        )
+        lone_process, lone_trials = run(*finer_bars, feeds=False)
+        lone = json.loads(lone_process.stdout)
+        require(
+            lone["applied_runtime"]
+            == {
+                "symbol_feeds": {
+                    "canonicalization": record["canonicalization"],
+                    "symbols": {},
+                    "aux_security_feed": finer_record,
+                }
+            },
+            "finer bars without an index are not recorded",
+        )
+        for name, result, trials, with_index in (
+            ("finer", finer_process.stdout, finer_trials, True),
+            ("lone", lone_process.stdout, lone_trials, False),
+        ):
+            finer_spec = copy.deepcopy(spec)
+            finer_spec["datasets"][0].update(
+                aux_security_feed=finer.name, aux_security_input_tf="15S"
+            )
+            if not with_index:
+                del finer_spec["symbol_feeds"]
+            finer_path = directory / f"{name}-work.json"
+            finer_path.write_text(json.dumps(finer_spec))
+            finer_parent = directory / f"{name}-parent.json"
+            finer_parent.write_bytes(result)
+            finer_python = directory / f"{name}-python.bin"
+            finer_python.write_bytes(
+                encode_warm_block(load_study_spec(finer_path), json.loads(result)["trials"])
+            )
+            finer_native = directory / f"{name}-native.bin"
+            finer_encoded = subprocess.run(
+                [
+                    str(args.native),
+                    "warm-encode",
+                    "--spec",
+                    str(finer_path),
+                    "--input",
+                    str(finer_parent),
+                    "--output",
+                    str(finer_native),
+                ],
+                capture_output=True,
+            )
+            require(finer_encoded.returncode == 0, finer_encoded.stderr.decode())
+            for warm in (finer_parent, trials, finer_python, finer_native):
+                start = ("--warm-start", str(warm))
+                run(*finer_bars, *start, feeds=with_index)
+                run(*start, feeds=with_index, refused="symbol feeds differ from parent")
+                finer.write_text(finer_csv.replace(",3,nan", ",3.5,nan"))
+                run(
+                    *finer_bars, *start, feeds=with_index,
+                    refused="symbol feeds differ from parent",
+                )
+                finer.write_text(finer_csv)
+        for warm in (parent_path, parent_trials, binary):
+            run(
+                *finer_bars, "--warm-start", str(warm),
+                refused="symbol feeds differ from parent",
+            )
+        together = "--aux-security-feed and --aux-security-input-tf must be set together"
+        missing = str(directory / "missing.csv")
+        for given, text in (
+            (finer_bars[:2], together),
+            (finer_bars[2:], together),
+            (("--trade-start-ms", "soon"), "--trade-start-ms requires an integer"),
+            ((*finer_bars[:3], "REFUSE"), "the engine refused the bars: deliberate"),
+            (("--aux-security-feed", missing, *finer_bars[2:]), missing),
+        ):
+            run(*given, refused=text)
         subnormal = copy.deepcopy(document)
         subnormal["symbols"]["BINANCE:ETHUSDT"]["syminfo"]["mintick"] = 5e-324
         index.write_text(json.dumps(subnormal))

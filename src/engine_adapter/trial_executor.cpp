@@ -290,6 +290,17 @@ ReportSnapshot copy_report(const pf_report_t& report,
     return snapshot;
 }
 
+// The last two settings of the engine's own report, in its order.
+static void apply_start_and_finer_bars(const StrategyPlugin& plugin, pf_strategy_t strategy,
+                                       const BacktestConfiguration& configuration) {
+    if (configuration.trade_start_ms)
+        plugin.set_trade_start_time(strategy, *configuration.trade_start_ms);
+    if (configuration.aux_security_feed)
+        plugin.set_aux_security_feed(strategy, configuration.aux_security_feed->data(),
+                                     configuration.aux_security_feed->size(),
+                                     configuration.aux_security_input_timeframe);
+}
+
 void apply_trial_settings(const StrategyPlugin& plugin, pf_strategy_t strategy,
                           const ParameterValues& inputs, const ParameterValues& overrides,
                           const BacktestConfiguration& configuration) {
@@ -304,6 +315,7 @@ void apply_trial_settings(const StrategyPlugin& plugin, pf_strategy_t strategy,
         plugin.set_symbol_info(strategy, *configuration.symbol_info);
     if (configuration.symbol_feeds)
         plugin.set_symbol_feeds(strategy, *configuration.symbol_feeds);
+    apply_start_and_finer_bars(plugin, strategy, configuration);
 }
 
 }  // namespace detail
@@ -438,6 +450,11 @@ TrialExecutor::TrialExecutor(std::shared_ptr<const StrategyPlugin> plugin,
                 "needs the chart's own bars as input; input '" +
                     configuration_.input_timeframe + "' aggregated to chart '" +
                     configuration_.script_timeframe + "' is not supported");
+    }
+    if (configuration_.trade_start_ms || configuration_.aux_security_feed) {
+        // A library without these setters, or bars that the engine refuses, stop the study here.
+        detail::TrialResources validation(*plugin_, plugin_->create_strategy());
+        detail::apply_start_and_finer_bars(*plugin_, validation.strategy(), configuration_);
     }
     if (detail::jailed_profile_requested()) {
         // First attach belongs to single-threaded startup, before any worker is created.

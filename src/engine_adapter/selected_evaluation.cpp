@@ -112,6 +112,8 @@ void validate_request(const pf_bar_t* bars, std::size_t count, std::int64_t star
         expected.window_script_bars >=
             static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
         invariant("inconsistent planned selected counts");
+    if (configuration.trade_start_ms)
+        invariant("a selected window sets its own trade start");
     if (configuration.magnifier_samples <= 0)
         invariant("magnifier_samples must be positive");
     switch (configuration.magnifier_distribution) {

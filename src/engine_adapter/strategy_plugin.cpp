@@ -240,6 +240,14 @@ StrategyPlugin::StrategyPlugin(std::filesystem::path path) : path_(std::move(pat
             library_handle_, "strategy_set_symbol_feed");
         strategy_set_native_security_feed_ = load_optional_symbol<StrategySetChartFeedFn>(
             library_handle_, "strategy_set_native_security_feed");
+        strategy_set_trade_start_time_ = load_optional_symbol<StrategySetTradeStartFn>(
+            library_handle_, "strategy_set_trade_start_time");
+        strategy_set_aux_security_feed_ = load_optional_symbol<StrategySetAuxFeedFn>(
+            library_handle_, "strategy_set_aux_security_feed_borrowed_v1");
+        if (strategy_set_aux_security_feed_ == nullptr) {
+            strategy_set_aux_security_feed_ = load_optional_symbol<StrategySetAuxFeedFn>(
+                library_handle_, "strategy_set_aux_security_feed");
+        }
         strategy_set_scratch_tables_v1_ = load_optional_symbol<StrategySetScratchTablesFn>(
             library_handle_, "strategy_set_scratch_tables_v1");
         strategy_require_report_scratch_arena_v1_ =
@@ -318,6 +326,8 @@ StrategyPlugin::StrategyPlugin(StrategyPlugin&& other) noexcept
       strategy_set_symbol_facts_(other.strategy_set_symbol_facts_),
       strategy_set_symbol_feed_(other.strategy_set_symbol_feed_),
       strategy_set_native_security_feed_(other.strategy_set_native_security_feed_),
+      strategy_set_trade_start_time_(other.strategy_set_trade_start_time_),
+      strategy_set_aux_security_feed_(other.strategy_set_aux_security_feed_),
       strategy_set_scratch_tables_v1_(other.strategy_set_scratch_tables_v1_),
       strategy_require_report_scratch_arena_v1_(other.strategy_require_report_scratch_arena_v1_),
       run_backtest_full_(other.run_backtest_full_),
@@ -359,6 +369,8 @@ StrategyPlugin::StrategyPlugin(StrategyPlugin&& other) noexcept
     other.strategy_set_symbol_facts_ = nullptr;
     other.strategy_set_symbol_feed_ = nullptr;
     other.strategy_set_native_security_feed_ = nullptr;
+    other.strategy_set_trade_start_time_ = nullptr;
+    other.strategy_set_aux_security_feed_ = nullptr;
     other.strategy_set_scratch_tables_v1_ = nullptr;
     other.strategy_require_report_scratch_arena_v1_ = nullptr;
     other.run_backtest_full_ = nullptr;
@@ -408,6 +420,8 @@ StrategyPlugin& StrategyPlugin::operator=(StrategyPlugin&& other) noexcept {
     strategy_set_symbol_facts_ = other.strategy_set_symbol_facts_;
     strategy_set_symbol_feed_ = other.strategy_set_symbol_feed_;
     strategy_set_native_security_feed_ = other.strategy_set_native_security_feed_;
+    strategy_set_trade_start_time_ = other.strategy_set_trade_start_time_;
+    strategy_set_aux_security_feed_ = other.strategy_set_aux_security_feed_;
     strategy_set_scratch_tables_v1_ = other.strategy_set_scratch_tables_v1_;
     strategy_require_report_scratch_arena_v1_ = other.strategy_require_report_scratch_arena_v1_;
     run_backtest_full_ = other.run_backtest_full_;
@@ -450,6 +464,8 @@ StrategyPlugin& StrategyPlugin::operator=(StrategyPlugin&& other) noexcept {
     other.strategy_set_symbol_facts_ = nullptr;
     other.strategy_set_symbol_feed_ = nullptr;
     other.strategy_set_native_security_feed_ = nullptr;
+    other.strategy_set_trade_start_time_ = nullptr;
+    other.strategy_set_aux_security_feed_ = nullptr;
     other.strategy_set_scratch_tables_v1_ = nullptr;
     other.strategy_require_report_scratch_arena_v1_ = nullptr;
     other.run_backtest_full_ = nullptr;
@@ -783,6 +799,42 @@ void StrategyPlugin::run_backtest_full(pf_strategy_t strategy,
     run_backtest_full_(strategy, const_cast<pf_bar_t*>(bars), bar_count, input_timeframe.c_str(),
                        script_timeframe.c_str(), magnify ? 1 : 0, magnifier_samples,
                        magnifier_distribution, report);
+}
+
+void StrategyPlugin::set_trade_start_time(pf_strategy_t strategy,
+                                          std::int64_t timestamp_ms) const {
+    if (strategy == nullptr)
+        throw TypedHpoError<std::invalid_argument>("hpo_invariant", {},
+                                                   "--trade-start-ms: null strategy handle");
+    if (strategy_set_trade_start_time_ == nullptr)
+        throw TypedHpoError<std::runtime_error>(
+            "hpo_plugin_invalid", {{"reason", "setter_missing"}},
+            "--trade-start-ms: strategy library has no strategy_set_trade_start_time");
+    strategy_set_trade_start_time_(strategy, timestamp_ms);
+}
+
+void StrategyPlugin::set_aux_security_feed(pf_strategy_t strategy, const pf_bar_t* bars,
+                                           std::size_t bar_count,
+                                           const std::string& input_timeframe) const {
+    if (strategy == nullptr)
+        throw TypedHpoError<std::invalid_argument>("hpo_invariant", {},
+                                                   "--aux-security-feed: null strategy handle");
+    if (bar_count > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+        throw TypedHpoError<std::invalid_argument>(
+            "hpo_dataset_invalid", {},
+            "--aux-security-feed exceeds the PineForge C ABI bar-count limit");
+    reject_embedded_null(input_timeframe, "--aux-security-input-tf");
+    if (strategy_set_aux_security_feed_ == nullptr)
+        throw TypedHpoError<std::runtime_error>(
+            "hpo_plugin_invalid", {{"reason", "setter_missing"}},
+            "--aux-security-feed: strategy library has no strategy_set_aux_security_feed");
+    if (strategy_set_aux_security_feed_(strategy, bars, static_cast<int>(bar_count),
+                                        input_timeframe.c_str()) != 0) {
+        const auto error = last_error(strategy);
+        throw EngineError(
+            last_error_code(strategy), last_error_args(strategy),
+            "--aux-security-feed: the engine refused the bars" + (error.empty() ? "" : ": " + error));
+    }
 }
 
 void StrategyPlugin::set_symbol_feeds(pf_strategy_t strategy, const SymbolFeeds& symbols) const {

@@ -190,6 +190,11 @@ PF_API int strategy_set_symbol_feed(pf_strategy_t, const char*, const char*, con
     event("symbol_feed");
     return 0;
 }
+PF_API int strategy_set_aux_security_feed_borrowed_v1(pf_strategy_t, const pf_bar_t*, int,
+                                                      const char* timeframe) {
+    event(std::strcmp(timeframe, "15S") == 0 ? "finer_bars" : "wrong_finer_bars");
+    return 0;
+}
 
 #if !defined(PINEFORGE_HPO_FAKE_SELECTED_OMIT) || PINEFORGE_HPO_FAKE_SELECTED_OMIT != 1
 PF_API std::uint32_t pf_selected_window_version() {
@@ -778,13 +783,16 @@ void test_success(const char* path) {
     feed.close_ms.push_back(bars[1].timestamp + 60'000);
     symbol.feeds.push_back(std::move(feed));
     with_feeds.symbol_feeds = std::make_shared<const SymbolFeeds>(SymbolFeeds{std::move(symbol)});
+    with_feeds.aux_security_feed =
+        std::make_shared<const Dataset>(std::vector<pf_bar_t>{bars[1], bars[2]});
+    with_feeds.aux_security_input_timeframe = "15S";
     const auto result = evaluate(plugin, bars, with_feeds);
     const std::string feed_log = fixture.events();
     require(result.report.net_profit == 12.5 && fixture.counter("symbol_fact") == 1 &&
                 fixture.counter("symbol_feed") == 1 &&
-                feed_log.find("session,symbol_fact,symbol_feed,settings_query") !=
+                feed_log.find("session,symbol_fact,symbol_feed,finer_bars,settings_query") !=
                     std::string::npos,
-            "false pass: symbol feeds were skipped or installed after the settings receipt");
+            "false pass: feeds were skipped or installed after the settings receipt");
     require_cleanup(fixture);
 }
 
@@ -873,6 +881,8 @@ void test_request_validation(const char* path) {
         {"fed_script_above_fed_input", "inconsistent planned selected counts",
          // Six script bars fit the six rows handed over, but not the five the engine reads.
          [](Request& request) { request.expected = {5, 6, 1, 1, 4, 5}; }},
+        {"trade_start", "a selected window sets its own trade start",
+         [](Request& request) { request.config.trade_start_ms = request.start_ms; }},
         {"zero_magnifier_samples", "magnifier_samples must be positive",
          [](Request& request) { request.config.magnifier_samples = 0; }},
         {"negative_magnifier_samples", "magnifier_samples must be positive",

@@ -288,7 +288,9 @@ genuine capability check. Treat third-party builders as part of your trust bound
 Results record `applied_runtime.symbol_feeds` and `runtime_sha256`. Warm JSON/JSONL/v2
 refuse changed/added/removed feeds or facts; relocating identical files is safe. Results of an
 earlier version can't be continued once the index holds facts or `own_feeds` that it didn't
-read. Empty/omitted feeds preserve prior grid/random result content and warm-v2 bytes, except
+read. A dataset's finer bars (`aux_security_feed`) are part of the same record, and a
+`trade_start_ms` is recorded as `applied_runtime.trade_start_ms`.
+Empty/omitted feeds preserve prior grid/random result content and warm-v2 bytes, except
 the release-version marker. TPE additionally exposes `numeric_build_identity` and
 `parent_numeric_build_identity`
 (also in `warm_start` provenance); the parent is null when no compatible-version checkpoint
@@ -668,7 +670,7 @@ For a reproducible study, keep all of the following fixed:
 
 - Pine source or precompiled artifact and its recorded artifact key;
 - engine ABI/runtime, `pineforge-codegen-oss`, compiler target, and exact compile flags;
-- OHLCV bytes, timeframes, timezone, fixed inputs, and strategy overrides;
+- OHLCV bytes, timeframes, timezone, trade start, fixed inputs, and strategy overrides;
 - objective, constraints, search-space declaration, and candidate policy;
 - sampler implementation/configuration, seed, batch size/lag, pruning policy, and trial budget.
 

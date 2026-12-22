@@ -997,6 +997,17 @@ def _native_command(
     ]
     if dataset.ohlcv_bin is not None:
         command.extend(("--verify-bin", dataset.verify_bin))
+    if dataset.trade_start_ms is not None:
+        command.extend(("--trade-start-ms", str(dataset.trade_start_ms)))
+    if dataset.aux_security_feed is not None:
+        command.extend(
+            (
+                "--aux-security-feed",
+                str(dataset.aux_security_feed),
+                "--aux-security-input-tf",
+                str(dataset.aux_security_input_tf),
+            )
+        )
     if isinstance(study.symbol_feeds, Path):
         command.extend(("--symbol-feeds", str(study.symbol_feeds)))
     elif study.symbol_feeds is not None:

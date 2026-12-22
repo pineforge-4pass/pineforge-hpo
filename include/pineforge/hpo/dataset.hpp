@@ -17,8 +17,8 @@ enum class BinaryVerification { Full, Sidecar };
 ///
 /// The public API intentionally exposes only const access even though the legacy PineForge C ABI
 /// accepts `pf_bar_t*` rather than `const pf_bar_t*`. Timestamps must be strictly increasing and
-/// owned OHLCV values must be finite. Binary inputs follow the engine's volume contract:
-/// nonnegative or NaN, with finite OHLC prices. Never rewrite a mapped file in place: publish by
+/// prices must be finite. An owned volume is finite or NaN. Binary inputs follow the engine's
+/// volume contract: nonnegative or NaN. Never rewrite a mapped file in place: publish by
 /// rename/os.replace. In-place rewriting or truncation is unsupported. The native runner compares
 /// the open descriptor's `st_dev`, `st_ino`, `st_size`, `st_mtim` and `st_ctim` against their
 /// load-time values at the end of a run, including the timeout path, before publishing results.
@@ -44,13 +44,15 @@ enum class BinaryVerification { Full, Sidecar };
 class Dataset final {
 public:
     /// Takes ownership of validated bars.
-    /// @throws std::invalid_argument for non-finite values or non-increasing timestamps.
+    /// @throws std::invalid_argument for a price that is not finite, an infinite volume or
+    /// timestamps that do not increase.
     explicit Dataset(std::vector<pf_bar_t> bars);
 
     /// Loads `timestamp,open,high,low,close,volume` columns from a CSV file.
     ///
     /// Header matching is ASCII case-insensitive, blank data lines are ignored, and quoted CSV
-    /// fields are supported. The result contains at least one bar.
+    /// fields are supported. A volume may be `nan`, in any letter case, as in the engine's own
+    /// report. The result contains at least one bar.
     /// @throws std::runtime_error when the file cannot be read or its CSV data is invalid.
     /// @throws std::invalid_argument when parsed bars violate Dataset invariants.
     static Dataset load_csv(const std::filesystem::path& path);

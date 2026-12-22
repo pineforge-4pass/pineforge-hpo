@@ -3,6 +3,7 @@
 #include <pineforge/hpo/error.hpp>
 
 #include "continuation.hpp"
+#include <pineforge/hpo/dataset.hpp>
 #include <pineforge/hpo/symbol_feeds.hpp>
 
 #include <array>
@@ -632,23 +633,58 @@ inline SymbolFeeds load_symbol_feeds(const std::filesystem::path& path,
     return load_symbol_feeds(document, path.parent_path(), limits, order);
 }
 
-inline Json symbol_feeds_record(const SymbolFeeds& symbols) {
+/// Digest of plain bars: the domain with its terminating NUL, then per bar five little-endian
+/// binary64 values and the time.
+inline std::string bar_values_sha256(const Dataset& bars, const char* domain) {
+    Sha256 hasher;
+    hasher.update(domain, std::strlen(domain) + 1);
+    std::string bytes;
+    for (std::size_t index = 0; index < bars.size(); ++index) {
+        const auto& bar = bars.data()[index];
+        bytes.clear();
+        for (const auto value : {bar.open, bar.high, bar.low, bar.close, bar.volume}) {
+            std::uint64_t bits = 0;
+            std::memcpy(&bits, &value, sizeof(bits));
+            symbol_hash_integer(bytes, bits);
+        }
+        symbol_hash_integer(bytes, static_cast<std::uint64_t>(bar.timestamp));
+        hasher.update(bytes.data(), bytes.size());
+    }
+    return hasher.hex_digest();
+}
+
+/// The chart symbol's own finer bars for its `request.security` calls.
+struct AuxSecurityFeed {
+    std::shared_ptr<const Dataset> bars;
+    std::string input_tf;
+};
+
+inline Json symbol_feeds_record(const SymbolFeeds& symbols, const AuxSecurityFeed& finer = {}) {
+    const auto bars_record = [](const pf_bar_t* bars, std::size_t count, std::string digest) {
+        auto value = object_json();
+        value.members["bars"] = Json::number(std::to_string(count));
+        value.members["source_values_sha256"] = Json::string(std::move(digest));
+        if (count) {
+            value.members["first_ts"] = Json::number(std::to_string(bars[0].timestamp));
+            value.members["last_ts"] = Json::number(std::to_string(bars[count - 1].timestamp));
+        }
+        return value;
+    };
     auto record = object_json();
     record.members["canonicalization"] = Json::string(symbol_feed_canonicalization);
+    if (finer.bars) {
+        // The digest that the engine's own report gives for the same file.
+        auto value = bars_record(finer.bars->data(), finer.bars->size(),
+                                 bar_values_sha256(*finer.bars, "pineforge:ohlcv:barc-le:v1"));
+        value.members["input_tf"] = Json::string(finer.input_tf);
+        record.members["aux_security_feed"] = std::move(value);
+    }
     auto entries = object_json();
     for (const auto& symbol : symbols) {
         auto feeds = object_json();
-        for (const auto& feed : symbol.feeds) {
-            auto value = object_json();
-            value.members["bars"] = Json::number(std::to_string(feed.bars.size()));
-            value.members["source_values_sha256"] = Json::string(feed.source_values_sha256);
-            if (!feed.bars.empty()) {
-                value.members["first_ts"] = Json::number(
-                    std::to_string(feed.bars.front().timestamp));
-                value.members["last_ts"] = Json::number(std::to_string(feed.bars.back().timestamp));
-            }
-            feeds.members[feed.timeframe] = std::move(value);
-        }
+        for (const auto& feed : symbol.feeds)
+            feeds.members[feed.timeframe] =
+                bars_record(feed.bars.data(), feed.bars.size(), feed.source_values_sha256);
         if (symbol.symbol.empty()) {
             record.members["own_feeds"] = std::move(feeds);
             continue;
@@ -696,6 +732,22 @@ inline SymbolFeeds load_symbol_feeds_spec(const std::filesystem::path& spec,
     return symbol_feeds_from_spec(document, spec, limits, order);
 }
 
+/// The finer feed of the study's one dataset, or none.
+inline AuxSecurityFeed aux_security_feed_from_spec(const Json& document,
+                                                   const std::filesystem::path& spec) {
+    const auto* datasets = document.find("datasets");
+    if (!datasets || datasets->kind != Json::Kind::Array || datasets->items.empty() ||
+        datasets->items.front().kind != Json::Kind::Object)
+        return {};
+    const auto& dataset = datasets->items.front();
+    const auto* path = dataset.find("aux_security_feed");
+    if (!path)
+        return {};
+    return {std::make_shared<const Dataset>(
+                Dataset::load_csv(spec.parent_path() / path->text())),
+            field(dataset, "aux_security_input_tf").text()};
+}
+
 inline Json space_with_symbol_feeds(const std::filesystem::path& spec,
                                    const std::filesystem::path& override_index = {},
                                    RequestFeedLimits limits = {}) {
@@ -705,8 +757,9 @@ inline Json space_with_symbol_feeds(const std::filesystem::path& spec,
     const auto symbols = override_index.empty()
         ? symbol_feeds_from_spec(document, spec, limits, order)
         : load_symbol_feeds(override_index, limits);
-    if (!symbols.empty())
-        recorded.members["symbol_feeds"] = symbol_feeds_record(symbols);
+    const auto finer = aux_security_feed_from_spec(document, spec);
+    if (!symbols.empty() || finer.bars)
+        recorded.members["symbol_feeds"] = symbol_feeds_record(symbols, finer);
     return recorded;
 }
 

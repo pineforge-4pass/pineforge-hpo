@@ -106,6 +106,9 @@ struct Options {
     std::filesystem::path symbol_feeds_path;
     std::filesystem::path symbol_feeds_spec;
     std::shared_ptr<const SymbolFeeds> symbol_feeds;
+    // The chart symbol's own finer bars; the record below names them beside the symbol feeds.
+    std::filesystem::path aux_security_path;
+    detail::AuxSecurityFeed aux_security_feed;
     std::optional<detail::Json> symbol_feeds_record;
     // Supplied only by internal callers; no public parser constructs a selector.
     std::shared_ptr<const ContextSelector> context_selector = nullptr;
@@ -123,6 +126,7 @@ struct Options {
     std::string input_timeframe;
     std::string script_timeframe;
     std::string chart_timezone;
+    std::optional<std::int64_t> trade_start_ms;
     std::uint64_t seed = 0;
     std::uint64_t max_trials = 0;
     // Presence of --max-trials, kept apart from the zero that means "not given" elsewhere.

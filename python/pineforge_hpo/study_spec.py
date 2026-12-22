@@ -70,6 +70,9 @@ class DatasetSpec:
     chart_timezone: str
     ohlcv_bin: Path | None = None
     verify_bin: str = "full"
+    trade_start_ms: int | None = None
+    aux_security_feed: Path | None = None
+    aux_security_input_tf: str | None = None
 
 
 @dataclass(frozen=True)
@@ -498,6 +501,9 @@ def _parse_dataset(
             "input_tf",
             "script_tf",
             "chart_timezone",
+            "trade_start_ms",
+            "aux_security_feed",
+            "aux_security_input_tf",
         },
         path,
         issues,
@@ -535,6 +541,23 @@ def _parse_dataset(
     chart_timezone = _nonempty_string(
         raw.get("chart_timezone", "UTC"), f"{path}.chart_timezone", issues
     )
+    trade_start_ms = raw.get("trade_start_ms")
+    if trade_start_ms is not None and not (
+        _is_int(trade_start_ms) and -(1 << 63) <= trade_start_ms < 1 << 63
+    ):
+        issues.append(
+            ValidationIssue(
+                f"{path}.trade_start_ms", "must be an integer of Unix milliseconds"
+            )
+        )
+        trade_start_ms = None
+    has_finer = "aux_security_feed" in raw
+    if has_finer != ("aux_security_input_tf" in raw):
+        issues.append(
+            ValidationIssue(
+                path, "aux_security_feed and aux_security_input_tf must be set together"
+            )
+        )
     return DatasetSpec(
         id=dataset_id,
         ohlcv=(ohlcv or (base_dir / "<invalid>")) if has_csv else None,
@@ -543,6 +566,23 @@ def _parse_dataset(
         chart_timezone=chart_timezone,
         ohlcv_bin=ohlcv_bin,
         verify_bin=verify_bin,
+        trade_start_ms=trade_start_ms,
+        aux_security_feed=(
+            _resolve_path(
+                raw["aux_security_feed"], f"{path}.aux_security_feed", base_dir, issues
+            )
+            if has_finer
+            else None
+        ),
+        aux_security_input_tf=(
+            _nonempty_string(
+                raw.get("aux_security_input_tf"),
+                f"{path}.aux_security_input_tf",
+                issues,
+            )
+            if has_finer
+            else None
+        ),
     )
 
 
@@ -1295,17 +1335,15 @@ def load_study_spec(
                 )
             )
         for index, dataset in enumerate(datasets):
-            source = (
-                dataset.ohlcv_bin if dataset.ohlcv_bin is not None else dataset.ohlcv
-            )
-            source_key = "ohlcv_bin" if dataset.ohlcv_bin is not None else "ohlcv"
-            if source is not None and not source.is_file():
-                issues.append(
-                    ValidationIssue(
-                        f"$.datasets[{index}].{source_key}",
-                        f"file does not exist: {source}",
+            for source_key in ("ohlcv", "ohlcv_bin", "aux_security_feed"):
+                source = getattr(dataset, source_key)
+                if source is not None and not source.is_file():
+                    issues.append(
+                        ValidationIssue(
+                            f"$.datasets[{index}].{source_key}",
+                            f"file does not exist: {source}",
+                        )
                     )
-                )
 
     if issues:
         raise StudySpecError(issues)

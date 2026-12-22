@@ -58,8 +58,10 @@ def _score(value: Any) -> bytes:
 
 
 def _names_feeds(index: Mapping[str, Any]) -> bool:
-    """Whether a feed index or its record names a symbol or the chart's own feeds."""
-    return index.get("symbols") != {} or bool(index.get("own_feeds"))
+    """Whether an index or a record names a symbol or bars of the chart's own symbol."""
+    return index.get("symbols") != {} or any(
+        index.get(name) for name in ("own_feeds", "aux_security_feed")
+    )
 
 
 def encode_warm_block(
@@ -188,9 +190,9 @@ def encode_warm_block(
         empty_index = isinstance(study.symbol_feeds, Mapping) and not _names_feeds(
             study.symbol_feeds
         )
+        has_feeds = study.symbol_feeds is not None and not empty_index
         if (
-            study.symbol_feeds is not None
-            and not empty_index
+            (has_feeds or any(dataset.aux_security_feed for dataset in study.datasets))
             and symbol_feeds_record is None
             and data_context is None
         ):
