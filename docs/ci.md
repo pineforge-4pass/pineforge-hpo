@@ -177,7 +177,9 @@ never loads the whole trial array into the measuring parent.
 
 The adjacent RSS differences divided by the trial-count differences must be
 at most **256 bytes/trial** (10 to 1,000) and **32 bytes/trial** (1,000 to
-100,000), matching `tests/test_streamed_trial_retention.py`. Comparisons use
+100,000), matching `tests/test_streamed_trial_retention.py`. That test measures
+each size once and allows one step of the kernel's page counter more: with many
+processors a single step is larger than the first limit. Comparisons use
 integer byte allowances, so equality passes and one extra byte fails. The
 pre-spool 2,828.9 bytes/trial at the upper interval exceeds the bound.
 `--bars-axis` additionally reports 2 / 1,000 / 100,000 bars at ten trials,
