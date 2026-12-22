@@ -238,6 +238,8 @@ StrategyPlugin::StrategyPlugin(std::filesystem::path path) : path_(std::move(pat
                 library_handle_, "strategy_require_report_scratch_arena_v1");
         run_backtest_full_ =
             load_required_symbol<RunBacktestFullFn>(library_handle_, path_, "run_backtest_full");
+        strategy_declares_bar_magnifier_ = load_optional_symbol<StrategyDeclarationFn>(
+            library_handle_, "strategy_declares_bar_magnifier");
         strategy_get_last_error_ = load_required_symbol<StrategyGetLastErrorFn>(
             library_handle_, path_, "strategy_get_last_error");
         strategy_get_last_error_code_ = load_optional_symbol<StrategyGetLastErrorFn>(
@@ -306,6 +308,7 @@ StrategyPlugin::StrategyPlugin(StrategyPlugin&& other) noexcept
       strategy_set_scratch_tables_v1_(other.strategy_set_scratch_tables_v1_),
       strategy_require_report_scratch_arena_v1_(other.strategy_require_report_scratch_arena_v1_),
       run_backtest_full_(other.run_backtest_full_),
+      strategy_declares_bar_magnifier_(other.strategy_declares_bar_magnifier_),
       strategy_get_last_error_(other.strategy_get_last_error_),
       strategy_get_last_error_code_(other.strategy_get_last_error_code_),
       strategy_get_last_error_args_(other.strategy_get_last_error_args_),
@@ -342,6 +345,7 @@ StrategyPlugin::StrategyPlugin(StrategyPlugin&& other) noexcept
     other.strategy_set_scratch_tables_v1_ = nullptr;
     other.strategy_require_report_scratch_arena_v1_ = nullptr;
     other.run_backtest_full_ = nullptr;
+    other.strategy_declares_bar_magnifier_ = nullptr;
     other.strategy_get_last_error_ = nullptr;
     other.strategy_get_last_error_code_ = nullptr;
     other.strategy_get_last_error_args_ = nullptr;
@@ -386,6 +390,7 @@ StrategyPlugin& StrategyPlugin::operator=(StrategyPlugin&& other) noexcept {
     strategy_set_scratch_tables_v1_ = other.strategy_set_scratch_tables_v1_;
     strategy_require_report_scratch_arena_v1_ = other.strategy_require_report_scratch_arena_v1_;
     run_backtest_full_ = other.run_backtest_full_;
+    strategy_declares_bar_magnifier_ = other.strategy_declares_bar_magnifier_;
     strategy_get_last_error_ = other.strategy_get_last_error_;
     strategy_get_last_error_code_ = other.strategy_get_last_error_code_;
     strategy_get_last_error_args_ = other.strategy_get_last_error_args_;
@@ -423,6 +428,7 @@ StrategyPlugin& StrategyPlugin::operator=(StrategyPlugin&& other) noexcept {
     other.strategy_set_scratch_tables_v1_ = nullptr;
     other.strategy_require_report_scratch_arena_v1_ = nullptr;
     other.run_backtest_full_ = nullptr;
+    other.strategy_declares_bar_magnifier_ = nullptr;
     other.strategy_get_last_error_ = nullptr;
     other.strategy_get_last_error_code_ = nullptr;
     other.strategy_get_last_error_args_ = nullptr;
@@ -683,7 +689,7 @@ void StrategyPlugin::run_backtest_full(pf_strategy_t strategy,
                                        int bar_count,
                                        const std::string& input_timeframe,
                                        const std::string& script_timeframe,
-                                       bool bar_magnifier,
+                                       std::optional<bool> bar_magnifier,
                                        int magnifier_samples,
                                        pf_magnifier_distribution_t magnifier_distribution,
                                        pf_report_t* report) const {
@@ -701,10 +707,15 @@ void StrategyPlugin::run_backtest_full(pf_strategy_t strategy,
     reject_embedded_null(input_timeframe, "input timeframe");
     reject_embedded_null(script_timeframe, "script timeframe");
 
+    // Only a script that declares the magnifier has this export. The engine's own -1 for "not
+    // given" is no substitute: a library from an older generator reads any number but 0 as on.
+    const bool magnify = bar_magnifier.value_or(
+        strategy_declares_bar_magnifier_ && strategy_declares_bar_magnifier_() == 1);
+
     // The engine consumes bars as immutable input. Its legacy public ABI has a
     // non-const pointer, so the const_cast is kept at this single boundary.
     run_backtest_full_(strategy, const_cast<pf_bar_t*>(bars), bar_count, input_timeframe.c_str(),
-                       script_timeframe.c_str(), bar_magnifier ? 1 : 0, magnifier_samples,
+                       script_timeframe.c_str(), magnify ? 1 : 0, magnifier_samples,
                        magnifier_distribution, report);
 }
 

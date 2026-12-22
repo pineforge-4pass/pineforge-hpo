@@ -186,6 +186,11 @@ PF_API void strategy_set_chart_timezone(pf_strategy_t strategy, const char* time
 #endif
 
 #if !defined(PINEFORGE_HPO_FAKE_PLUGIN_NO_METADATA)
+// As a script with `use_bar_magnifier = true`; every other library lacks this export.
+PF_API int strategy_declares_bar_magnifier() {
+    return 1;
+}
+
 // Lot-grid and series-origin metadata follow inputs/overrides and precede mintick.
 PF_API void strategy_set_syminfo_metadata(pf_strategy_t strategy, const char* key, double value) {
     auto* state = fake(strategy);
@@ -1191,6 +1196,25 @@ void test_trial_executor(const std::filesystem::path& plugin_path) {
     require(counters.reused_handle_runs() == 0, "a strategy handle was reused across trials");
 }
 
+void test_bar_magnifier_setting(const std::filesystem::path& declaring_path,
+                                const std::filesystem::path& silent_path) {
+    // The fake strategy runs only with the magnifier on.
+    const std::string off = "backtest configuration was not forwarded";
+    const auto error = [](const std::filesystem::path& path, std::optional<bool> given) {
+        BacktestConfiguration configuration = test_configuration();
+        configuration.bar_magnifier = given;
+        TrialExecutor executor(std::make_shared<const StrategyPlugin>(path), test_dataset(),
+                               configuration);
+        return executor.execute({{"Length", "14"}}).error;
+    };
+    require(error(declaring_path, std::nullopt).empty(),
+            "without a setting, the script's declaration did not switch the magnifier on");
+    require(error(declaring_path, false) == off, "a given false did not switch it off");
+    require(error(silent_path, true).empty(), "a given true did not switch it on");
+    require(error(silent_path, std::nullopt) == off,
+            "the magnifier ran without a setting and without a declaration");
+}
+
 void test_trades_snapshot(const std::filesystem::path& plugin_path) {
     auto plugin = std::make_shared<const StrategyPlugin>(plugin_path);
     FakeCounters counters(plugin_path);
@@ -1876,6 +1900,7 @@ int main(int argc, char** argv) {
             refuse_fixture_path(argv[index]);
         test_dataset_loader();
         test_trial_executor(argv[1]);
+        test_bar_magnifier_setting(argv[1], argv[3]);
         test_trades_snapshot(argv[4]);
         test_return_blocks_snapshot(argv[1]);
         test_lot_grid_metadata(argv[1]);

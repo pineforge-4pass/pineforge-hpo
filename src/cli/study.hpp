@@ -164,7 +164,7 @@ struct Options {
     std::string pruner_name = "none";
     std::vector<double> pruner_rungs{0.25, 0.5};
     unsigned pruner_eta = 2;
-    bool bar_magnifier = false;
+    std::optional<bool> bar_magnifier;
     int magnifier_samples = 4;
     pf_magnifier_distribution_t magnifier_distribution = PF_MAGNIFIER_ENDPOINTS;
     Direction direction = Direction::kMaximize;

@@ -612,55 +612,72 @@ if selected <= open
     )
 
 
-def tick_table_parity(args, directory, chart, document):
+def one_trial(args, directory, document, name, pine, chart, input_tf):
+    """Prepare a study of one trial on a four-hour chart: its command and its strategy library."""
     from pineforge_hpo.cli import prepare_run
     from test_jailed_profile_e2e import checked_path
 
-    source = checked_path(directory / "tick-bands.pine")
-    source.write_text("""//@version=6
+    source = checked_path(directory / f"{name}.pine")
+    source.write_text(pine)
+    work = copy.deepcopy(document)
+    work["strategies"][0].update(
+        source=str(source),
+        search_space={"Entry bar": {"kind": "integer", "low": 0, "high": 0, "step": 1}},
+    )
+    work["datasets"][0].update(ohlcv=str(chart), input_tf=input_tf, script_tf="240")
+    work["objective"].update(expression="metrics.all.net_profit", constraints=[])
+    work["sampler"]["trials"] = 1
+    work["execution"]["workers"] = 1
+    spec = checked_path(directory / f"{name}.json")
+    spec.write_text(json.dumps(work))
+    command, artifact = prepare_run(
+        spec, checked_path(ROOT / "external/pineforge-engine"), checked_path(directory / "cache"),
+        native=args.native,
+    )
+    return command, checked_path(artifact["plugin"])
+
+
+def run_json(argv, result_path):
+    from test_jailed_profile_e2e import checked_path
+
+    process = subprocess.run(argv, capture_output=True, text=True)
+    checked_path(result_path).write_text(process.stdout)
+    require(process.returncode == 0,
+            f"{result_path}: expected exit 0, got {process.returncode}: {process.stderr}")
+    require(process.stdout.strip(), f"NOT COMPARED {result_path}: expected JSON, got no output")
+    return json.loads(process.stdout)
+
+
+def harness_report(args, directory, name, plugin, chart, input_tf, *settings):
+    """The engine's own report for the same strategy library and four-hour chart."""
+    from test_jailed_profile_e2e import checked_path
+
+    return run_json(
+        [sys.executable, __file__, "--oracle-probe", args.harness, checked_path(directory / name),
+         "--so", plugin, "--ohlcv", chart, "--input-tf", input_tf, "--script-tf", "240",
+         "--chart-tz", "UTC", *settings],
+        directory / f"{name}-report.json",
+    )
+
+
+def tick_table_parity(args, directory, chart, document):
+    from test_jailed_profile_e2e import checked_path
+
+    command, plugin = one_trial(args, directory, document, "tick-bands", """//@version=6
 strategy("Price bands", initial_capital=100000, default_qty_type=strategy.fixed, default_qty_value=1)
 start = input.int(0, "Entry bar")
 if bar_index == start
     strategy.entry("Long", strategy.long, limit=math.round_to_mintick(97.62))
 if strategy.position_size > 0
     strategy.exit("Exit", "Long", profit=24)
-""")
-    work = copy.deepcopy(document)
-    work["strategies"][0].update(
-        source=str(source),
-        search_space={"Entry bar": {"kind": "integer", "low": 0, "high": 0, "step": 1}},
-    )
-    work["datasets"][0].update(ohlcv=str(chart), input_tf="240", script_tf="240")
-    work["objective"].update(expression="metrics.all.net_profit", constraints=[])
-    work["sampler"]["trials"] = 1
-    work["execution"]["workers"] = 1
-    spec = checked_path(directory / "tick-bands.json")
-    spec.write_text(json.dumps(work))
-    command, artifact = prepare_run(
-        spec, checked_path(ROOT / "external/pineforge-engine"), checked_path(directory / "cache"),
-        native=args.native,
-    )
-    plugin = checked_path(artifact["plugin"])
+""", chart, "240")
     below, edge, above = 0.25, 100, 1
     table = f"{below} {edge} {above}"
-
-    def run_json(argv, result_path):
-        process = subprocess.run(argv, capture_output=True, text=True)
-        checked_path(result_path).write_text(process.stdout)
-        require(process.returncode == 0,
-                f"{result_path}: expected exit 0, got {process.returncode}: {process.stderr}")
-        require(process.stdout.strip(), f"NOT COMPARED {result_path}: expected JSON, got no output")
-        return json.loads(process.stdout)
 
     def reference(name, facts):
         symbol = checked_path(directory / f"{name}.json")
         symbol.write_text(json.dumps({"syminfo": facts}))
-        report = run_json(
-            [sys.executable, __file__, "--oracle-probe", args.harness, checked_path(directory / name),
-             "--so", plugin, "--ohlcv", chart, "--input-tf", "240", "--script-tf", "240",
-             "--chart-tz", "UTC", "--syminfo", symbol],
-            directory / f"{name}-report.json",
-        )
+        report = harness_report(args, directory, name, plugin, chart, "240", "--syminfo", symbol)
         trades = report["trades"]
         require(len(trades) == 1 and not trades[0]["open_at_end"],
                 f"NOT COMPARED {name}: expected one closed trade, got {trades}")
@@ -696,6 +713,46 @@ if strategy.position_size > 0
     require(prices(trades[0]) == prices(banded) and trial["objective"] == profit,
             f"FAIL T1 trade prices: {detail}")
     print(f"PASS T1 trade prices: {detail}", flush=True)
+
+
+def bar_magnifier_parity(args, directory, document):
+    """Without a setting, a trial and the engine's own report both follow the script."""
+    from test_jailed_profile_e2e import checked_path
+
+    quiet = [(100, 100.5, 99.5, 100)] * 8
+    # The low comes first. The four-hour bar alone says high first: its open is nearer to its high.
+    wide = [(100, 100, 96, 97), (97, 103, 97, 102)] + [(102, 102, 101, 101)] * 6
+    rows = ["timestamp,open,high,low,close,volume"]
+    for index, bar in enumerate(quiet + quiet + wide + quiet):
+        rows.append(",".join(map(str, (1704067200000 + index * 1800000, *bar, 100))))
+    chart = checked_path(directory / "declared-magnifier-30.csv")
+    chart.write_text("\n".join(rows) + "\n")
+    command, plugin = one_trial(args, directory, document, "declared-magnifier", """//@version=6
+strategy("Declared magnifier", use_bar_magnifier=true, initial_capital=100000, default_qty_type=strategy.fixed, default_qty_value=1)
+start = input.int(0, "Entry bar")
+if bar_index == start
+    strategy.entry("Long", strategy.long)
+if strategy.position_size > 0
+    strategy.exit("Exit", "Long", limit=102, stop=98)
+""", chart, "30")
+
+    for name, settings, profit in (
+        ("magnifier-on", ["--bar-magnifier", "true"], -2),
+        ("magnifier-off", ["--bar-magnifier", "false"], 2),
+        ("magnifier-as-declared", [], -2),
+    ):
+        report = harness_report(args, directory, name, plugin, chart, "30", *settings)
+        study = run_json([*command, *settings], directory / f"{name}-study.json")
+        require([trial["status"] for trial in study["trials"]] == ["ok"],
+                f"NOT COMPARED {name}: expected one good trial, got {study['trials']}")
+        trial = study["trials"][0]
+        ticks = "magnifier_sample_ticks_total"
+        engine = (report["metrics"]["all"]["net_profit"], report["diagnostics"][ticks])
+        hpo = (trial["objective"], trial["backtest"][ticks])
+        detail = f"net profit and magnifier ticks: HPO {hpo}, harness {engine}"
+        require(engine[0] == profit, f"NOT COMPARED {name}: expected {profit}: {detail}")
+        require(hpo == engine, f"FAIL {name}: {detail}")
+        print(f"PASS {name}: {detail}", flush=True)
 
 
 def main():
@@ -743,6 +800,7 @@ def main():
     tick_table_parity(args, directory, tick_chart, document)
     if args.tick_table_only:
         return
+    bar_magnifier_parity(args, directory, document)
     chart = write_csv(
         "btcusdt-240.csv",
         1440,

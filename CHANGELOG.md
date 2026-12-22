@@ -27,6 +27,9 @@
 - A selected window may start inside a chart bar, as in engine 2.0.0: that bar is left out and the
   window starts with the next one. With 1.16.0 such a start was refused (`boundary_unaligned`).
   The planner helper's load-time check is now `selected-plan-utc-six-hours/v2`.
+- Without `--bar-magnifier`, trials follow the script's `use_bar_magnifier`, as in engine 2.0.0;
+  before, the magnifier was off. A given `true` or `false` still decides. For C++ callers,
+  `BacktestConfiguration::bar_magnifier` is now a `std::optional<bool>`, and empty means not given.
 
 ## 1.16.0 (2026-12-10)
 

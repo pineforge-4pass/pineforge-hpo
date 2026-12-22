@@ -160,13 +160,14 @@ public:
     /// Invokes the plugin's full backtest entry point using immutable OHLCV input.
     ///
     /// The report remains caller-owned and must later be released with free_report().
+    /// An empty @p bar_magnifier follows the script's `use_bar_magnifier` declaration.
     /// @throws std::invalid_argument for invalid pointers/counts or embedded-NUL timeframes.
     void run_backtest_full(pf_strategy_t strategy,
                            const pf_bar_t* bars,
                            int bar_count,
                            const std::string& input_timeframe,
                            const std::string& script_timeframe,
-                           bool bar_magnifier,
+                           std::optional<bool> bar_magnifier,
                            int magnifier_samples,
                            pf_magnifier_distribution_t magnifier_distribution,
                            pf_report_t* report) const;
@@ -260,6 +261,7 @@ private:
                                        int,
                                        pf_magnifier_distribution_t,
                                        pf_report_t*);
+    using StrategyDeclarationFn = int (*)();
     using StrategyGetLastErrorFn = const char* (*)(pf_strategy_t);
     using StrategyLastRunStatusFn = int (*)(pf_strategy_t);
     using StrategyCreateCheckedFn = int (*)(const char*, pf_strategy_t*, char*, std::size_t);
@@ -298,6 +300,7 @@ private:
     StrategySetScratchTablesFn strategy_set_scratch_tables_v1_ = nullptr;
     StrategyRequireScratchArenaFn strategy_require_report_scratch_arena_v1_ = nullptr;
     RunBacktestFullFn run_backtest_full_ = nullptr;
+    StrategyDeclarationFn strategy_declares_bar_magnifier_ = nullptr;
     StrategyGetLastErrorFn strategy_get_last_error_ = nullptr;
     StrategyGetLastErrorFn strategy_get_last_error_code_ = nullptr;
     StrategyGetLastErrorFn strategy_get_last_error_args_ = nullptr;

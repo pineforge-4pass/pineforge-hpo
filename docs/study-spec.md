@@ -260,6 +260,10 @@ to change per study without retranspiling the Pine source.
 The engine validates the final string representation. Invalid values produce a
 trial error; they must not silently fall back to Pine defaults.
 
+A study file has no key for the bar magnifier: trials follow the script's
+`use_bar_magnifier`, as the engine's own reports do. Only the native command's
+`--bar-magnifier true|false` decides otherwise.
+
 ## Search dimensions
 
 ### Integer

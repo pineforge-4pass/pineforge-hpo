@@ -30,8 +30,8 @@ struct BacktestConfiguration {
     std::string script_timeframe;
     /// Optional chart timezone applied through the strategy plugin.
     std::string chart_timezone;
-    /// Enables PineForge bar-magnifier sampling.
-    bool bar_magnifier = false;
+    /// Switches PineForge bar-magnifier sampling; empty follows the script's `use_bar_magnifier`.
+    std::optional<bool> bar_magnifier;
     /// Positive number of magnifier samples per sub-bar.
     int magnifier_samples = 4;
     /// Distribution used to place magnifier samples.
