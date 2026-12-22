@@ -12,11 +12,17 @@ once against this source. Retain both source trees; do not advance engine/codege
 From the current source, with the baseline at `../baseline`:
 
 ```bash
-mkdir -p build/noreplay
+mkdir -p build/noreplay/math
+(
+  cd build/noreplay/math
+  gcc -std=gnu11 -O3 -c -fno-fast-math -ffp-contract=off -frounding-math -fno-builtin \
+    -fno-lto -include ../../../third_party/core_math/portable.h \
+    ../../../src/core/portable_math_canary.c ../../../third_party/core_math/*/*.c
+)
 for variant in before after; do
-  tree=.; define=
+  tree=.; define=; math='build/noreplay/math/*.o'
   if [ "$variant" = before ]; then
-    tree=../baseline; define=-DPFH_NOREPLAY_BASELINE
+    tree=../baseline; define=-DPFH_NOREPLAY_BASELINE; math=
   fi
   numeric_flags=$(printf '%s' "-std=c++17 -O3 -ffp-contract=off -pthread $define" |
     sha256sum | cut -d' ' -f1)
@@ -24,7 +30,7 @@ for variant in before after; do
     -DPFH_NUMERIC_BUILD_FLAGS_HASH=\"$numeric_flags\" -I"$tree/include" \
     benchmarks/noreplay/profile.cpp "$tree/src/core/types.cpp" \
     "$tree/src/core/search_space.cpp" "$tree/src/core/sampler.cpp" \
-    "$tree/src/core/tpe_sampler.cpp" -o "build/noreplay/profile-$variant"
+    "$tree/src/core/tpe_sampler.cpp" $math -o "build/noreplay/profile-$variant"
 done
 for phase in sequence prepare replay resume batch; do
   python3 benchmarks/noreplay/run_benchmark.py \
