@@ -29,7 +29,8 @@ enum class PlanStatus : std::int32_t {
 /// Owned request strings and fixed-width fields for the selected primary C planner.
 struct PlanRequest {
     /// Selected start T, in Unix milliseconds. It may lie inside a script bar: that bar is then
-    /// left out, and the window starts with the next one.
+    /// the last pre-roll bar (not run when no pre-roll is kept), and the window's bars start with
+    /// the next one.
     std::int64_t start_ms = 0;
     /// Exclusive selected end E, in Unix milliseconds.
     std::int64_t end_ms = 0;
@@ -120,7 +121,7 @@ public:
     const std::string& sha256() const noexcept { return sha256_; }
     /// Frozen behavior identifier; a later engine behavior change must bump this identifier.
     static constexpr const char* self_test_id() noexcept {
-        return "selected-plan-utc-six-hours/v2";
+        return "selected-plan-utc-six-hours/v3";
     }
 
 private:

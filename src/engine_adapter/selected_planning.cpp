@@ -156,9 +156,9 @@ void validate_plan(const PlanResult& plan, const DatasetView& bounded,
     // Engine selected_window_plan.hpp:96-109 gives the fields; the C contract at .h:67-68
     // carries their equalities. The assignments are in plan_rows (selected_window_plan.cpp).
     // Subtraction after a bound check cannot wrap, unlike summing untrusted counts.
-    // When T lies inside a chart period, the engine skips that whole period. Its rows stay in
-    // the retained tail between the pre-roll and the window, but no fed count includes them.
-    // How many there are is the calendar's answer; the run's own counts are compared with these.
+    // When T lies inside a chart period, the engine takes that period as the last pre-roll bar
+    // and counts each input row by its own time, so it leaves no retained row uncounted. The
+    // bounds below accept fewer counted rows, never more; the run's own counts are compared.
     require(raw.fed_input_bars <= raw.supplied_input_bars - raw.trim_index,
             "fed_input_bars", "exceeds supplied_input_bars - trim_index");
     require(raw.preroll_input_bars <= raw.fed_input_bars,
@@ -242,8 +242,8 @@ SelectedPlan plan_selected_window(const WindowPlanHelper& helper, const DatasetV
     validate_plan(plan, bounded, request);
     const auto& raw = plan.raw;
     // Validation proves trim_index <= bounded.size(), so the cast, the addition and the
-    // subtraction are bounded. The retained tail always runs to bounded's end: it still holds
-    // the rows of a period that T cuts, which the engine skips and the fed counts leave out.
+    // subtraction are bounded. The retained tail always runs to bounded's end. A period that T
+    // cuts is in it as the last pre-roll bar, or lies before trim_index when no pre-roll is kept.
     const auto trimmed_rows = static_cast<std::size_t>(raw.trim_index);
     const DatasetView retained(bounded.owner, bounded.begin + trimmed_rows,
                                bounded.size() - trimmed_rows);

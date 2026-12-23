@@ -12,7 +12,8 @@ namespace hpo {
 
 /// Already-planned retained primary counts; no planning is performed by SelectedEvaluation.
 ///
-/// Rows of a script bar that the selected start cuts are retained, but in none of these counts.
+/// Input rows count by their own time against the selected start. A script bar that the start
+/// cuts is the last pre-roll bar, so it is in the pre-roll script count when pre-roll is kept.
 struct SelectedExpectedCounts {
     /// Retained input rows the engine uses, including preroll.
     std::uint64_t fed_input_bars = 0;
@@ -52,8 +53,8 @@ class SelectedEvaluation final {
 public:
     /// Runs exactly once using already-planned bounds, retained rows and expected counts.
     ///
-    /// Hand over every retained row: @p count is expected.fed_input_bars, or larger by the rows
-    /// of a script bar that @p start_ms cuts. The engine skips those rows itself.
+    /// Hand over every retained row. The planner of engine 2.0.0 counts each of them, so
+    /// @p count is expected.fed_input_bars; a smaller expected count is accepted, never a larger.
     ///
     /// Settings use the ordinary trial setter sequence. The optional manifest version is checked
     /// against embedded metadata before handle creation. Capture flags are forced on; optional

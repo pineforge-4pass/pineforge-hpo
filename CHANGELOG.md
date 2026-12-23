@@ -64,9 +64,11 @@
   Before, after a change of the return-statistics or Sobol sources alone, results named the build
   before it until the next build.
 - The `transpile` extra allows codegen 2.x.
-- A selected window may start inside a chart bar, as in engine 2.0.0: that bar is left out and the
-  window starts with the next one. With 1.16.0 such a start was refused (`boundary_unaligned`).
-  The planner helper's load-time check is now `selected-plan-utc-six-hours/v2`.
+- A selected window may start inside a chart bar, as in engine 2.0.0: that bar is the last
+  pre-roll bar (with a pre-roll of 0 it is not run) and the window's chart bars start with the
+  next one; each input row that is run counts by its own time. With 1.16.0 such a start was
+  refused (`boundary_unaligned`). The planner helper's load-time check is now
+  `selected-plan-utc-six-hours/v3`.
 - Without `--bar-magnifier`, trials follow the script's `use_bar_magnifier`, as in engine 2.0.0;
   before, the magnifier was off. A given `true` or `false` still decides. For C++ callers,
   `BacktestConfiguration::bar_magnifier` is now a `std::optional<bool>`, and empty means not given.

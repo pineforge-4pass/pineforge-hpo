@@ -821,8 +821,8 @@ void test_request_validation(const char* path) {
     (void)run_request(valid);
     require_cleanup(fixture);
 
-    // A start inside a chart bar: all six rows are handed over, the engine skips one of them,
-    // and neither the plan nor the engine's own counts include it.
+    // Fewer counted rows than handed over are accepted: all six rows go to the engine, it skips
+    // one, and neither the plan nor the engine's own counts include it.
     auto cut = valid;
     cut.expected = {5, 3, 1, 1, 4, 2};
     fixture.reset("skips_one_row");

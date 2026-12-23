@@ -30,7 +30,7 @@ and the actual snapshot path for runtime provenance.
 
 The helper binds the public exports `pf_selected_plan_version` and
 `pf_plan_selected_primary_v1`. It requires planner version 1 and executes the
-frozen `selected-plan-utc-six-hours/v2` self-test once before returning. It plans the same six
+frozen `selected-plan-utc-six-hours/v3` self-test once before returning. It plans the same six
 hours twice: from a start on a whole hour, with the engine v1.7.0 fixture's values, and from a
 start one minute later, with those of engine v2.0.0's planner test. Every expected field is a
 literal; the loader does not obtain expected values from the helper or a manifest. A later
@@ -91,9 +91,11 @@ the helper unchanged; no boundary is snapped. An empty cut is passed to the plan
 a possibly null pointer with zero count. An invalid F/E relationship also reaches request
 admission without unsigned range underflow.
 
-E and F must be nominal script opens. T may lie inside a script bar: since engine 2.0.0 the
-planner leaves that bar out, with all its rows before and after T, and the window starts with
-the next one. T itself is not moved. The planners of engines up to 1.16.0 refused such a start.
+E and F must be nominal script opens. T may lie inside a script bar: since engine 2.0.0 that
+bar is the last pre-roll bar and the window's script bars start with the next one, while each
+input row counts by its own time, before T as pre-roll and from T on as window. With a pre-roll
+of 0 the cut bar is not run at all: the tail starts with the next one. T itself is not moved.
+The planners of engines up to 1.16.0 refused such a start.
 
 Binary search relies on Dataset's existing strict timestamp ordering: the
 `Dataset(std::vector<pf_bar_t>)` constructor checks it, CSV loading uses that constructor, and
@@ -134,9 +136,9 @@ assumed.
 | `window_script_bars` | `window_script_bars` |
 
 `retained` is exactly the tail beginning at `trim_index` of the bounded cut, so it holds
-`supplied_input_bars - trim_index` rows. `fed_input_bars` is the same number, or smaller by the
-rows of a script bar that T cuts: these stay in the tail between the pre-roll and the window,
-the engine skips them, and no fed count includes them. Always hand over the whole tail. Its
+`supplied_input_bars - trim_index` rows. The planner of engine 2.0.0 counts every one of them
+in `fed_input_bars`, also the rows of a script bar that T cuts; the validation accepts a smaller
+count, never a larger one. Always hand over the whole tail. Its
 pointer is the bounded pointer plus that offset (preserving a possibly null empty-owner pointer
 at offset zero). Bars are never copied or repacked, and the view retains the original owner.
 Index additions are bounded by DatasetView's constructor checks, and count identities use

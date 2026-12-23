@@ -99,8 +99,8 @@ void validate_request(const pf_bar_t* bars, std::size_t count, std::int64_t star
         invariant("invalid retained input pointer/count");
     if (start_ms >= end_ms || start_ms < -json_safe || end_ms > json_safe)
         invariant("invalid planned selected bounds");
-    // The retained rows may hold a chart period that start_ms cuts. The engine skips its rows,
-    // so the planned counts can be smaller than the number of rows handed over, never larger.
+    // The planned counts can be smaller than the number of rows handed over, never larger. The
+    // planner of engine 2.0.0 counts every retained row; the run's own counts are compared later.
     if (expected.fed_input_bars == 0 || expected.fed_input_bars > count ||
         expected.preroll_input_bars > expected.fed_input_bars ||
         expected.window_input_bars != expected.fed_input_bars - expected.preroll_input_bars ||

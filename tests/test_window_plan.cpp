@@ -240,9 +240,29 @@ pf_selected_plan_result_v1 golden() {
 }
 
 pf_selected_plan_result_v1 cut_hour_plan() {
-    // T=03:01 lies inside the hour from 03:00, so that hour is neither pre-roll nor window: its
-    // sixty rows are supplied but not fed. Hours 01 and 02 are the pre-roll and the window starts
-    // at 04:00. Independent literals from engine tests/test_selected_primary_plan.cpp:738-751.
+    // T=03:01 lies inside the hour from 03:00, so that hour is the last pre-roll bar: hours 02 and
+    // 03 are the pre-roll and the window's bars start at 04:00. An input row counts by its own
+    // time, 61 before T and 179 from T on. Independent literals from engine
+    // tests/test_selected_primary_plan.cpp:793-816.
+    auto result = golden();
+    result.available_script_bars = 4;
+    result.trimmed_script_bars = 2;
+    result.trim_index = 120;
+    result.fed_input_bars = 240;
+    result.fed_script_bars = 4;
+    result.preroll_input_bars = 61;
+    result.window_input_bars = 179;
+    result.window_script_bars = 2;
+    result.trim_start_ms = 1704074400000LL;
+    result.preroll_first_bar_ms = 1704074400000LL;
+    result.preroll_last_bar_ms = 1704078000000LL;
+    result.fed_first_data_ms = 1704074400000LL;
+    result.window_first_data_ms = 1704078060000LL;
+    return result;
+}
+
+pf_selected_plan_result_v1 skipped_hour_plan() {
+    // What a planner answers that leaves the cut hour out of the pre-roll and of the window.
     auto result = golden();
     result.supplied_script_bars = 5;
     result.fed_input_bars = 240;
@@ -321,6 +341,12 @@ int older_planner(const pf_selected_plan_request_v1* descriptor, const pf_bar_t*
     return 0;
 }
 
+int skipping_planner(const pf_selected_plan_request_v1* descriptor, const pf_bar_t*,
+                     std::uint64_t, pf_selected_plan_result_v1* out) {
+    *out = descriptor->start_ms == 1704078060000LL ? skipped_hour_plan() : golden();
+    return 0;
+}
+
 void unit_rows() {
     row("unit-self-test-asks-for-a-start-inside-an-hour", [] {
         // False pass: only the whole-hour start is checked, so a helper of an older engine loads
@@ -328,7 +354,11 @@ void unit_rows() {
         Access::self_test(Access::unit_bridge(current_planner));
         expect_reason("window_plan_self_test",
                       [] { Access::self_test(Access::unit_bridge(older_planner)); },
-                      "selected-plan-utc-six-hours/v2 differs");
+                      "selected-plan-utc-six-hours/v3 differs");
+        // A planner that takes such a start but leaves the cut bar out is refused too.
+        expect_reason("window_plan_self_test",
+                      [] { Access::self_test(Access::unit_bridge(skipping_planner)); },
+                      "selected-plan-utc-six-hours/v3 differs");
     });
     row("unit-no-copy-and-request-descriptors", [] {
         // Unit seam only: no library, version compatibility or self-test claim.
@@ -514,7 +544,7 @@ void real_vectors(const pfh::WindowPlanHelper& helper) {
     const auto input = bars();
     row("real-golden-and-snapshot-symbol-origin", [&] {
         require(helper.version() == 1, "real helper version differs");
-        require(std::string(helper.self_test_id()) == "selected-plan-utc-six-hours/v2",
+        require(std::string(helper.self_test_id()) == "selected-plan-utc-six-hours/v3",
                 "self-test ID differs");
         require(helper.snapshot_path().is_absolute() &&
                     helper.snapshot_path() != helper.source_path(),

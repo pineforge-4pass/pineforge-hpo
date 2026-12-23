@@ -182,7 +182,7 @@ is `window_plan_load`.
 | `window_plan_missing_pf_selected_plan_version` | The loaded library lacks the `pf_selected_plan_version` export. |
 | `window_plan_missing_pf_plan_selected_primary_v1` | The loaded library lacks the `pf_plan_selected_primary_v1` export. |
 | `window_plan_version` | The helper does not report bridge version 1. |
-| `window_plan_self_test` | The load-time golden self-test (`selected-plan-utc-six-hours/v2`) failed. |
+| `window_plan_self_test` | The load-time golden self-test (`selected-plan-utc-six-hours/v3`) failed. |
 
 The selected-window plugin binding (`StrategyPlugin::require_selected_window` and
 `SelectedEvaluation`, see `docs/native-walkforward.md`) adds these reasons; the setter
