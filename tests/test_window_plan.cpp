@@ -545,9 +545,21 @@ void real_vectors(const pfh::WindowPlanHelper& helper) {
                      cut_hour_plan());
     });
     row("real-boundary-E-F-plus-one-minute", [&] {
+        // A bound inside a bar is taken, and the answer names the openings around it. No row lies
+        // at or after the old end, so a later end changes no count.
+        const auto inside = [](std::int32_t bound, std::int64_t value, std::int64_t previous,
+                               std::int64_t next) {
+            auto result = golden();
+            result.bound = bound;
+            result.value_ms = value;
+            result.previous_boundary_ms = previous;
+            result.next_boundary_ms = next;
+            return result;
+        };
+        // A row below F is refused as such, with F and E around it.
         const std::array<pf_selected_plan_result_v1, 2> expected{{
-            refusal(3, "end_ms", 1, 1704088860000LL, 1704088800000LL, 1704092400000LL),
-            refusal(3, "fed_start_ms", 2, 1704067260000LL, 1704067200000LL, 1704070800000LL)}};
+            inside(1, 1704088860000LL, 1704088800000LL, 1704092400000LL),
+            refusal(4, "rows", 2, 1704067200000LL, 1704067260000LL, 1704088800000LL)}};
         for (unsigned boundary = 0; boundary < 2; ++boundary) {
             auto changed = request();
             if (boundary == 0) changed.end_ms += 60000;

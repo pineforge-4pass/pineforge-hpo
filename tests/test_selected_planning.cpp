@@ -966,24 +966,49 @@ void real_rows(const pfh::WindowPlanHelper& helper) {
                 "planning modified the shared OHLCV tape");
     });
     row("real-boundary-E-unaligned", [&] {
-        // E=44 lies between opens 40 and 45; false pass: truncate/snap E to admit the request.
+        // E=44 lies between opens 40 and 45. The planner takes it and names both openings. The
+        // cut ends before E, so the bar from 40 holds four rows, is not sealed and is not run.
+        // False pass: truncate or snap E to an opening.
         auto wanted = request();
         wanted.end_ms = minute(44);
-        expect_refusal("boundary_unaligned", "end_ms",
-                       {"value_ms=" + std::to_string(minute(44)), "bound=1 (E)",
-                        "previous_boundary_ms=" + std::to_string(minute(40)),
-                        "next_boundary_ms=" + std::to_string(minute(45))},
-                       [&] { (void)pfh::plan_selected_window(helper, tape, wanted); });
+        const auto plan = pfh::plan_selected_window(helper, tape, wanted);
+        auto expected = first_plan();
+        expected.bound = 1;
+        expected.value_ms = minute(44);
+        expected.previous_boundary_ms = minute(40);
+        expected.next_boundary_ms = minute(45);
+        expected.supplied_input_bars = 34;
+        expected.supplied_script_bars = 6;
+        expected.fed_input_bars = 24;
+        expected.fed_script_bars = 4;
+        expected.window_input_bars = 14;
+        expected.window_script_bars = 2;
+        expected.supplied_last_data_ms = minute(43);
+        expected.fed_last_data_ms = minute(43);
+        expected.window_last_data_ms = minute(43);
+        compare_raw(plan.plan.raw, expected);
+        compare_counts(plan.expected, {24, 4, 10, 2, 14, 2});
+        require(plan.retained.begin == 20 && plan.retained.size() == 24, "the cut passed E");
+        lane3_equalities(plan);
     });
     row("real-boundary-F-unaligned", [&] {
-        // F=11 lies between opens 10 and 15; false pass: snap F to the first supplied group.
+        // F=11 lies between opens 10 and 15. The planner takes it and names both openings. The
+        // bar from 10 has four rows from F on and still counts as one before T. False pass: snap F.
         auto wanted = request();
         wanted.fed_start_ms = minute(11);
-        expect_refusal("boundary_unaligned", "fed_start_ms",
-                       {"value_ms=" + std::to_string(minute(11)), "bound=2 (F)",
-                        "previous_boundary_ms=" + std::to_string(minute(10)),
-                        "next_boundary_ms=" + std::to_string(minute(15))},
-                       [&] { (void)pfh::plan_selected_window(helper, tape, wanted); });
+        const auto plan = pfh::plan_selected_window(helper, tape, wanted);
+        auto expected = first_plan();
+        expected.bound = 2;
+        expected.value_ms = minute(11);
+        expected.previous_boundary_ms = minute(10);
+        expected.next_boundary_ms = minute(15);
+        expected.supplied_input_bars = 34;
+        expected.trim_index = 9;
+        expected.supplied_first_data_ms = minute(11);
+        compare_raw(plan.plan.raw, expected);
+        compare_counts(plan.expected, {25, 5, 10, 2, 15, 3});
+        require(plan.retained.begin == 20 && plan.retained.size() == 25, "the pre-roll moved");
+        lane3_equalities(plan);
     });
     row("real-request-end-before-start", [&] {
         // E=29 < T=30 is rejected at request admission. False pass: adjust E or classify it
