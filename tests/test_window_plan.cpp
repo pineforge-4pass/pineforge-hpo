@@ -631,11 +631,22 @@ void real_vectors(const pfh::WindowPlanHelper& helper) {
     });
     row("real-request-refusals-and-unsigned-negative-N", [&] {
         auto changed = request();
-        // N is uint32_t in BOTH engine request declarations. The C representation of -1 is
-        // 4294967295, which is refused as a planner request, not as a bridge header failure.
+        // N is uint32_t in BOTH engine request declarations, and engine 2.0.0 sets no lower limit:
+        // the C representation of -1, 4294967295, keeps every bar before T and reports the
+        // shortfall. Engine 1.16.0 refused more than 5000.
         changed.preroll_bars = static_cast<std::uint32_t>(-1);
-        expect_exact(helper.plan_selected_primary(input.data(), input.size(), changed),
-                     refusal(1, "preroll_bars", -1, 4294967295LL));
+        auto every = golden();
+        every.used_script_bars = 3;
+        every.trimmed_script_bars = 0;
+        every.trim_index = 0;
+        every.fed_input_bars = 360;
+        every.fed_script_bars = 6;
+        every.preroll_input_bars = 180;
+        every.trim_start_ms = 1704067200000LL;
+        every.preroll_first_bar_ms = 1704067200000LL;
+        every.fed_first_data_ms = 1704067200000LL;
+        every.shortfall = 1;
+        expect_exact(helper.plan_selected_primary(input.data(), input.size(), changed), every);
         changed = request();
         changed.start_ms = changed.end_ms;
         expect_exact(helper.plan_selected_primary(input.data(), input.size(), changed),
