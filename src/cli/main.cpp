@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <climits>
 #include <cmath>
@@ -962,6 +963,64 @@ std::shared_ptr<const pfh::PriceTickTable> parse_variable_tick_size(const pfh::d
     return std::make_shared<const pfh::PriceTickTable>(std::move(thresholds), std::move(ticks));
 }
 
+// `syminfo.currency_rates`, as the engine's own report reads it: a list of
+// {"from": "EUR", "to": "JPY", "times": [unix ms, ...], "rates": [number, ...]} with one rate for
+// each time. Absent and null give nothing.
+std::vector<pfh::CurrencyRateSeries> parse_currency_rates(const pfh::detail::Json* raw) {
+    using Kind = pfh::detail::Json::Kind;
+    std::vector<pfh::CurrencyRateSeries> result;
+    if (!raw || raw->kind == Kind::Null)
+        return result;
+    const auto invalid = [] {
+        return pfh::TypedHpoError<std::invalid_argument>(
+            "hpo_study_spec_invalid", {{"reason", "study"}},
+            "syminfo.currency_rates must be a list of pairs, each {\"from\": \"EUR\", \"to\": "
+            "\"JPY\", \"times\": [unix ms, ...], \"rates\": [number, ...]} with one rate for each "
+            "time");
+    };
+    const auto code = [&](const pfh::detail::Json& pair, const char* side) {
+        const auto* value = pair.find(side);
+        if (!value || value->kind != Kind::String || value->value.find('\0') != std::string::npos)
+            throw invalid();
+        return value->value;
+    };
+    const auto list = [&](const pfh::detail::Json& pair, const char* name) -> const auto& {
+        const auto* value = pair.find(name);
+        if (!value || value->kind != Kind::Array)
+            throw invalid();
+        return value->items;
+    };
+    if (raw->kind != Kind::Array)
+        throw invalid();
+    for (const auto& row : raw->items) {
+        if (row.kind != Kind::Object)
+            throw invalid();
+        pfh::CurrencyRateSeries pair{code(row, "from"), code(row, "to"), {}, {}};
+        const auto& times = list(row, "times");
+        const auto& rates = list(row, "rates");
+        if (times.size() != rates.size())
+            throw invalid();
+        for (const auto& time : times) {
+            std::int64_t ms = 0;
+            const char* end = time.value.data() + time.value.size();
+            const auto [stop, error] = std::from_chars(time.value.data(), end, ms);
+            // A fraction or an exponent stops the reading before the end.
+            if (time.kind != Kind::Number || error != std::errc{} || stop != end)
+                throw invalid();
+            pair.times.push_back(ms);
+        }
+        for (const auto& rate : rates) {
+            try {
+                pair.rates.push_back(rate.real());
+            } catch (const std::exception&) {
+                throw invalid();
+            }
+        }
+        result.push_back(std::move(pair));
+    }
+    return result;
+}
+
 // The engine's session calendar file (schema `pineforge-symbol-calendar/v1`): a non-empty
 // `sessions` list of [open_ms, close_ms] pairs in epoch milliseconds, one per trading day, each
 // closing after it opens and opening no earlier than the previous day closes. Its other
@@ -1152,6 +1211,7 @@ pfh::SymbolInfo read_symbol_info(const std::filesystem::path& file, bool calenda
     info.timezone = text("timezone");
     info.session = text("session");
     info.variable_tick_size = parse_variable_tick_size(symbol.find("variable_tick_size"));
+    info.currency_rates = parse_currency_rates(symbol.find("currency_rates"));
     // The members below, and their order, are the ones that the engine's own report reads: a trial
     // and the report of its settings trade the same market.
     const auto add_string = [&](const std::string& name, const std::string& value) {

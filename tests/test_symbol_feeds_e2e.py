@@ -834,6 +834,41 @@ if strategy.position_size > 0
     require(not failures, f"FAIL market members: {failures}")
 
 
+def currency_parity(args, directory, document):
+    """A trial converts between currencies at the rates that its report converts at."""
+    from test_jailed_profile_e2e import checked_path
+
+    # The chart of the market members above: the open of bar i is 37 + i.
+    chart = checked_path(directory / "market-30.csv")
+    command, plugin = one_trial(args, directory, document, "currency-rates", """//@version=6
+strategy("Currency rates", initial_capital=1000000, currency=currency.JPY, default_qty_type=strategy.fixed, default_qty_value=10)
+start = input.int(0, "Entry bar")
+if bar_index == start + 1
+    strategy.entry("Long", strategy.long)
+if bar_index == start + 4
+    strategy.close("Long")
+""", chart, "30", "30")
+    # Ten shares of a stock in euros, bought at 39 and sold at 42, each euro worth 160 yen.
+    symbol = checked_path(directory / "currency-syminfo.json")
+    symbol.write_text(json.dumps({"syminfo": {
+        "mintick": 0.01, "_pineforge_runner_syminfo": {"strings": {"currency": "EUR"}},
+        "currency_rates": [{"from": "EUR", "to": "JPY", "times": [1893456000000],
+                            "rates": [160]}],
+    }}))
+    report = harness_report(args, directory, "currency-rates", plugin, chart, "30",
+                            "--syminfo", str(symbol), script_tf="30")
+    engine = (len(report["trades"]), report["metrics"]["all"]["net_profit"])
+    require(engine[0] == 1 and abs(engine[1] - 4800) < 1e-6,
+            f"NOT COMPARED currency rates: expected one trade of 4800 yen, got {report['trades']}")
+    study = run_json([*command, "--syminfo", str(symbol)], directory / "currency-study.json")
+    require([trial["status"] for trial in study["trials"]] == ["ok"],
+            f"NOT COMPARED currency rates: expected one good trial, got {study['trials']}")
+    trial = study["trials"][0]
+    hpo = (trial["total_trades"], trial["objective"])
+    require(hpo == engine, f"FAIL currency rates: HPO {hpo}, harness {engine}")
+    print(f"PASS currency rates: trades and net profit {hpo}", flush=True)
+
+
 def run_settings_parity(args, directory, document):
     """A trade start, finer bars of the chart's symbol and a chart without volumes."""
     from test_jailed_profile_e2e import checked_path
@@ -990,6 +1025,7 @@ def main():
         return
     bar_magnifier_parity(args, directory, document)
     market_parity(args, directory, document)
+    currency_parity(args, directory, document)
     monthly_parity(args, directory, document)
     run_settings_parity(args, directory, document)
     chart = write_csv(

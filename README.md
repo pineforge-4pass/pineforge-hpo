@@ -203,7 +203,8 @@ The chart symbol's object may hold its order and price steps (`qty_step`,
 `mincontract`, `mintick`, `pointvalue`, `variable_tick_size`), its trading hours
 (`timezone`, `session`, `session_kind`, `regular_hours`, `extended_hours`,
 `session_corrections`, `session_holidays`), its names (`country`, `tickerid`,
-`pro_name`), `series_origin_ms`, and further members in `syminfo_metadata` and
+`pro_name`), `series_origin_ms`, rates between currencies (`currency_rates`), and
+further members in `syminfo_metadata` and
 `_pineforge_runner_syminfo`. [API](docs/api.md) gives the form of each. Omitted
 members change nothing, and other catalog fields are ignored. Symbol timezone is
 distinct from chart timezone.

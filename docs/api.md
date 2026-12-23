@@ -164,6 +164,7 @@ must pass a larger `--wall-grace-seconds`.
 | `timezone`, `session` | Text or `null` | The exchange timezone, distinct from the chart timezone, and its trading hours. |
 | `session_corrections` | List of `[yyyymmdd, hours]` pairs | Days with other trading hours, such as an early close. |
 | `session_holidays` | List of `yyyymmdd` numbers | Days without trading. |
+| `currency_rates` | List of `{"from": "EUR", "to": "JPY", "times": [...], "rates": [...]}`, or `null` | Rates between two currencies: what one unit of `from` is worth in `to` from each time (epoch milliseconds) on, one rate for each time. Applied through `strategy_set_currency_rate_series`; the engine checks the codes, the times and the rates. |
 | `variable_tick_size` | Text or `null` | TradingView's price-banded tick table. |
 
 Absent members, `null` where the table allows it, and empty texts (except `session_kind`)
@@ -173,9 +174,9 @@ change nothing. In the object that is read, a value of another form fails initia
 setter that a member needs keeps working while no such member is declared; for the lot
 sizes, `series_origin_ms` and `syminfo_metadata` it is `strategy_set_syminfo_metadata`. With
 such a member, or when the engine refuses `session_kind`, `regular_hours`, `extended_hours`,
-a day of the two lists or the tick table, each trial fails with a `trial_error` that names
-the member, and the run exits 2 because no trial is feasible. Another text that the
-strategy doesn't keep changes nothing.
+a day of the two lists, a pair of `currency_rates` or the tick table, each trial fails with a
+`trial_error` that names the member, and the run exits 2 because no trial is feasible.
+Another text that the strategy doesn't keep changes nothing.
 
 Optional `series_origin_ms` declares the epoch milliseconds of the first bar of the
 TradingView reference series, enabling its range-start EMA warm-up and starting

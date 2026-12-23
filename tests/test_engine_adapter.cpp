@@ -285,6 +285,23 @@ PF_API int strategy_set_syminfo_tick_table(pf_strategy_t strategy, const double*
     return state->inputs.count("RefuseTickTable") ? 7 : 0;
 }
 
+PF_API int strategy_set_currency_rate_series(pf_strategy_t strategy, const char* from,
+                                             const char* to, const int64_t* times,
+                                             const double* rates, int64_t count) {
+    if (!strategy || !from || !to || count < 0 || (count > 0 && (!times || !rates)))
+        return -1;
+    auto* state = fake(strategy);
+    state->syminfo_order_error |= state->syminfo_stage > 7;
+    state->syminfo_stage = 7;
+    std::ostringstream call;
+    call.precision(17);
+    call << "rates " << from << ' ' << to << ' ';
+    for (int64_t i = 0; i < count; ++i)
+        call << times[i] << '=' << rates[i] << ' ';
+    state->syminfo_calls += call.str();
+    return std::strcmp(from, to) == 0 ? -1 : 0;
+}
+
 PF_API int strategy_set_symbol_facts(pf_strategy_t strategy, const char* key,
                                      const char* field, const char* value) {
     record_scratch("facts");
@@ -1614,6 +1631,8 @@ void test_missing_metadata_symbol(const std::filesystem::path& plugin_path) {
          "syminfo.session_corrections needs strategy_add_syminfo_session_correction"},
         {[](Info& wanted) { wanted.session_holidays = {20291225}; },
          "syminfo.session_holidays needs strategy_add_syminfo_session_holiday"},
+        {[](Info& wanted) { wanted.currency_rates = {{"EUR", "JPY", {1}, {160.25}}}; },
+         "syminfo.currency_rates needs strategy_set_currency_rate_series"},
     };
     for (const auto& member : members) {
         Info wanted;
@@ -1768,6 +1787,8 @@ void test_symbol_members(const std::filesystem::path& plugin_path) {
     info.session = "24x7";
     info.session_corrections = {{20291224, "0930-1300"}};
     info.session_holidays = {20291225, 20300101};
+    info.currency_rates = {{"EUR", "JPY", {1700000000000, 1700086400000}, {160.25, 161.0}},
+                           {"GBP", "USD", {}, {}}};
     info.variable_tick_size = std::make_shared<const pineforge::hpo::PriceTickTable>(
         std::vector<double>{10.0}, std::vector<double>{0.25, 2.0});
     TrialExecutor executor(plugin, test_dataset(), lot_grid_configuration(info));
@@ -1778,6 +1799,7 @@ void test_symbol_members(const std::filesystem::path& plugin_path) {
           "symbol_calendar_close:0 country=US session_kind=regular unknown=x country=TW "
           "employees mincontract mintick pointvalue timezone session "
           "correction 20291224 0930-1300 holiday 20291225 holiday 20300101 "
+          "rates EUR JPY 1700000000000=160.25 1700086400000=161 rates GBP USD "
           "tick_table 0.25 10 2"}});
     require(trial.succeeded(), "symbol members were not applied as given: " + trial.error);
 
@@ -1808,6 +1830,18 @@ void test_symbol_members(const std::filesystem::path& plugin_path) {
     require_throws_containing([&] { (void)run(closed); },
                               "the engine refused syminfo.session_holidays date 19000230",
                               "a refused holiday was ignored");
+    SymbolInfo same_codes;
+    same_codes.currency_rates = {{"EUR", "EUR", {1}, {1.0}}};
+    require_throws_containing([&] { (void)run(same_codes); },
+                              "the engine refused syminfo.currency_rates from EUR to EUR",
+                              "a refused pair of currencies was ignored");
+    SymbolInfo uneven;
+    uneven.currency_rates = {{"EUR", "JPY", {1, 2}, {160.25}}};
+    require_throws_containing([&] { (void)run(uneven); }, "one rate for each time",
+                              "a pair without a rate for each time was accepted");
+    SymbolInfo code;
+    code.currency_rates = {{std::string("E\0R", 3), "JPY", {1}, {160.25}}};
+    require_throws_containing([&] { (void)run(code); }, "NUL", "a code with NUL was accepted");
     SymbolInfo broken;
     broken.strings = {{"country", std::string("U\0S", 3)}};
     require_throws_containing([&] { (void)run(broken); }, "NUL", "a text with NUL was accepted");

@@ -53,6 +53,14 @@ struct PriceTickTable final {
     const std::vector<double> ticks;
 };
 
+/// Rates between two currencies: what one unit of `from` is worth in `to`, from each time on.
+struct CurrencyRateSeries {
+    std::string from;                 ///< Currency code, such as `EUR`.
+    std::string to;                   ///< Currency code, such as `JPY`.
+    std::vector<std::int64_t> times;  ///< Epoch milliseconds, oldest first.
+    std::vector<double> rates;        ///< One rate for each time.
+};
+
 /// Optional instrument metadata applied after trial inputs and runtime overrides.
 struct SymbolInfo {
     /// Positive instrument price tick size.
@@ -95,6 +103,10 @@ struct SymbolInfo {
     std::vector<std::pair<std::int32_t, std::string>> session_corrections = {};
     /// Local days without trading, each written YYYYMMDD.
     std::vector<std::int32_t> session_holidays = {};
+    /// Rates between currencies (`syminfo.currency_rates`), each pair handed to
+    /// `strategy_set_currency_rate_series` in this order, so a later entry replaces an earlier
+    /// one of the same two currencies. The engine checks the codes, the times and the rates.
+    std::vector<CurrencyRateSeries> currency_rates = {};
 };
 
 /// @brief RAII wrapper around one compiled PineForge strategy plugin.
@@ -280,6 +292,8 @@ private:
     using StrategySetSymbolMemberFn = int (*)(pf_strategy_t, const char*, const char*);
     using StrategyAddSessionCorrectionFn = int (*)(pf_strategy_t, std::int32_t, const char*);
     using StrategyAddSessionHolidayFn = int (*)(pf_strategy_t, std::int32_t);
+    using StrategySetCurrencyRatesFn = int (*)(pf_strategy_t, const char*, const char*,
+                                               const std::int64_t*, const double*, std::int64_t);
     using StrategySetTickTableFn = int (*)(pf_strategy_t, const double*, const double*, int);
     using StrategySetSymbolFactsFn = int (*)(pf_strategy_t, const char*, const char*, const char*);
     using StrategySetSymbolFeedFn = int (*)(pf_strategy_t, const char*, const char*,
@@ -342,6 +356,7 @@ private:
     StrategySetSymbolMemberFn strategy_set_syminfo_string_ = nullptr;
     StrategyAddSessionCorrectionFn strategy_add_syminfo_session_correction_ = nullptr;
     StrategyAddSessionHolidayFn strategy_add_syminfo_session_holiday_ = nullptr;
+    StrategySetCurrencyRatesFn strategy_set_currency_rate_series_ = nullptr;
     StrategySetTickTableFn strategy_set_syminfo_tick_table_ = nullptr;
     StrategySetSymbolFactsFn strategy_set_symbol_facts_ = nullptr;
     StrategySetSymbolFeedFn strategy_set_symbol_feed_ = nullptr;

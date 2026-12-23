@@ -232,6 +232,8 @@ StrategyPlugin::StrategyPlugin(std::filesystem::path path) : path_(std::move(pat
                 library_handle_, "strategy_add_syminfo_session_correction");
         strategy_add_syminfo_session_holiday_ = load_optional_symbol<StrategyAddSessionHolidayFn>(
             library_handle_, "strategy_add_syminfo_session_holiday");
+        strategy_set_currency_rate_series_ = load_optional_symbol<StrategySetCurrencyRatesFn>(
+            library_handle_, "strategy_set_currency_rate_series");
         strategy_set_syminfo_tick_table_ = load_optional_symbol<StrategySetTickTableFn>(
             library_handle_, "strategy_set_syminfo_tick_table");
         strategy_set_symbol_facts_ = load_optional_symbol<StrategySetSymbolFactsFn>(
@@ -322,6 +324,7 @@ StrategyPlugin::StrategyPlugin(StrategyPlugin&& other) noexcept
       strategy_set_syminfo_string_(other.strategy_set_syminfo_string_),
       strategy_add_syminfo_session_correction_(other.strategy_add_syminfo_session_correction_),
       strategy_add_syminfo_session_holiday_(other.strategy_add_syminfo_session_holiday_),
+      strategy_set_currency_rate_series_(other.strategy_set_currency_rate_series_),
       strategy_set_syminfo_tick_table_(other.strategy_set_syminfo_tick_table_),
       strategy_set_symbol_facts_(other.strategy_set_symbol_facts_),
       strategy_set_symbol_feed_(other.strategy_set_symbol_feed_),
@@ -365,6 +368,7 @@ StrategyPlugin::StrategyPlugin(StrategyPlugin&& other) noexcept
     other.strategy_set_syminfo_string_ = nullptr;
     other.strategy_add_syminfo_session_correction_ = nullptr;
     other.strategy_add_syminfo_session_holiday_ = nullptr;
+    other.strategy_set_currency_rate_series_ = nullptr;
     other.strategy_set_syminfo_tick_table_ = nullptr;
     other.strategy_set_symbol_facts_ = nullptr;
     other.strategy_set_symbol_feed_ = nullptr;
@@ -416,6 +420,7 @@ StrategyPlugin& StrategyPlugin::operator=(StrategyPlugin&& other) noexcept {
     strategy_set_syminfo_string_ = other.strategy_set_syminfo_string_;
     strategy_add_syminfo_session_correction_ = other.strategy_add_syminfo_session_correction_;
     strategy_add_syminfo_session_holiday_ = other.strategy_add_syminfo_session_holiday_;
+    strategy_set_currency_rate_series_ = other.strategy_set_currency_rate_series_;
     strategy_set_syminfo_tick_table_ = other.strategy_set_syminfo_tick_table_;
     strategy_set_symbol_facts_ = other.strategy_set_symbol_facts_;
     strategy_set_symbol_feed_ = other.strategy_set_symbol_feed_;
@@ -460,6 +465,7 @@ StrategyPlugin& StrategyPlugin::operator=(StrategyPlugin&& other) noexcept {
     other.strategy_set_syminfo_string_ = nullptr;
     other.strategy_add_syminfo_session_correction_ = nullptr;
     other.strategy_add_syminfo_session_holiday_ = nullptr;
+    other.strategy_set_currency_rate_series_ = nullptr;
     other.strategy_set_syminfo_tick_table_ = nullptr;
     other.strategy_set_symbol_facts_ = nullptr;
     other.strategy_set_symbol_feed_ = nullptr;
@@ -627,6 +633,15 @@ void StrategyPlugin::set_symbol_info(pf_strategy_t strategy, const SymbolInfo& i
         reject_embedded_null(entry.first, "symbol metadata key");
     for (const auto& entry : info.session_corrections)
         reject_embedded_null(entry.second, "session correction");
+    for (const auto& pair : info.currency_rates) {
+        reject_embedded_null(pair.from, "currency code");
+        reject_embedded_null(pair.to, "currency code");
+        // The engine reads both arrays by one count.
+        if (pair.times.size() != pair.rates.size())
+            throw TypedHpoError<std::invalid_argument>(
+                "hpo_study_spec_invalid", {{"reason", "study"}},
+                "syminfo.currency_rates needs one rate for each time");
+    }
     const auto require_setter = [](bool available, const std::string& key, const char* setter) {
         if (!available)
             throw TypedHpoError<std::runtime_error>(
@@ -655,6 +670,9 @@ void StrategyPlugin::set_symbol_info(pf_strategy_t strategy, const SymbolInfo& i
     if (!info.session_holidays.empty())
         require_setter(strategy_add_syminfo_session_holiday_, "session_holidays",
                        "strategy_add_syminfo_session_holiday");
+    if (!info.currency_rates.empty())
+        require_setter(strategy_set_currency_rate_series_, "currency_rates",
+                       "strategy_set_currency_rate_series");
     if ((info.mintick && !strategy_set_syminfo_mintick_) ||
         (info.pointvalue && !strategy_set_syminfo_pointvalue_) ||
         (!info.timezone.empty() && !strategy_set_syminfo_timezone_) ||
@@ -718,6 +736,11 @@ void StrategyPlugin::set_symbol_info(pf_strategy_t strategy, const SymbolInfo& i
     for (const auto date : info.session_holidays)
         check_accepted(strategy_add_syminfo_session_holiday_(strategy, date),
                        "session_holidays date " + std::to_string(date));
+    for (const auto& pair : info.currency_rates)
+        check_accepted(strategy_set_currency_rate_series_(
+                           strategy, pair.from.c_str(), pair.to.c_str(), pair.times.data(),
+                           pair.rates.data(), static_cast<std::int64_t>(pair.times.size())),
+                       "currency_rates from " + pair.from + " to " + pair.to);
     if (const auto& table = info.variable_tick_size) {
         const int status = strategy_set_syminfo_tick_table_(
             strategy, table->thresholds.data(), table->ticks.data(),

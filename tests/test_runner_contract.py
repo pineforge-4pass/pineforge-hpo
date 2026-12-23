@@ -186,7 +186,25 @@ SYMBOL_MEMBERS = {
     "session_corrections": ([[20291224, "0845-1200"]], "correction 20291224 0845-1200 "),
     "session_holidays": ([20291225], "holiday 20291225 "),
     "variable_tick_size": ("0.25 10 0.5", "tick_table 0.25 10 0.5"),
+    "currency_rates": ([{"from": "EUR", "to": "JPY", "times": [1700000000000, 1700086400000],
+                         "rates": [160.25, 161]}, {"from": "GBP", "to": "USD", "times": [],
+                                                   "rates": []}],
+                       "rates EUR JPY 1700000000000=160.25 1700086400000=161 rates GBP USD "),
 }
+
+# What is no list of rates, by the report's reading of it. A value that the file leaves out, null
+# or an empty list hands nothing over.
+NOT_CURRENCY_RATES = (
+    "{}", '"EURJPY"', "true", "[[]]", '[{"from": "EUR", "to": "JPY"}]',
+    '[{"from": 1, "to": "JPY", "times": [], "rates": []}]',
+    '[{"from": "EUR", "to": "JPY", "times": [1], "rates": []}]',
+    '[{"from": "EUR", "to": "JPY", "times": [1.0], "rates": [1]}]',
+    '[{"from": "EUR", "to": "JPY", "times": [true], "rates": [1]}]',
+    '[{"from": "EUR", "to": "JPY", "times": [9223372036854775808], "rates": [1]}]',
+    '[{"from": "EUR", "to": "JPY", "times": [1], "rates": ["1"]}]',
+    '[{"from": "EUR", "to": "JPY", "times": [1], "rates": [true]}]',
+    '[{"from": "EUR", "to": "JPY", "times": [1], "rates": [1e999]}]',
+    '[{"from": "E\\u0000R", "to": "JPY", "times": [], "rates": []}]')
 
 
 def report_symbol_members(source: str) -> set[str]:
@@ -236,6 +254,22 @@ def main() -> int:
                                    "--fixed-input", "ExpectedSymbolCalls", calls)
                 require(completed.returncode == 0,
                         f"syminfo.{member} was not handed over as {calls!r}: "
+                        f"{completed.stdout} {completed.stderr}")
+            for value in NOT_CURRENCY_RATES:
+                symbol_file.write_text('{"currency_rates": %s}' % value)
+                completed = invoke(native, plugin, csv, "--syminfo", str(symbol_file))
+                require(completed.returncode == 1 and
+                        json.loads(completed.stdout)["failure"]["code"] ==
+                        "hpo_study_spec_invalid" and
+                        "syminfo.currency_rates " in completed.stderr,
+                        f"invalid currency rates were not rejected visibly: {value}: "
+                        f"{completed.stdout} {completed.stderr}")
+            for value in ("null", "[]"):
+                symbol_file.write_text('{"mintick": 0.25, "currency_rates": %s}' % value)
+                completed = invoke(native, plugin, csv, "--syminfo", str(symbol_file),
+                                   "--fixed-input", "ExpectedSymbolCalls", "mintick ")
+                require(completed.returncode == 0,
+                        f"currency rates left out as {value} were handed over: "
                         f"{completed.stdout} {completed.stderr}")
             baseline = json.loads(invoke(native, plugin, csv).stdout)["trials"][0]
             # The fake adds 1000 * qty_step + 10 * mincontract. Each is handed over only when it is
