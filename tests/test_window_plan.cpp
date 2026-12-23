@@ -621,8 +621,8 @@ void real_vectors(const pfh::WindowPlanHelper& helper) {
     row("real-clock-and-timeframe-pairing-refusals", [&] {
         auto changed = request();
         changed.engine_timezone = "America/New_York";
-        expect_exact(helper.plan_selected_primary(input.data(), input.size(), changed),
-                     refusal(2, "timezone"));
+        // The chart's zone may differ from the exchange's; whole hours fall alike in both.
+        expect_exact(helper.plan_selected_primary(input.data(), input.size(), changed), golden());
         changed = request();
         changed.input_tf = "60";
         changed.script_tf = "15";
