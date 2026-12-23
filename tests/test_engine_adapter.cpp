@@ -1641,6 +1641,13 @@ void test_missing_metadata_symbol(const std::filesystem::path& plugin_path) {
         require_throws_containing([&] { (void)executor.execute({{"Length", "14"}}); },
                                   member.second, "a symbol member ran without its setter");
     }
+    // The record's other fields go where the plugin can take them; the report only warns where it
+    // can't.
+    Info others;
+    others.other_fields = {{"description", std::string("ACME")}, {"pricescale", 100.0}};
+    TrialExecutor without(plugin, test_dataset(), lot_grid_configuration(others));
+    const auto kept = without.execute({{"Length", "14"}});
+    require(kept.succeeded(), "other fields failed a plugin without their setters: " + kept.error);
     require(counters.active_handles() == 0,
             "strategy handle leaked after missing-metadata failure");
     require(counters.lifetime_violations() == 0,
@@ -1789,6 +1796,7 @@ void test_symbol_members(const std::filesystem::path& plugin_path) {
     info.session_holidays = {20291225, 20300101};
     info.currency_rates = {{"EUR", "JPY", {1700000000000, 1700086400000}, {160.25, 161.0}},
                            {"GBP", "USD", {}, {}}};
+    info.other_fields = {{"sector", std::string("Technology")}, {"employees", 3.0}};
     info.variable_tick_size = std::make_shared<const pineforge::hpo::PriceTickTable>(
         std::vector<double>{10.0}, std::vector<double>{0.25, 2.0});
     TrialExecutor executor(plugin, test_dataset(), lot_grid_configuration(info));
@@ -1796,7 +1804,8 @@ void test_symbol_members(const std::filesystem::path& plugin_path) {
         {{"Length", "14"},
          {"ExpectedSymbolCalls",
           "qty_step mincontract series_origin_ms symbol_calendar_days symbol_calendar_open:0 "
-          "symbol_calendar_close:0 country=US session_kind=regular unknown=x country=TW "
+          "symbol_calendar_close:0 sector=Technology employees "
+          "country=US session_kind=regular unknown=x country=TW "
           "employees mincontract mintick pointvalue timezone session "
           "correction 20291224 0930-1300 holiday 20291225 holiday 20300101 "
           "rates EUR JPY 1700000000000=160.25 1700086400000=161 rates GBP USD "

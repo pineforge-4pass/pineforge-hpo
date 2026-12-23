@@ -134,7 +134,7 @@ Flags of the native `run`. A row says so when a study file or the Python `run` s
 | Flag | Semantics |
 | --- | --- |
 | `--seccomp` | Opt-in Linux process/exec denylist, off by default. Sets no-new-privs and installs before plugin `dlopen`, covering static initializers and later workers. Denies exec, process creation, `ptrace`, `process_vm_readv` and `process_vm_writev`; threads, files and sockets remain allowed. Unsupported platforms or failed installation refuse with `hpo_seccomp_unavailable`. Other cross-process reads (for example `/proc/<pid>/mem`) remain the outer jail's responsibility, along with filesystem, network, IPC and resource limits; see [the jailed profile](jailed-profile.md). |
-| `--syminfo FILE` | The chart symbol's facts, as flat JSON or `{"syminfo": {...}}`, applied after inputs and overrides. The members and their order are those of the engine's own report, so a trial and the report of its settings trade the same market; the table below lists them. Unrelated catalog keys are ignored. The Python `run` forwards `--syminfo FILE` unread. |
+| `--syminfo FILE` | The chart symbol's facts, as flat JSON or `{"syminfo": {...}}`, applied after inputs and overrides. The members and their order are those of the engine's own report, so a trial and the report of its settings trade the same market; the table below lists them, and every other text and number of the file is a field of the market that the script reads by name. The Python `run` forwards `--syminfo FILE` unread. |
 | `--session-calendar FILE` | Engine session calendar JSON (`pineforge-symbol-calendar/v1`), applied as the engine's `symbol_calendar_*` metadata keys after `series_origin_ms` and before `mintick`; rules below. The Python `run` checks and forwards `--session-calendar FILE`. |
 | `--symbol-feeds FILE` | Release-harness JSON index for fixed other-symbol reads and for the chart's own bars of higher timeframes (`own_feeds`). CSV paths are relative to the index; values are validated/hashed once and installed into each fresh trial. Also accepted by `space-info` and `warm-encode`; overrides work.json's `symbol_feeds`. String-input search requires engine/codegen >= 1.1.0 metadata; `input.symbol` dimensions are refused (D7). |
 | `--trade-start-ms MS` | Unix milliseconds, as the option of the same name of the engine's report. The script runs and warms up on earlier bars, but its order commands have no effect there. A study file sets it as the dataset's `trade_start_ms`. |
@@ -158,6 +158,7 @@ must pass a larger `--wall-grace-seconds`.
 | `mincontract` | Finite number above zero, or `null` | The smallest tradable quantity (TradingView `syminfo.mincontract`), applied as the metadata key `mincontract`. Without a `qty_step`, the engine also cuts order quantities to it. |
 | `series_origin_ms` | Integer above zero, or `null` | The first bar of the reference series; see below. |
 | `country`, `session_kind`, `regular_hours`, `extended_hours`, `tickerid`, `pro_name` | Text or `null`; `session_kind` is `regular` or `extended` | The `syminfo` texts of these names. `session_kind` is what `syminfo.session` reads. |
+| any other name | Text or number | Another field of the market, such as `type`, `currency` or `employees`, in the file's order: a text through `strategy_set_syminfo_string`, a number as the metadata key of its name. `null`, `true`, `false`, an empty text, a list and an object set nothing. |
 | `_pineforge_runner_syminfo` | Object with `type` and `strings`, an object of texts | Further `syminfo` texts. One of the same name as a member above replaces it. |
 | `syminfo_metadata` | Object of numbers | Each number is applied as the metadata key of its name. `qty_step` and `mincontract` in here, and values that are no number, are left out. |
 | `mintick`, `pointvalue` | Finite number above zero | The price step, and the money per price point. |
@@ -206,10 +207,10 @@ naming the file and the rule); an unreadable file, invalid JSON or a file above 
 fails with `hpo_input_file_invalid`. A plugin without `strategy_set_syminfo_metadata`
 fails each trial with a `trial_error` naming `syminfo.symbol_calendar_days`.
 
-Without `--session-calendar`, `symbol_calendar_` keys that stand directly in a `--syminfo`
-file are ignored like the other unrelated catalog keys, and those in its `syminfo_metadata`
-are applied like the other numbers there. With it, a `--syminfo` file that holds such keys in
-either place is refused before any trial (exit 1, failure code `hpo_cli_usage`). The Python
+Without `--session-calendar`, `symbol_calendar_` keys of a `--syminfo` file, directly in it or
+in its `syminfo_metadata`, are fields like any other. With it, a `--syminfo` file that holds
+such keys in either place is refused before any trial (exit 1, failure code `hpo_cli_usage`).
+The Python
 `pineforge-hpo run` forwards `--syminfo FILE` unread and `--session-calendar FILE` after
 checking the calendar rules and that refusal, before the artifact build; it also refuses
 a calendar whose `symbol` differs from a non-empty `tickerid` in `--syminfo`. Without

@@ -149,10 +149,13 @@ without leading zeros. Caps: 256 symbols and 256 feeds globally, `own_feeds` inc
 
 Entries contain only `syminfo` and/or `feeds`. Installed facts, the ones that the engine's own
 report reads: `tickerid` (as `canonical`), `type`, `timezone`, `country`, `session`, `currency`,
-`trading_hours`, `regular_hours`, `extended_hours`, `pro_name`, `mintick`, `pointvalue`,
-`session_corrections` and `session_holidays`; unknown fact keys are ignored.
-Absent/null/empty facts set nothing. Text must be nonempty valid UTF-8, at most 256 Unicode
-characters (65536 for `regular_hours` and `extended_hours`), without U+0000–U+001F controls.
+`regular_hours`, `extended_hours`, `pro_name`, `mintick`, `pointvalue`, `session_corrections`
+and `session_holidays`, then every other text and number of the record and of its
+`syminfo_metadata` table as a fact of its name. `session` names trading hours.
+Absent/null/empty facts set nothing, and neither do `true`, `false`, lists and objects under
+other names. Text of the listed facts must be nonempty valid UTF-8, at most 256 Unicode
+characters (65536 for `session`, `regular_hours` and `extended_hours`), without U+0000–U+001F
+controls.
 `mintick` and `pointvalue` are positive finite JSON numbers, not booleans.
 `session_corrections` is a list of `[yyyymmdd, hours]` pairs, days with other trading hours;
 `session_holidays` is a list of `yyyymmdd` numbers, days without trading. A fact that the

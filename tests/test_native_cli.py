@@ -922,13 +922,16 @@ def session_calendar_case(case: str, native: str, plugin: str, output: str) -> N
         return
 
     if case == "passthrough":
-        # Without --session-calendar the symbol_calendar_ keys of a --syminfo file are not
-        # read, as before: whole days, a stray key and a malformed day count alike.
+        # Without --session-calendar the symbol_calendar_ keys of a --syminfo file are fields like
+        # any other, as in the engine's report: numbers as metadata and texts as texts, in order.
         known = {"series_origin_ms": 1893456000000, "mintick": 0.25}
-        for label, keys in (("whole days and a stray key",
-                             {**day_keys, "symbol_calendar_note": "stray"}),
-                            ("malformed day count", {"symbol_calendar_days": "two"})):
-            ok_trial(f"C4 {label}", {**known, **keys}, None, "series_origin_ms mintick ")
+        for label, keys, calls in (
+                ("whole days and a stray key", {**day_keys, "symbol_calendar_note": "stray"},
+                 day_calls + "symbol_calendar_note=stray "),
+                ("malformed day count", {"symbol_calendar_days": "two"},
+                 "symbol_calendar_days=two ")):
+            ok_trial(f"C4 {label}", {**known, **keys}, None,
+                     "series_origin_ms " + calls + "mintick ")
         return
 
     if case == "conflict":

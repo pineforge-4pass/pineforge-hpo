@@ -442,6 +442,31 @@ inline std::optional<std::int64_t> plain_json_integer(const Json& value) {
     return parsed;
 }
 
+/// Every other text and number of a symbol's record, in the record's own order, as the engine's
+/// report hands them over. A name in @p checked is read by its own rule; an empty name or text, a
+/// number that is not finite and a text with NUL set nothing, and neither does any other value.
+inline std::vector<SymbolFact> other_fields(const Json& record, const JsonMemberOrder& order,
+                                            const std::set<std::string_view>& checked) {
+    JsonMemberOrder local;
+    if (order.empty()) // A directly constructed object only has its map order.
+        for (const auto& member : record.members) local.push_back(&member);
+    std::vector<SymbolFact> result;
+    for (const auto* member : order.empty() ? local : order) {
+        const auto& [key, value] = *member;
+        if (record.find(key) != &value || key.empty() || key.find('\0') != std::string::npos ||
+            checked.count(key))
+            continue;
+        if (value.kind == Json::Kind::String) {
+            if (!value.value.empty() && value.value.find('\0') == std::string::npos)
+                result.push_back({key, value.value});
+        } else if (value.kind == Json::Kind::Number) {
+            const auto number = *syminfo_number(value);
+            if (std::isfinite(number)) result.push_back({key, number});
+        }
+    }
+    return result;
+}
+
 /// Exchange-local days that a market's session text does not describe.
 struct SessionDates final {
     /// Days with other hours: the date as yyyymmdd and that day's session text.
@@ -566,10 +591,12 @@ inline SymbolFeeds load_symbol_feeds(const Json& document, const std::filesystem
             if (info->kind != Json::Kind::Object)
                 symbol_feed_error(symbol.symbol + ": syminfo must be an object");
             // The members, and their order, that the engine's own report reads.
+            const std::set<std::string_view> checked = {
+                "tickerid", "type", "timezone", "country", "session", "currency",
+                "regular_hours", "extended_hours", "pro_name", "mintick", "pointvalue"};
             for (const std::string name :
                  {"tickerid", "type", "timezone", "country", "session", "currency",
-                  "trading_hours", "regular_hours", "extended_hours", "pro_name", "mintick",
-                  "pointvalue"}) {
+                  "regular_hours", "extended_hours", "pro_name", "mintick", "pointvalue"}) {
                 const auto* value = info->find(name);
                 if (!value || value->kind == Json::Kind::Null ||
                     (value->kind == Json::Kind::String && value->value.empty()))
@@ -585,8 +612,9 @@ inline SymbolFeeds load_symbol_feeds(const Json& document, const std::filesystem
                     }
                     symbol.facts.push_back({name, number});
                 } else {
-                    // These two may list many early closes.
-                    const bool hours = name == "regular_hours" || name == "extended_hours";
+                    // Hours may name many early closes.
+                    const bool hours = name == "session" || name == "regular_hours" ||
+                                       name == "extended_hours";
                     symbol.facts.push_back(
                         {name == "tickerid" ? "canonical" : name,
                          symbol_text(*value, symbol.symbol + ": syminfo." + name,
@@ -600,6 +628,13 @@ inline SymbolFeeds load_symbol_feeds(const Json& document, const std::filesystem
                 symbol.facts.push_back({"session_corrections", std::to_string(date) + '=' + hours});
             for (const auto date : dates.holidays)
                 symbol.facts.push_back({"session_holidays", std::to_string(date)});
+            // Then every other text and number of the record and of its syminfo_metadata table.
+            const auto* table = info->find("syminfo_metadata");
+            const auto* numbers = table && table->kind == Json::Kind::Object ? table : nullptr;
+            for (const auto* record : {info, numbers})
+                if (record)
+                    for (auto& fact : other_fields(*record, order, checked))
+                        symbol.facts.push_back(std::move(fact));
             report_syminfo_overrides(info->find("_pineforge_runner_syminfo"), order, symbol.symbol);
         }
         if (const auto* feeds = entry.find("feeds"))

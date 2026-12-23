@@ -190,7 +190,15 @@ SYMBOL_MEMBERS = {
                          "rates": [160.25, 161]}, {"from": "GBP", "to": "USD", "times": [],
                                                    "rates": []}],
                        "rates EUR JPY 1700000000000=160.25 1700086400000=161 rates GBP USD "),
+    # Every other text and number is a field of the market, handed over under its name.
+    "description": ("ACME Corp", "description=ACME Corp "),
+    "trading_hours": ("regular", "trading_hours=regular "),
+    "employees": (1500, "employees "),
 }
+
+# Facts of a record that set nothing, with the price step beside them.
+NOTHING_MORE = {"mintick": 0.25, "flag": True, "gone": None, "empty": "", "list": [1],
+                "object": {"a": 1}, "name\u0000": "x", "text": "a\u0000b"}
 
 # What is no list of rates, by the report's reading of it. A value that the file leaves out, null
 # or an empty list hands nothing over.
@@ -270,6 +278,18 @@ def main() -> int:
                                    "--fixed-input", "ExpectedSymbolCalls", "mintick ")
                 require(completed.returncode == 0,
                         f"currency rates left out as {value} were handed over: "
+                        f"{completed.stdout} {completed.stderr}")
+            # What is neither a text nor a number that can be held is no field. A record's own
+            # field comes before the runner's member of the same name, which then wins.
+            huge = '{"mintick": 0.25, "big": 1e999, "huge": 1' + "0" * 400 + "}"
+            own_first = '{"type": "of-record", "_pineforge_runner_syminfo": {"type": "of-runner"}}'
+            for content, calls in ((json.dumps(NOTHING_MORE), "mintick "), (huge, "mintick "),
+                                   (own_first, "type=of-record type=of-runner ")):
+                symbol_file.write_text(content)
+                completed = invoke(native, plugin, csv, "--syminfo", str(symbol_file),
+                                   "--fixed-input", "ExpectedSymbolCalls", calls)
+                require(completed.returncode == 0,
+                        f"a record's other fields were not handed over as {calls!r}: {content}: "
                         f"{completed.stdout} {completed.stderr}")
             baseline = json.loads(invoke(native, plugin, csv).stdout)["trials"][0]
             # The fake adds 1000 * qty_step + 10 * mincontract. Each is handed over only when it is

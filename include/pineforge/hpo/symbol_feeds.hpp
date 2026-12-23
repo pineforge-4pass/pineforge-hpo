@@ -11,12 +11,13 @@ namespace pineforge::hpo {
 
 /// One catalog fact installed through strategy_set_symbol_facts.
 struct SymbolFact {
-    /// Engine fact name: canonical, type, timezone, country, session, currency, trading_hours,
-    /// regular_hours, extended_hours, pro_name, mintick, pointvalue, session_corrections or
-    /// session_holidays. The last two name one day each and may repeat.
+    /// Engine fact name: canonical, type, timezone, country, session, currency, regular_hours,
+    /// extended_hours, pro_name, mintick, pointvalue, session_corrections or session_holidays,
+    /// or any other name of the symbol's record that a script reads. session_corrections and
+    /// session_holidays name one day each and may repeat.
     std::string field;
-    /// Text, or the positive finite value of mintick and pointvalue. A session correction is
-    /// written `YYYYMMDD=hours`, a holiday `YYYYMMDD`.
+    /// A text, or a number. A session correction is written `YYYYMMDD=hours`, a holiday
+    /// `YYYYMMDD`; mintick and pointvalue are positive finite numbers.
     std::variant<std::string, double> value;
 };
 

@@ -107,6 +107,11 @@ struct SymbolInfo {
     /// `strategy_set_currency_rate_series` in this order, so a later entry replaces an earlier
     /// one of the same two currencies. The engine checks the codes, the times and the rates.
     std::vector<CurrencyRateSeries> currency_rates = {};
+    /// Every other text and number of the symbol's record, by name, as the engine's report hands
+    /// them over: texts through `strategy_set_syminfo_string` and numbers as metadata, in this
+    /// order and before #strings and #metadata, so those replace an entry of the same name. A
+    /// plugin without the setter runs on without the entry.
+    std::vector<SymbolFact> other_fields = {};
 };
 
 /// @brief RAII wrapper around one compiled PineForge strategy plugin.

@@ -20,13 +20,14 @@
 - The native runner gains the same `--session-calendar FILE` and applies the days through
   `strategy_set_syminfo_metadata` after `series_origin_ms` and before `mintick`;
   C++ consumers set `SymbolInfo::session_calendar`. Without `--session-calendar`,
-  `symbol_calendar_` keys that stand directly in a `--syminfo` file still have no effect. Giving
+  `symbol_calendar_` keys of a `--syminfo` file are fields like any other. Giving
   `--session-calendar` beside a file with such keys is refused before any trial (exit 1,
   `hpo_cli_usage`).
 - A trial trades the market that the report of its settings trades: `--syminfo` now applies every
   member that the engine's own report reads, in the same order. New are `qty_step`, `country`,
   `session_kind`, `regular_hours`, `extended_hours`, `tickerid`, `pro_name`,
-  `session_corrections`, `session_holidays`, `syminfo_metadata` and `_pineforge_runner_syminfo`;
+  `session_corrections`, `session_holidays`, `syminfo_metadata`, `_pineforge_runner_syminfo`,
+  `currency_rates` and every other text and number of the file, which the script reads by name;
   before, they had no effect. A value of the wrong form is refused before any trial.
 - `mincontract` and `qty_step` both go to the engine, which cuts order quantities to `qty_step`
   when both are given. Before, trials always used `mincontract` and `qty_step` was ignored, so a
@@ -34,9 +35,10 @@
   `SymbolInfo` gains `qty_step`, `strings`, `metadata`, `session_corrections` and
   `session_holidays`; `mincontract` alone works as before.
 - `--symbol-feeds`: an index may hold the chart's own bars of higher timeframes in `own_feeds`, and
-  a requested symbol also takes `country`, `trading_hours`, `regular_hours`, `extended_hours`,
-  `pro_name`, `pointvalue`, `session_corrections` and `session_holidays`. Results of an earlier
-  version can't be continued once the index holds one of these.
+  a requested symbol also takes `country`, `regular_hours`, `extended_hours`, `pro_name`,
+  `pointvalue`, `session_corrections`, `session_holidays` and every other text and number of its
+  record and of its `syminfo_metadata` table. Results of an earlier version can't be continued
+  once the index holds one of these.
 - `--trade-start-ms`, `--aux-security-feed` and `--aux-security-input-tf` give a trial the settings of
   the same names in the engine's own report; before, a trial could not take them. In a study file they
   are the dataset's `trade_start_ms`, `aux_security_feed` and `aux_security_input_tf`. A result names

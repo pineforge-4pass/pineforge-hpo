@@ -508,8 +508,11 @@ def main():
             "type": "crypto",
             "tickerid": "BINANCE:ETHUSDT",
             "unrelated": 1,
+            "syminfo_metadata": {"sector": "Energy"},
         }
         facts = {
+            "unrelated": 1.0,
+            "sector": "Energy",
             "canonical": "BINANCE:ETHUSDT",
             "type": "crypto",
             "timezone": "Asia/Taipei",

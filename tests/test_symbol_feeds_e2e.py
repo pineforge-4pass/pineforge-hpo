@@ -869,6 +869,132 @@ if bar_index == start + 4
     print(f"PASS currency rates: trades and net profit {hpo}", flush=True)
 
 
+def symbol_fields_parity(args, directory, document):
+    """A trial and the engine's own report read every field of a symbol's record alike, for the
+    chart's symbol and for a requested one. Each field that arrives as the record gives it makes one
+    trade, so the two trade lists are the same when every field is."""
+    from test_jailed_profile_e2e import checked_path
+
+    # Every field that the image's page names and every `syminfo` member that a script reads, each
+    # with a value of its own.
+    chart_record = {
+        "ticker": "ACMEZ30", "tickerid": "TEST:ACMEZ30", "pro_name": "TEST:ACME",
+        "description": "Acme of December 2030", "type": "futures", "currency": "TWD",
+        "basecurrency": "GBP", "volumetype": "tick", "country": "TW", "timezone": "Asia/Taipei",
+        "session": "0000-0000:1234567", "session_kind": "extended",
+        "regular_hours": "0930-1330", "extended_hours": "0900-1700",
+        "session_holidays": [20310106], "session_corrections": [[20310107, "0930-1300"]],
+        "mintick": 0.25, "pointvalue": 2.5, "qty_step": 0.25, "mincontract": 0.5,
+        "series_origin_ms": 1893456000000, "variable_tick_size": "0.25 1000 1",
+        "currency_rates": [{"from": "TWD", "to": "JPY", "times": [1893456000000], "rates": [5]}],
+        "minmove": 1, "pricescale": 4, "sector": "Energy", "industry": "Oil",
+        "isin": "ZZ0000000017", "current_contract": "ACMEF31", "expiration_date": 1924905600000,
+        "employees": 1500, "shareholders": 2500, "shares_outstanding_float": 1000000,
+        "shares_outstanding_total": 2000000, "recommendations_buy": 5,
+        "recommendations_buy_strong": 6, "recommendations_date": 1893628800000,
+        "recommendations_hold": 7, "recommendations_sell": 8, "recommendations_sell_strong": 9,
+        "recommendations_total": 35, "target_price_average": 100.5,
+        "target_price_date": 1893542400000, "target_price_estimates": 12,
+        "target_price_high": 130, "target_price_low": 80, "target_price_median": 101,
+    }
+    other_record = {
+        "ticker": "OTHER", "tickerid": "TEST:OTHER", "pro_name": "TEST:OTH",
+        "description": "Other AG", "type": "stock", "currency": "EUR", "basecurrency": "CHF",
+        "volumetype": "quote", "country": "DE", "timezone": "Europe/Berlin",
+        "session": "0000-0000:1234567", "session_kind": "extended", "mintick": 0.5,
+        "pointvalue": 4, "sector": "Utilities", "industry": "Power", "isin": "ZZ0000000025",
+        "syminfo_metadata": {"employees": 900},
+    }
+
+    def literal(value):
+        return json.dumps(value)
+
+    # The name of each check, what a script reads and whether the read is of the requested symbol.
+    checks = []
+    for name, value in chart_record.items():
+        if name in ("session", "session_kind"):
+            continue
+        if name not in ("pro_name", "regular_hours", "extended_hours", "session_holidays",
+                        "session_corrections", "qty_step", "series_origin_ms",
+                        "variable_tick_size", "currency_rates"):
+            checks.append((name, f"syminfo.{name} == {literal(value)}", False))
+    checks += [("session", 'syminfo.session == "extended"', False),
+               ("prefix", 'syminfo.prefix == "TEST"', False),
+               ("root", 'syminfo.root == "ACME"', False),
+               ("main_tickerid", 'syminfo.main_tickerid == "TEST:ACMEZ30"', False)]
+    for name in ("ticker", "tickerid", "description", "type", "currency", "basecurrency",
+                 "volumetype", "country", "timezone", "mintick", "pointvalue", "sector",
+                 "industry", "isin", "employees"):
+        value = other_record.get(name, other_record["syminfo_metadata"].get(name))
+        checks.append((f"other.{name}", f"syminfo.{name} == {literal(value)}", True))
+    checks.append(("other.session", 'syminfo.session == "extended"', True))
+    lines = ["//@version=6",
+             'strategy("Every symbol field", initial_capital=1000000, '
+             "default_qty_type=strategy.fixed, default_qty_value=1)",
+             'start = input.int(0, "Entry bar")']
+    for index, (_, condition, requested) in enumerate(checks):
+        read = f'request.security("TEST:OTHER", "30", {condition})' if requested else condition
+        lines += [f"bool f{index} = {read}",
+                  f"if bar_index == start + {1 + 2 * index} and f{index}",
+                  '    strategy.entry("Long", strategy.long)']
+    lines += ["if strategy.position_size > 0", '    strategy.close("Long")', ""]
+
+    def bars(name, price):
+        rows = ["timestamp,open,high,low,close,volume"]
+        for index in range(2 * len(checks) + 6):
+            value = price + index % 5
+            rows.append(f"{1893456000000 + index * 1800000},{value},{value + 1},{value - 1},"
+                        f"{value + 0.5},100")
+        path = checked_path(directory / name)
+        path.write_text("\n".join(rows) + "\n")
+        return path
+
+    chart = bars("fields-30.csv", 100)
+    bars("fields-other-30.csv", 200)
+    command, plugin = one_trial(args, directory, document, "symbol-fields", "\n".join(lines),
+                                chart, "30", "30")
+    symbol = checked_path(directory / "fields-syminfo.json")
+    symbol.write_text(json.dumps({"syminfo": chart_record}))
+    index_file = checked_path(directory / "fields-feeds.json")
+    index_file.write_text(json.dumps({"symbols": {"TEST:OTHER": {
+        "syminfo": other_record, "feeds": {"30": "fields-other-30.csv"}}}}))
+    settings = ["--syminfo", str(symbol), "--symbol-feeds", str(index_file)]
+
+    report = harness_report(args, directory, "symbol-fields", plugin, chart, "30", *settings,
+                            script_tf="30")
+    trades = run_json([args.trade_probe, "trade-prices", plugin, chart, symbol, "30", index_file],
+                      directory / "fields-trades.json")
+    study = run_json([*command, *settings], directory / "fields-study.json")
+    require([trial["status"] for trial in study["trials"]] == ["ok"],
+            f"NOT COMPARED symbol fields: expected one good trial, got {study['trials']}")
+
+    def arrived(rows):
+        # The k-th check's entry fills at the open of bar 2 + 2k.
+        return {checks[(row["entry_bar_index"] - 2) // 2][0] for row in rows}
+
+    read_by_report, read_by_trial = arrived(report["trades"]), arrived(trades)
+    # A converter may read `sector`, `industry` and `isin` as na, in both; they are not needed.
+    needed = {"basecurrency", "country", "currency", "description", "employees", "mintick",
+              "pointvalue", "session", "ticker", "tickerid", "timezone", "type",
+              "volumetype", "other.currency", "other.tickerid", "other.type"}
+    require(needed <= read_by_report,
+            f"NOT COMPARED symbol fields: the report did not read {sorted(needed - read_by_report)}")
+    unread = sorted({name for name, _, _ in checks} - read_by_report)
+    require(read_by_trial == read_by_report,
+            f"FAIL symbol fields: the trial did not read {sorted(read_by_report - read_by_trial)}, "
+            f"the report did not read {sorted(read_by_trial - read_by_report)}")
+    columns = ("entry_bar_index", "exit_bar_index", "entry_price", "exit_price", "open_at_end")
+    require([[row[field] for field in columns] for row in trades] ==
+            [[row[field] for field in columns] for row in report["trades"]],
+            f"FAIL symbol fields: trade lists differ: {trades} {report['trades']}")
+    trial = study["trials"][0]
+    engine = (len(report["trades"]), report["metrics"]["all"]["net_profit"])
+    require((trial["total_trades"], trial["objective"]) == engine,
+            f"FAIL symbol fields: HPO {trial['total_trades'], trial['objective']}, harness {engine}")
+    print(f"PASS symbol fields: {len(read_by_report)} of {len(checks)} reads alike; "
+          f"neither reads {unread}", flush=True)
+
+
 def run_settings_parity(args, directory, document):
     """A trade start, finer bars of the chart's symbol and a chart without volumes."""
     from test_jailed_profile_e2e import checked_path
@@ -1026,6 +1152,7 @@ def main():
     bar_magnifier_parity(args, directory, document)
     market_parity(args, directory, document)
     currency_parity(args, directory, document)
+    symbol_fields_parity(args, directory, document)
     monthly_parity(args, directory, document)
     run_settings_parity(args, directory, document)
     chart = write_csv(

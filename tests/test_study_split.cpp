@@ -1025,7 +1025,7 @@ void suite(const Path& self, const Path& native, const Path& plugin, const Path&
 
 // Read the same symbol file as the native CLI and emit its C ABI fills at binary64 precision.
 void trade_prices(const Path& library, const Path& chart, const Path& symbol,
-                  const std::string& timeframe) {
+                  const std::string& timeframe, const Path& feeds) {
     files("trade prices", {library, chart, symbol});
     const auto plugin = std::make_shared<const pfh::StrategyPlugin>(library);
     const auto data = std::make_shared<const pfh::Dataset>(pfh::Dataset::load_csv(chart));
@@ -1033,6 +1033,11 @@ void trade_prices(const Path& library, const Path& chart, const Path& symbol,
     config.input_timeframe = config.script_timeframe = timeframe;
     config.chart_timezone = "UTC";
     config.symbol_info = cli::read_symbol_info(symbol);
+    if (!feeds.empty()) {
+        files("trade prices feeds", {feeds});
+        config.symbol_feeds =
+            std::make_shared<const pfh::SymbolFeeds>(pfh::detail::load_symbol_feeds(feeds));
+    }
     config.capture_trades = true;
     const auto trial = pfh::TrialExecutor(plugin, data, config).execute({});
     require(trial.succeeded(), trial.error);
@@ -1054,8 +1059,9 @@ void trade_prices(const Path& library, const Path& chart, const Path& symbol,
 int main(int argc, char** argv) {
     Path root;
     try {
-        if (argc == 6 && std::string(argv[1]) == "trade-prices") {
-            trade_prices(checked(argv[2]), checked(argv[3]), checked(argv[4]), argv[5]);
+        if ((argc == 6 || argc == 7) && std::string(argv[1]) == "trade-prices") {
+            trade_prices(checked(argv[2]), checked(argv[3]), checked(argv[4]), argv[5],
+                         argc == 7 ? checked(argv[6]) : Path());
             return 0;
         }
         if (argc >= 2 && std::string(argv[1]) == "run") {

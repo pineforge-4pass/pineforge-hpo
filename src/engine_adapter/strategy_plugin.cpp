@@ -3,10 +3,12 @@
 
 #include "../core/json.hpp"
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <iomanip>
 #include <limits>
 #include <locale>
@@ -66,6 +68,28 @@ void reject_embedded_null(const std::string& value, const char* label) {
             "hpo_study_spec_invalid", {{"reason", "input"}},
             std::string(label) + " contains an embedded NUL byte");
     }
+}
+
+// A number as the engine's report writes it (Python's repr): the fewest digits that read back as
+// the same number, with an exponent only below 1e-4 and from 1e16 on.
+std::string report_number(double value) {
+    std::string text;
+    int digits = 1;
+    for (;; ++digits) {
+        std::ostringstream out;
+        out.imbue(std::locale::classic());
+        out << std::scientific << std::setprecision(digits - 1) << value;
+        text = out.str();
+        if (digits == 17 || std::strtod(text.c_str(), nullptr) == value)
+            break;
+    }
+    const int exponent = std::atoi(text.c_str() + text.find('e') + 1);
+    if (exponent < -4 || exponent >= 16)
+        return text;
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    out << std::fixed << std::setprecision(std::max(digits - 1 - exponent, 1)) << value;
+    return out.str();
 }
 
 void check_settings(const StrategyPlugin& plugin,
@@ -631,6 +655,11 @@ void StrategyPlugin::set_symbol_info(pf_strategy_t strategy, const SymbolInfo& i
     }
     for (const auto& entry : info.metadata)
         reject_embedded_null(entry.first, "symbol metadata key");
+    for (const auto& field : info.other_fields) {
+        reject_embedded_null(field.field, "symbol field");
+        if (const auto* text = std::get_if<std::string>(&field.value))
+            reject_embedded_null(*text, "symbol field value");
+    }
     for (const auto& entry : info.session_corrections)
         reject_embedded_null(entry.second, "session correction");
     for (const auto& pair : info.currency_rates) {
@@ -711,6 +740,16 @@ void StrategyPlugin::set_symbol_info(pf_strategy_t strategy, const SymbolInfo& i
                                           static_cast<double>(calendar[day].first));
             strategy_set_syminfo_metadata_(strategy, ("symbol_calendar_close:" + index).c_str(),
                                           static_cast<double>(calendar[day].second));
+        }
+    }
+    // As the engine's report does, a plugin without the setter runs on without the field.
+    for (const auto& field : info.other_fields) {
+        if (const auto* text = std::get_if<std::string>(&field.value)) {
+            if (strategy_set_syminfo_string_)
+                strategy_set_syminfo_string_(strategy, field.field.c_str(), text->c_str());
+        } else if (strategy_set_syminfo_metadata_) {
+            strategy_set_syminfo_metadata_(strategy, field.field.c_str(),
+                                          std::get<double>(field.value));
         }
     }
     for (const auto& [key, value] : info.strings) {
@@ -895,10 +934,7 @@ void StrategyPlugin::set_symbol_feeds(pf_strategy_t strategy, const SymbolFeeds&
         for (const auto& fact : symbol.facts) {
             std::string value;
             if (const auto* number = std::get_if<double>(&fact.value)) {
-                std::ostringstream text;
-                text.imbue(std::locale::classic());
-                text << std::setprecision(17) << *number;
-                value = text.str();
+                value = report_number(*number);
             } else {
                 value = std::get<std::string>(fact.value);
             }

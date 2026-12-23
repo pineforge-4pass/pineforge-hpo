@@ -306,19 +306,25 @@ int main(int argc, char** argv) {
                 "extended_hours": "0845-1345,1500-0500", "regular_hours": "0845-1345",
                 "trading_hours": "regular", "currency": "TWD", "session": "0845-1345",
                 "country": "TW", "timezone": "Asia/Taipei", "type": "futures",
-                "tickerid": "TEST:E", "unrelated": 1}, "feeds": {"1": "empty.csv"}}}})");
+                "tickerid": "TEST:E", "unrelated": 1, "flag": true, "nothing": null,
+                "blank": "", "rows": [1],
+                "syminfo_metadata": {"employees": 1500, "pointvalue": 9, "sector": "Energy"}},
+                "feeds": {"1": "empty.csv"}}}})");
         const auto complete = detail::load_symbol_feeds(everything, directory);
         require(complete.size() == 2 && complete[0].symbol == "E" && complete[1].symbol.empty() &&
                     complete[1].facts.empty() && complete[1].feeds.size() == 2 &&
                     complete[1].feeds[0].timeframe == "1D" && complete[1].feeds[1].timeframe == "240",
                 "the chart's own feeds did not follow the requested symbols");
+        // The fields with a rule, the days, then every other text and number of the record and of
+        // its syminfo_metadata table. A document built without the file's order has map order.
         const std::vector<std::string> expected_facts = {
             "canonical=TEST:E", "type=futures", "timezone=Asia/Taipei", "country=TW",
-            "session=0845-1345", "currency=TWD", "trading_hours=regular",
-            "regular_hours=0845-1345", "extended_hours=0845-1345,1500-0500", "pro_name=TEST:E1!",
-            "mintick=0.25", "pointvalue=2.5", "session_corrections=20291224=0845-1200",
+            "session=0845-1345", "currency=TWD", "regular_hours=0845-1345",
+            "extended_hours=0845-1345,1500-0500", "pro_name=TEST:E1!", "mintick=0.25",
+            "pointvalue=2.5", "session_corrections=20291224=0845-1200",
             "session_corrections=20291231=", "session_holidays=20291225",
-            "session_holidays=20300101"};
+            "session_holidays=20300101", "trading_hours=regular", "unrelated=1.0",
+            "employees=1500.0", "sector=Energy"};
         std::vector<std::string> loaded_facts;
         for (const auto& fact : complete[0].facts)
             loaded_facts.push_back(text(fact));
@@ -365,6 +371,7 @@ int main(int argc, char** argv) {
             }
         };
         require(long_text("regular_hours", 65536) && long_text("extended_hours", 65536) &&
+                    long_text("session", 65536) && !long_text("session", 65537) &&
                     !long_text("regular_hours", 65537) && long_text("country", 256) &&
                     !long_text("country", 257),
                 "the length limits of a requested symbol's text differ");

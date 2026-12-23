@@ -1101,8 +1101,7 @@ pfh::SymbolInfo read_symbol_info(const std::filesystem::path& file, bool calenda
     using Kind = pfh::detail::Json::Kind;
     const auto* numbers = symbol.find("syminfo_metadata");
     // Beside --session-calendar the engine's `symbol_calendar_` members would be a second
-    // calendar. Without it those of `syminfo_metadata` are applied like its other numbers, and
-    // those of the object itself are ignored.
+    // calendar. Without it they are applied like the other numbers.
     if (calendar_named) {
         const std::string family = "symbol_calendar_";
         for (const auto* object : {&symbol, numbers}) {
@@ -1214,6 +1213,11 @@ pfh::SymbolInfo read_symbol_info(const std::filesystem::path& file, bool calenda
     info.currency_rates = parse_currency_rates(symbol.find("currency_rates"));
     // The members below, and their order, are the ones that the engine's own report reads: a trial
     // and the report of its settings trade the same market.
+    info.other_fields = pfh::detail::other_fields(
+        symbol, member_order,
+        {"qty_step", "mincontract", "series_origin_ms", "variable_tick_size", "country",
+         "session_kind", "regular_hours", "extended_hours", "tickerid", "pro_name", "mintick",
+         "pointvalue", "timezone", "session"});
     const auto add_string = [&](const std::string& name, const std::string& value) {
         if ((name + value).find('\0') != std::string::npos)
             throw bad_fact(name + " contains NUL");
