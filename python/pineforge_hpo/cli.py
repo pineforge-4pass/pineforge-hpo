@@ -1803,6 +1803,15 @@ def _write_run_output(path: Path, source: BinaryIO, *, chunk_bytes: int) -> None
         raise _cli_error("hpo_output_io_failed", {}, str(error)) from error
 
 
+# Signal 9: Linux ends a program with it when the memory is used up, and the program
+# can't say anything then.
+_KILLED_EXIT = -9
+_KILLED_DETAIL = (
+    "the system ended the search, most often because memory ran out. Use fewer "
+    "workers; with --trials-file the finished trials are kept."
+)
+
+
 def _native_run_error(
     completed: subprocess.CompletedProcess,
     source: BinaryIO,
@@ -1813,7 +1822,9 @@ def _native_run_error(
     detail = (
         completed.stderr.strip()
         or _stdout_diagnostic(source, diagnostic_bytes=diagnostic_bytes)
-        or "no diagnostics"
+        or (
+            _KILLED_DETAIL if completed.returncode == _KILLED_EXIT else "no diagnostics"
+        )
     )
     error = CliError(f"native runner failed with exit {completed.returncode}: {detail}")
     try:

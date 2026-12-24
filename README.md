@@ -405,6 +405,10 @@ choose the part of each run yourself, in bytes. A number below the engine's smal
 gives that limit. The study writes a line to standard error when that happens, or when the
 strategy library's engine is too old to have such a limit.
 
+The lists, texts and objects that a script keeps stay in memory. When those of all workers
+need more than there is, the system can end the whole study, because all workers run in one
+program. Use fewer workers then, and `--trials-file`, which keeps the finished trials.
+
 With more than one worker, a trial that ends because memory or disk space ran out runs once
 more while no other trial runs, with the parts of all workers. If a trial still ends this way,
 the best trial was found among fewer trials than you asked for, and the study says so: it

@@ -66,9 +66,10 @@
   which has `trials_out_of_room` and `out_of_room_trial_ids`. When the runs of all workers could need
   more memory than is free, each gets an equal part and writes the rest to its files, with the same
   results. `PINEFORGE_MEMORY_LIMIT_BYTES` sets the part of each run; before, it had no effect. Bars of
-  other symbols are read where they are and no longer copied for each run. For C++ callers
-  `BacktestConfiguration` gains `memory_limit`, and `StrategyPlugin::set_symbol_feeds()` needs its
-  bars alive until `free_strategy()`.
+  other symbols are read where they are and no longer copied for each run. A script's own lists stay
+  in memory: when the system ends the whole study for them, the message says what helps. For C++
+  callers `BacktestConfiguration` gains `memory_limit`, and `StrategyPlugin::set_symbol_feeds()`
+  needs its bars alive until `free_strategy()`.
 - The Python `run` prints and writes the result of a study that ended with exit 3, a trial timeout
   or a failed trial, and returns 3. Before, it reported an error, and the result was lost.
 - `execution.isolation` no longer takes `processes`, and `objective.kind` no longer takes

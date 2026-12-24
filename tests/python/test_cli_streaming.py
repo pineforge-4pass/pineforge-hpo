@@ -699,6 +699,36 @@ class RunStreamingTests(unittest.TestCase):
                 self.assertEqual(self.output.getvalue(), "")
                 self._assert_clean()
 
+    def test_search_that_the_system_ended_says_what_helps(self) -> None:
+        ended = (
+            "the system ended the search, most often because memory ran out. Use fewer "
+            "workers; with --trials-file the finished trials are kept."
+        )
+        for signal, said, detail in (
+            (9, "", ended),
+            (9, "bad plugin", "bad plugin"),
+            (15, "", "no diagnostics"),
+        ):
+            with self.subTest(signal=signal, said=said):
+                self.output = io.StringIO()
+                self.errors = io.StringIO()
+                self.prepare.return_value = (
+                    ["sh", "-c", f"printf '{said}' >&2; kill -{signal} $$"],
+                    self.artifact,
+                )
+                with (
+                    contextlib.redirect_stdout(self.output),
+                    contextlib.redirect_stderr(self.errors),
+                ):
+                    returned = cli.main(["run", str(self.study.spec_path)])
+                self.assertEqual(returned, 1)
+                self.assertEqual(
+                    self.errors.getvalue(),
+                    "pineforge-hpo: native runner failed with exit "
+                    f"-{signal}: {detail}\n",
+                )
+                self._assert_clean()
+
     def test_study_that_a_trial_ended_publishes_its_result_with_exit_three(
         self,
     ) -> None:
