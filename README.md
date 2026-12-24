@@ -398,10 +398,12 @@ trials. Initialization or result-output failures can prevent final publication.
 The engine keeps the trades, orders and script maps of a run in memory up to its usual
 sizes, and writes what is more to files in `TMPDIR`, else `/tmp`. When the runs of all
 workers could need more than the machine or its container has free, each run gets an equal
-part of it and writes the rest: the study takes longer, and its results are the same. Set
-`PINEFORGE_MEMORY_LIMIT_BYTES` to choose the part of each run yourself, in bytes. A number
-below the engine's smallest limit gives that limit. The study writes a line to standard error
-when that happens, or when the strategy library's engine is too old to have such a limit.
+part of it and writes the rest: the study takes longer, and its results are the same. That
+begins where less than about 1 GB is free for each worker, and there a long study can take up
+to a tenth longer even when no run fills its part. Set `PINEFORGE_MEMORY_LIMIT_BYTES` to
+choose the part of each run yourself, in bytes. A number below the engine's smallest limit
+gives that limit. The study writes a line to standard error when that happens, or when the
+strategy library's engine is too old to have such a limit.
 
 With more than one worker, a trial that ends because memory or disk space ran out runs once
 more while no other trial runs, with the parts of all workers. If a trial still ends this way,
