@@ -15,6 +15,8 @@ namespace {
 namespace fs = std::filesystem;
 using pineforge::hpo::RunMemoryPlan;
 using pineforge::hpo::detail::free_memory;
+using pineforge::hpo::detail::left_by_own_limit;
+using pineforge::hpo::detail::short_of_memory;
 using pineforge::hpo::detail::store_share;
 
 constexpr std::uint64_t kMiB = 1024 * 1024;
@@ -85,6 +87,32 @@ void test_older_groups(const fs::path& directory) {
     require(system.free() == 7 * kMiB, "a limit of the older kind");
 }
 
+void test_own_limit(const fs::path& directory) {
+    // ulimit -d counts the private memory that the process has asked for, ulimit -v all of it.
+    const System system(directory);
+    write(system.root / "self/status",
+          "RssFile:\t 2048 kB\nVmSize:\t 9216 kB\nVmData:\t 4096 kB\n");
+    const auto limits = [&](const std::string& data, const std::string& all) {
+        write(system.root / "self/limits",
+              "Limit                     Soft Limit           Hard Limit           Units\n"
+              "Max data size             " + data + "             unlimited            bytes\n"
+              "Max address space         " + all + "             unlimited            bytes\n");
+    };
+    limits("unlimited", "unlimited");
+    require(!left_by_own_limit(system.root / "self"), "a process without a limit");
+    require(system.free() == 30 * kMiB, "free memory without a limit of the process");
+    limits(std::to_string(20 * kMiB), "unlimited");
+    require(system.free() == 16 * kMiB, "a limit on private memory");
+    limits(std::to_string(20 * kMiB), std::to_string(21 * kMiB));
+    require(system.free() == 12 * kMiB, "a limit on all memory");
+    limits(std::to_string(2 * kMiB), "unlimited");
+    require(system.free() == 0U, "a process that has reached its limit");
+
+    require(short_of_memory(8 * 1024 * kMiB - 1, 8), "less than 1 GiB for each of eight runs");
+    require(!short_of_memory(8 * 1024 * kMiB, 8), "a limit with room for eight runs");
+    require(!short_of_memory(std::nullopt, 8), "no limit");
+}
+
 void test_unknown_system(const fs::path& directory) {
     const System system(directory);
     write(system.root / "meminfo", "MemTotal: 65536 kB\n");
@@ -120,6 +148,7 @@ int main(int argc, char** argv) {
         test_free_memory(directory / "machine");
         test_named_groups(directory / "named");
         test_older_groups(directory / "older");
+        test_own_limit(directory / "own");
         test_unknown_system(directory / "unknown");
         test_store_share();
     } catch (const std::exception& error) {

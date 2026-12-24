@@ -3524,6 +3524,13 @@ StudyResult run_study_contexts(
         state.finish(trial);
         return trial;
     };
+#ifdef __GLIBC__
+    // Where the process's own limit is small for all runs, the workers share one heap: what one run
+    // gives back, another can take. With a heap for each thread a run alone would get none of it.
+    if (!pfh::detail::jailed_profile_requested() &&
+        pfh::detail::short_of_memory(pfh::detail::left_by_own_limit(), worker_count))
+        mallopt(M_ARENA_MAX, 1);
+#endif
     pfh::BatchExecutor<TrialRecord> workers(worker_count);
     double proposal_seconds = 0.0;
     double barrier_seconds = 0.0;

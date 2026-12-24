@@ -1001,10 +1001,15 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t* bars, int bar_co
         add_test(NAME pineforge_hpo_symbol_feeds_contract
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_symbol_feeds_contract.py"
                 $<TARGET_FILE:pineforge-hpo-native> $<TARGET_FILE:pineforge_hpo_fake_strategy>)
+        set(memory_room_cases)
+        if(PINEFORGE_HPO_ENABLE_SANITIZERS OR PINEFORGE_HPO_ENABLE_THREAD_SANITIZER)
+            # "refused" is left out: a sanitizer needs more memory than its limit.
+            set(memory_room_cases beside waits never limit bars)
+        endif()
         add_test(NAME pineforge_hpo_memory_room
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_memory_room.py"
                 $<TARGET_FILE:pineforge-hpo-native> $<TARGET_FILE:pineforge_hpo_memory_strategy>
-                $<TARGET_FILE:pineforge_hpo_fake_strategy>)
+                $<TARGET_FILE:pineforge_hpo_fake_strategy> ${memory_room_cases})
         add_test(NAME pineforge_hpo_native_cli
             COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/test_native_cli.py"

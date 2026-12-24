@@ -8,7 +8,9 @@
 #include <fstream>
 #include <limits>
 #include <optional>
+#include <sstream>
 #include <string>
+#include <utility>
 
 namespace pineforge::hpo::detail {
 
@@ -25,9 +27,38 @@ inline std::uint64_t listed_number(const std::filesystem::path& list, const std:
     return 0;
 }
 
+// What the process's own limit leaves, which `ulimit -d` or `ulimit -v` sets. Above it the system
+// refuses memory, and it counts all that the process has asked for, used or not. Empty without one.
+inline std::optional<std::uint64_t> left_by_own_limit(
+    const std::filesystem::path& process = "/proc/self") {
+    const std::pair<std::string, std::string> kinds[] = {{"Max data size", "VmData:"},
+                                                         {"Max address space", "VmSize:"}};
+    std::optional<std::uint64_t> left;
+    std::ifstream limits(process / "limits");
+    std::string line;
+    while (std::getline(limits, line)) {
+        for (const auto& [name, asked] : kinds) {
+            if (line.rfind(name, 0) != 0)
+                continue;
+            std::istringstream values(line.substr(name.size()));
+            std::uint64_t limit = 0;
+            if (!(values >> limit))
+                continue;  // "unlimited"
+            const auto taken = listed_number(process / "status", asked) * 1024;
+            left = std::min(left.value_or(limit), limit > taken ? limit - taken : 0);
+        }
+    }
+    return left;
+}
+
+// Whether that is less than `runs` runs can take at the engine's usual sizes, about 1 GB each.
+inline bool short_of_memory(const std::optional<std::uint64_t>& left, unsigned runs) {
+    return left && *left < (std::uint64_t{1} << 30U) * runs;
+}
+
 // The bytes that the runs of a study can share: what the machine has free or, where that is
-// less, what a limit on this process's control group or on one above it leaves. A container
-// sets such a limit. Empty where the system does not say.
+// less, what the process's own limit leaves, or one on its control group or on a group above it.
+// A container sets such a limit. Empty where the system does not say.
 inline std::optional<std::uint64_t> free_memory(
     const std::filesystem::path& groups = "/sys/fs/cgroup",
     const std::filesystem::path& process = "/proc/self",
@@ -77,7 +108,8 @@ inline std::optional<std::uint64_t> free_memory(
     }
     // The program and a binary bars file are such pages too, but every run reads them.
     const auto mapped = listed_number(process / "status", "RssFile:") * 1024;
-    return free > mapped ? free - mapped : 0;
+    free = free > mapped ? free - mapped : 0;
+    return std::min(free, left_by_own_limit(process).value_or(free));
 }
 
 // What the stores of one run may hold in memory so that `runs` of them fit into `free` bytes.

@@ -396,14 +396,15 @@ output includes exactly one timed-out trial and excludes other still-running
 trials. Initialization or result-output failures can prevent final publication.
 
 The engine keeps the trades, orders and script maps of a run in memory up to its usual
-sizes, and writes what is more to files in `TMPDIR`, else `/tmp`. When the runs of all
-workers could need more than the machine or its container has free, each run gets an equal
-part of it and writes the rest: the study takes longer, and its results are the same. That
-begins where less than about 1 GB is free for each worker, and there a long study can take up
-to a tenth longer even when no run fills its part. Set `PINEFORGE_MEMORY_LIMIT_BYTES` to
-choose the part of each run yourself, in bytes. A number below the engine's smallest limit
-gives that limit. The study writes a line to standard error when that happens, or when the
-strategy library's engine is too old to have such a limit.
+sizes, and writes what is more to files in `TMPDIR`, else `/tmp`, or in `/var/tmp` when that
+folder lies in memory. When the runs of all workers could need more than the machine, its
+container or a limit of the process (`ulimit -d` or `-v`) leaves, each run gets an equal part
+of it and writes the rest: the study takes longer, and its results are the same. That begins
+where less than about 1 GB is free for each worker, and there a long study can take up to a
+tenth longer even when no run fills its part. Set `PINEFORGE_MEMORY_LIMIT_BYTES` to choose
+the part of each run yourself, in bytes. A number below the engine's smallest limit gives
+that limit. The study writes a line to standard error when that happens, or when the strategy
+library's engine is too old to have such a limit.
 
 The lists, texts and objects that a script keeps stay in memory. When those of all workers
 need more than there is, the system can end the whole study, because all workers run in one

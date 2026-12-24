@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import resource
 import subprocess
 import sys
 import tempfile
@@ -39,8 +40,21 @@ class Studies:
             "1700000060000,101,103,100,102,11\n"
         )
 
-    def run(self, case, *options, exit_code=0, workers=2, strategy=None, **environment):
+    def run(
+        self,
+        case,
+        *options,
+        exit_code=0,
+        workers=2,
+        strategy=None,
+        private_memory=None,
+        **environment,
+    ):
         """Eight trials, Length 1 to 8 in this order; returns the result and standard error."""
+
+        def bound():
+            resource.setrlimit(resource.RLIMIT_DATA, (private_memory, private_memory))
+
         inherited = {
             name: value
             for name, value in os.environ.items()
@@ -58,6 +72,7 @@ class Studies:
             capture_output=True,
             text=True,
             env={**inherited, **environment},
+            preexec_fn=bound if private_memory else None,
         )
         require(
             completed.returncode == exit_code,
@@ -102,6 +117,18 @@ def waits(studies):
     require(
         [trial["status"] for trial in result["trials"]] == ["ok"] * 8 and errors == "",
         f"{result['stop_reason']}: {[trial['status'] for trial in result['trials']]}, {errors}",
+    )
+
+
+def refused(studies):
+    """Where the system refuses memory, a run alone gets what those beside it gave back."""
+    if sys.platform != "linux":
+        return
+    # Each of the eight runs keeps 64 MiB. The program and its threads take less than 100 MiB.
+    result, errors = studies.run("refused", workers=8, private_memory=320 << 20)
+    require(
+        [trial["status"] for trial in result["trials"]] == ["ok"] * 8 and errors == "",
+        f"{[trial['status'] for trial in result['trials']]}, {errors}",
     )
 
 
@@ -206,7 +233,9 @@ def bars(studies):
 
 def main():
     native, strategy, older, *names = sys.argv[1:]
-    cases = {case.__name__: case for case in (beside, waits, never, limit, bars)}
+    cases = {
+        case.__name__: case for case in (beside, waits, refused, never, limit, bars)
+    }
     failures = 0
     with tempfile.TemporaryDirectory(prefix="pfh-memory-") as directory:
         studies = Studies(native, strategy, older, Path(directory))

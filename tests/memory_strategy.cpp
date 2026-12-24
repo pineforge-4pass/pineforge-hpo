@@ -9,8 +9,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <map>
+#include <new>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -25,7 +27,13 @@ struct Strategy {
     std::string error;
     std::string code;
     std::string arguments = "{}";
+    std::vector<std::string> texts;
+    std::vector<std::string> names;
 
+    ~Strategy() {
+        while (!names.empty())  // the last ones first
+            names.pop_back();
+    }
     void fail(const char* failure, const char* text) {
         code = failure;
         error = text;
@@ -80,6 +88,22 @@ void take_long_alone(Strategy& strategy, int length, int attempt) {
         // When this one ends, both wait for their turn, and its worker takes the next trial.
         wait_until(20'000, [] { return failed == 2; });
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    }
+}
+
+// Keeps 64 MiB of texts to the end, as the lists of a script do. The thread's own cache in malloc
+// holds on to the last names, which lie behind the texts, so no heap of its own becomes empty.
+void keep_texts(Strategy& strategy, int attempt) {
+    if (attempt == 1)
+        wait_until(20'000, [] { return running == 8; });
+    try {
+        for (int number = 0; number < 44'000; ++number) {
+            strategy.texts.emplace_back(1'500, 'x');
+            if (number % 100 == 0)
+                strategy.names.emplace_back(100, 'x');
+        }
+    } catch (const std::bad_alloc&) {
+        strategy.fail("out_of_memory", "std::bad_alloc");
     }
 }
 
@@ -165,6 +189,8 @@ PF_API void run_backtest_full(pf_strategy_t handle, pf_bar_t*, int bars, const c
             report->net_profit += static_cast<double>(strategy.limit) * (attempt - 1);
     } else if (test == "waits") {
         take_long_alone(strategy, length, attempt);
+    } else if (test == "refused") {
+        keep_texts(strategy, attempt);
     } else if (test == "never") {
         if (length == 2)
             strategy.fail("scratch_io_failed", "scratch write");
