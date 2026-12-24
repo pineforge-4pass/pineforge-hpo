@@ -150,6 +150,9 @@ struct Options {
     std::uint64_t no_improvement_trials = 0;
     bool fail_fast = false;
     unsigned workers = 1;
+    // PINEFORGE_MEMORY_LIMIT_BYTES, for the stores of each run. Without it the runs share what
+    // is free when not all of them can have the engine's usual sizes.
+    std::optional<std::uint64_t> memory_limit;
     bool seccomp = false;
     int progress_fd = -1;
     double max_wall_seconds = 0.0;
@@ -234,6 +237,8 @@ struct StudyResult {
     std::optional<Candidate> best_candidate;
     std::optional<double> best_value;
     std::uint64_t trials_completed = 0;
+    // Those of them that ended because memory or disk space ran out.
+    std::uint64_t trials_out_of_room = 0;
     std::exception_ptr progress_failure;
     int exit_code = 2;
 };

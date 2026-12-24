@@ -559,8 +559,16 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t* bars, int bar_co
         PREFIX ""
         OUTPUT_NAME "no_improvement_strategy")
 
+    add_library(pineforge_hpo_memory_strategy SHARED memory_strategy.cpp)
+    target_include_directories(pineforge_hpo_memory_strategy PRIVATE
+        "${PINEFORGE_ENGINE_SOURCE_INCLUDE}" "${PINEFORGE_ENGINE_BUILD_INCLUDE}")
+    target_compile_options(pineforge_hpo_memory_strategy PRIVATE -Wall -Wextra -Wpedantic)
+    set_target_properties(pineforge_hpo_memory_strategy PROPERTIES
+        PREFIX "" OUTPUT_NAME "memory_strategy")
+
     foreach(plugin pineforge_hpo_fake_strategy pineforge_hpo_fake_strategy_no_timezone
-                   pineforge_hpo_fake_strategy_no_metadata pineforge_hpo_no_improvement_strategy)
+                   pineforge_hpo_fake_strategy_no_metadata pineforge_hpo_no_improvement_strategy
+                   pineforge_hpo_memory_strategy)
         if(PINEFORGE_HPO_ENABLE_SANITIZERS)
             target_compile_options(${plugin} PRIVATE
                 -fsanitize=address,undefined -fno-omit-frame-pointer)
@@ -793,6 +801,13 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t* bars, int bar_co
         $<TARGET_FILE:pineforge_hpo_fake_strategy>
         $<TARGET_FILE:pineforge_hpo_fake_strategy_no_metadata>)
 
+    add_executable(pineforge_hpo_test_run_memory test_run_memory.cpp)
+    target_include_directories(pineforge_hpo_test_run_memory PRIVATE "${PROJECT_SOURCE_DIR}/src/cli")
+    target_link_libraries(pineforge_hpo_test_run_memory PRIVATE PineForgeHPO::engine_adapter)
+    target_compile_options(pineforge_hpo_test_run_memory PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME pineforge_hpo_run_memory COMMAND pineforge_hpo_test_run_memory
+        "${CMAKE_CURRENT_BINARY_DIR}/run-memory")
+
     add_executable(pineforge_hpo_test_symbol_bindings test_symbol_bindings.cpp)
     target_include_directories(pineforge_hpo_test_symbol_bindings PRIVATE
         "${PROJECT_SOURCE_DIR}/src/cli")
@@ -986,6 +1001,10 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t* bars, int bar_co
         add_test(NAME pineforge_hpo_symbol_feeds_contract
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_symbol_feeds_contract.py"
                 $<TARGET_FILE:pineforge-hpo-native> $<TARGET_FILE:pineforge_hpo_fake_strategy>)
+        add_test(NAME pineforge_hpo_memory_room
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_memory_room.py"
+                $<TARGET_FILE:pineforge-hpo-native> $<TARGET_FILE:pineforge_hpo_memory_strategy>
+                $<TARGET_FILE:pineforge_hpo_fake_strategy>)
         add_test(NAME pineforge_hpo_native_cli
             COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/test_native_cli.py"

@@ -316,6 +316,8 @@ void apply_trial_settings(const StrategyPlugin& plugin, pf_strategy_t strategy,
     if (configuration.symbol_feeds)
         plugin.set_symbol_feeds(strategy, *configuration.symbol_feeds);
     apply_start_and_finer_bars(plugin, strategy, configuration);
+    if (configuration.memory_limit)
+        plugin.set_memory_limit(strategy, *configuration.memory_limit);
 }
 
 }  // namespace detail
@@ -526,6 +528,31 @@ TrialExecutionResult TrialExecutor::execute_prefix(const ParameterValues& inputs
     succeeded.report =
         detail::copy_report(resources.report, configuration_, months_, reduce_blocks);
     return succeeded;
+}
+
+std::optional<RunMemoryPlan> TrialExecutor::memory_plan(
+    const ParameterValues& strategy_overrides) const {
+    if (!plugin_->can_limit_memory())
+        return std::nullopt;
+    try {
+        const detail::TrialResources planned(*plugin_, plugin_->create_strategy());
+        detail::apply_trial_settings(*plugin_, planned.strategy(), {}, strategy_overrides,
+                                     configuration_);
+        return plugin_->memory_plan(planned.strategy(), view_.size(),
+                                    configuration_.input_timeframe,
+                                    configuration_.script_timeframe, configuration_.bar_magnifier,
+                                    configuration_.magnifier_samples);
+    } catch (const std::exception&) {
+        // A setting that the library refuses belongs in the trials' own rows.
+        return std::nullopt;
+    }
+}
+
+TrialExecutor TrialExecutor::with_memory_limit(std::uint64_t bytes) const {
+    const detail::TrialResources asked(*plugin_, plugin_->create_strategy());
+    TrialExecutor limited(*this);
+    limited.configuration_.memory_limit = plugin_->set_memory_limit(asked.strategy(), bytes);
+    return limited;
 }
 
 }  // namespace hpo

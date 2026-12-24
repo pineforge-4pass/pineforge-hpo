@@ -387,12 +387,28 @@ The existing statuses `ok`, `constraint_violation`, `objective_error`,
 `search_space_exhausted`, `sampler_stopped`, `no_improvement`, `trial_failed`, `cancelled`,
 `deadline`, and `trial_timeout`. Exit codes are **0** when a best feasible trial exists, **1** for
 initialization/I/O errors, **2** when no trial is feasible, and **3** for a trial
-timeout, or a failed trial with `--fail-fast`, even if an earlier trial was feasible. The
+timeout, a failed trial with `--fail-fast`, or trials that ended because memory or disk space
+ran out, even if another trial was feasible. The
 Python `run` publishes the result with the exits 0, 2, and 3. Cooperative stops, timeouts, and
 permanent progress I/O failures write final JSON to stdout and `--output` when
 those destinations remain writable; a progress I/O failure then exits 1. Timeout
 output includes exactly one timed-out trial and excludes other still-running
 trials. Initialization or result-output failures can prevent final publication.
+
+The engine keeps the trades, orders and script maps of a run in memory up to its usual
+sizes, and writes what is more to files in `TMPDIR`, else `/tmp`. When the runs of all
+workers could need more than the machine or its container has free, each run gets an equal
+part of it and writes the rest: the study takes longer, and its results are the same. Set
+`PINEFORGE_MEMORY_LIMIT_BYTES` to choose the part of each run yourself, in bytes. A number
+below the engine's smallest limit gives that limit. The study writes a line to standard error
+when that happens, or when the strategy library's engine is too old to have such a limit.
+
+With more than one worker, a trial that ends because memory or disk space ran out runs once
+more while no other trial runs, with the parts of all workers. If a trial still ends this way,
+the best trial was found among fewer trials than you asked for, and the study says so: it
+publishes its result, but exits 3 and writes a line to standard error. The result then has
+`trials_out_of_room`, the number of such trials, and `out_of_room_trial_ids`, the first 100 of
+them. Free some memory or disk space, or use fewer workers, and run the study again.
 
 `--no-improvement-trials N` stops after N ordered terminal trials without a strictly
 better feasible, finite objective. Both the native `run` command and the Python

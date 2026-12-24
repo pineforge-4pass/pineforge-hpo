@@ -253,10 +253,12 @@ class RunStreamingTests(unittest.TestCase):
                 cli._parser().parse_args(["run", str(self.study.spec_path), *arguments])
             )
 
-    def _run_payload(self, payload: bytes, *arguments: str, returncode: int = 0) -> int:
+    def _run_payload(
+        self, payload: bytes, *arguments: str, returncode: int = 0, stderr: str = ""
+    ) -> int:
         def complete(command, stdout, inherited_fds, *, chunk_bytes, diagnostic_bytes):
             stdout.write(payload)
-            return subprocess.CompletedProcess(command, returncode, stderr="")
+            return subprocess.CompletedProcess(command, returncode, stderr=stderr)
 
         with mock.patch.object(cli, "_run_native", side_effect=complete):
             return self._run(["native"], *arguments)
@@ -724,6 +726,28 @@ class RunStreamingTests(unittest.TestCase):
                 self.assertEqual(published["artifact"], self.artifact)
                 self.assertEqual({name: published[name] for name in document}, document)
                 self._assert_clean()
+
+    def test_lines_of_the_native_runner_follow_a_published_result(self) -> None:
+        document = {
+            "ok": True,
+            "stop_reason": "trial_budget_reached",
+            "trials": [],
+            "trials_out_of_room": 1,
+            "out_of_room_trial_ids": [2],
+        }
+        line = "pineforge-hpo-native: 1 of 8 trials ended because memory ran out\n"
+        self.assertEqual(
+            self._run_payload(
+                json.dumps(document).encode("utf-8"),
+                returncode=3,
+                stderr="a warning of the strategy library\n" + line,
+            ),
+            3,
+        )
+        published = json.loads(self.output.getvalue())
+        self.assertEqual({name: published[name] for name in document}, document)
+        self.assertEqual(self.errors.getvalue(), line)
+        self._assert_clean()
 
     def test_exit_three_without_a_study_result_stays_an_error(self) -> None:
         result = '"ok":true,"stop_reason":"trial_timeout","trials":[]'

@@ -263,7 +263,11 @@ StrategyPlugin::StrategyPlugin(std::filesystem::path path) : path_(std::move(pat
         strategy_set_symbol_facts_ = load_optional_symbol<StrategySetSymbolFactsFn>(
             library_handle_, "strategy_set_symbol_facts");
         strategy_set_symbol_feed_ = load_optional_symbol<StrategySetSymbolFeedFn>(
-            library_handle_, "strategy_set_symbol_feed");
+            library_handle_, "strategy_set_symbol_feed_borrowed_v1");
+        if (strategy_set_symbol_feed_ == nullptr) {
+            strategy_set_symbol_feed_ = load_optional_symbol<StrategySetSymbolFeedFn>(
+                library_handle_, "strategy_set_symbol_feed");
+        }
         strategy_set_native_security_feed_ = load_optional_symbol<StrategySetChartFeedFn>(
             library_handle_, "strategy_set_native_security_feed");
         strategy_set_trade_start_time_ = load_optional_symbol<StrategySetTradeStartFn>(
@@ -279,6 +283,10 @@ StrategyPlugin::StrategyPlugin(std::filesystem::path path) : path_(std::move(pat
         strategy_require_report_scratch_arena_v1_ =
             load_optional_symbol<StrategyRequireScratchArenaFn>(
                 library_handle_, "strategy_require_report_scratch_arena_v1");
+        strategy_set_cache_policy_v1_ = load_optional_symbol<StrategySetCachePolicyFn>(
+            library_handle_, "strategy_set_cache_policy_v1");
+        strategy_memory_plan_v1_ = load_optional_symbol<StrategyMemoryPlanFn>(
+            library_handle_, "strategy_memory_plan_v1");
         run_backtest_full_ =
             load_required_symbol<RunBacktestFullFn>(library_handle_, path_, "run_backtest_full");
         strategy_declares_bar_magnifier_ = load_optional_symbol<StrategyDeclarationFn>(
@@ -357,6 +365,8 @@ StrategyPlugin::StrategyPlugin(StrategyPlugin&& other) noexcept
       strategy_set_aux_security_feed_(other.strategy_set_aux_security_feed_),
       strategy_set_scratch_tables_v1_(other.strategy_set_scratch_tables_v1_),
       strategy_require_report_scratch_arena_v1_(other.strategy_require_report_scratch_arena_v1_),
+      strategy_set_cache_policy_v1_(other.strategy_set_cache_policy_v1_),
+      strategy_memory_plan_v1_(other.strategy_memory_plan_v1_),
       run_backtest_full_(other.run_backtest_full_),
       strategy_declares_bar_magnifier_(other.strategy_declares_bar_magnifier_),
       strategy_get_last_error_(other.strategy_get_last_error_),
@@ -401,6 +411,8 @@ StrategyPlugin::StrategyPlugin(StrategyPlugin&& other) noexcept
     other.strategy_set_aux_security_feed_ = nullptr;
     other.strategy_set_scratch_tables_v1_ = nullptr;
     other.strategy_require_report_scratch_arena_v1_ = nullptr;
+    other.strategy_set_cache_policy_v1_ = nullptr;
+    other.strategy_memory_plan_v1_ = nullptr;
     other.run_backtest_full_ = nullptr;
     other.strategy_declares_bar_magnifier_ = nullptr;
     other.strategy_get_last_error_ = nullptr;
@@ -453,6 +465,8 @@ StrategyPlugin& StrategyPlugin::operator=(StrategyPlugin&& other) noexcept {
     strategy_set_aux_security_feed_ = other.strategy_set_aux_security_feed_;
     strategy_set_scratch_tables_v1_ = other.strategy_set_scratch_tables_v1_;
     strategy_require_report_scratch_arena_v1_ = other.strategy_require_report_scratch_arena_v1_;
+    strategy_set_cache_policy_v1_ = other.strategy_set_cache_policy_v1_;
+    strategy_memory_plan_v1_ = other.strategy_memory_plan_v1_;
     run_backtest_full_ = other.run_backtest_full_;
     strategy_declares_bar_magnifier_ = other.strategy_declares_bar_magnifier_;
     strategy_get_last_error_ = other.strategy_get_last_error_;
@@ -498,6 +512,8 @@ StrategyPlugin& StrategyPlugin::operator=(StrategyPlugin&& other) noexcept {
     other.strategy_set_aux_security_feed_ = nullptr;
     other.strategy_set_scratch_tables_v1_ = nullptr;
     other.strategy_require_report_scratch_arena_v1_ = nullptr;
+    other.strategy_set_cache_policy_v1_ = nullptr;
+    other.strategy_memory_plan_v1_ = nullptr;
     other.run_backtest_full_ = nullptr;
     other.strategy_declares_bar_magnifier_ = nullptr;
     other.strategy_get_last_error_ = nullptr;
@@ -826,6 +842,73 @@ void StrategyPlugin::require_scratch_arena(pf_strategy_t strategy) const {
     if (strategy_require_report_scratch_arena_v1_(strategy) != 0)
         throw EngineError(last_error_code(strategy), last_error_args(strategy),
                           "the engine refused the scratch arena: " + last_error(strategy));
+}
+
+std::optional<RunMemoryPlan> StrategyPlugin::memory_plan(pf_strategy_t strategy,
+                                                         std::size_t bar_count,
+                                                         const std::string& input_timeframe,
+                                                         const std::string& script_timeframe,
+                                                         std::optional<bool> bar_magnifier,
+                                                         int magnifier_samples) const {
+    if (!strategy || !can_limit_memory())
+        return std::nullopt;
+    pf_memory_plan_input_v1 input{};
+    input.struct_size = sizeof(input);
+    input.version = 1;
+    input.chart_bars = static_cast<std::int64_t>(bar_count);
+    input.input_tf = input_timeframe.c_str();
+    input.script_tf = script_timeframe.c_str();
+    input.bar_magnifier = bar_magnifier.value_or(
+        strategy_declares_bar_magnifier_ && strategy_declares_bar_magnifier_() == 1);
+    input.magnifier_samples = magnifier_samples;
+    pf_memory_plan_v1 plan{};
+    plan.struct_size = sizeof(plan);
+    plan.version = 1;
+    if (strategy_memory_plan_v1_(strategy, &input, &plan) != 0)
+        return std::nullopt;
+    // The engine writes its largest number for a part without an end. Sums need smaller ones.
+    const auto counted = [](std::uint64_t bytes) {
+        return std::min(bytes, std::uint64_t{1} << 50U);
+    };
+    RunMemoryPlan result;
+    result.stores = counted(plan.store_bytes);
+    for (const auto bytes : {plan.fixed_bytes, plan.feed_bytes, plan.request_bytes})
+        result.outside += counted(bytes);
+    for (const auto bytes : {plan.position_bytes, plan.order_bytes, plan.script_bytes,
+                             plan.list_bytes})
+        result.most += counted(bytes);
+    return result;
+}
+
+std::uint64_t StrategyPlugin::set_memory_limit(pf_strategy_t strategy, std::uint64_t bytes) const {
+    if (!strategy_set_cache_policy_v1_)
+        throw TypedHpoError<std::runtime_error>(
+            "hpo_plugin_invalid", {{"reason", "setter_missing"}},
+            "strategy library has no strategy_set_cache_policy_v1; "
+            "the memory of a run can't be limited");
+    if (!strategy)
+        throw TypedHpoError<std::invalid_argument>(
+            "hpo_invariant", {}, "cannot limit the memory of a null strategy handle");
+    const auto accepted = [&](std::uint64_t total) {
+        const pf_cache_policy_entry_v1 all_stores{PF_CACHE_KIND_TOTAL_MEMORY, 0, total};
+        const pf_cache_policy_v1 policy{sizeof(policy), 1, 1, &all_stores, {0, 0}};
+        return strategy_set_cache_policy_v1_(strategy, &policy) == 0;
+    };
+    if (accepted(bytes))
+        return bytes;
+    const auto code = last_error_code(strategy);
+    const auto args = last_error_args(strategy);
+    const auto message = "the engine refused a memory limit of " + std::to_string(bytes) +
+                         " bytes: " + last_error(strategy);
+    // It names its smallest limit when it refuses a smaller one.
+    std::smatch smallest;
+    if (args && std::regex_search(*args, smallest,
+                                  std::regex(R"re("minimum_bytes":"([0-9]{1,18})")re"))) {
+        const auto least = std::stoull(smallest[1].str());
+        if (least > bytes && accepted(least))
+            return least;
+    }
+    throw EngineError(code, args, message);
 }
 
 void StrategyPlugin::run_backtest_full(pf_strategy_t strategy,

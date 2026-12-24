@@ -229,11 +229,15 @@ are `trial_budget_reached`, `search_space_exhausted`, `sampler_stopped`,
 (SIGTERM/SIGINT), `deadline` (study cap), and `trial_timeout`.
 
 Exit codes remain 0 (a feasible best trial), 1 (initialization/I/O failure), and
-2 (no feasible trial); 3 denotes a trial timeout, study wall grace expiry, or a failed trial with
-`--fail-fast`, regardless of earlier feasible results. Such a run may therefore have `ok: true`
+2 (no feasible trial); 3 denotes a trial timeout, study wall grace expiry, a failed trial with
+`--fail-fast`, or trials that ended because memory or disk space ran out, regardless of other
+feasible results. Such a run may therefore have `ok: true`
 and a best trial while exiting 3. All of these stops publish final JSON to stdout and `--output`
 when configured, provided those result destinations remain writable.
 `trials_completed` counts terminal records, including timeout records.
+`trials_out_of_room` counts those that ended because memory or disk space ran out, also when they
+ran once more while no other trial ran, and `out_of_room_trial_ids` names the first 100; both are
+there only when there is such a trial.
 Cooperative cancellation/deadline stops can validly return an empty table and exit 2.
 Non-blocking progress descriptors are supported: temporary backpressure waits
 for writability and retries instead of cancelling the study. A permanent progress

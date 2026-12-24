@@ -74,6 +74,9 @@ struct BacktestConfiguration {
     std::shared_ptr<const Dataset> aux_security_feed;
     /// Timeframe of aux_security_feed.
     std::string aux_security_input_timeframe;
+    /// The most bytes that the stores of one run hold in memory; the rest goes to its work files.
+    /// Empty means the engine's usual sizes. The results are the same with every limit.
+    std::optional<std::uint64_t> memory_limit;
 };
 
 /// Refuses return statistics in a build whose identity is unbound.
@@ -269,6 +272,14 @@ public:
     TrialExecutionResult execute_prefix(const ParameterValues& inputs,
                                         const ParameterValues& strategy_overrides,
                                         std::size_t bar_count) const;
+
+    /// Returns what one run over the whole view holds in memory at most, or empty when the
+    /// strategy library can't say.
+    std::optional<RunMemoryPlan> memory_plan(const ParameterValues& strategy_overrides = {}) const;
+
+    /// Returns this executor with BacktestConfiguration::memory_limit set to @p bytes, or to the
+    /// engine's smallest limit when that is more.
+    TrialExecutor with_memory_limit(std::uint64_t bytes) const;
 
     /// Returns the immutable per-execution configuration.
     const BacktestConfiguration& configuration() const noexcept { return configuration_; }

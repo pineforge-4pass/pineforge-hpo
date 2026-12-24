@@ -94,7 +94,10 @@ Total result size has separate costs.
 Trial failures still appear in ordinary study results. Exit 2 still denotes no
 feasible best trial; ordinary watchdog timeout results still use exit 3 and include
 the timeout terminal record. A study with `--fail-fast` that a failed trial ended also uses
-exit 3; the failed trial's own row says why. A progress-I/O failure still publishes completed trials
+exit 3; the failed trial's own row says why. So does a study with trials that ended because memory
+or disk space ran out (`out_of_memory`, `scratch_io_failed`, `report_sink_failed`,
+`run_resource_quota_exceeded`), after a second run alone; `trials_out_of_room` counts them.
+A progress-I/O failure still publishes completed trials
 to stdout and `--output` when writable, adding a top-level `failure` object with
 `origin`, `code`, `args`, and `exit_code` to the ordinary result document. It exits 1;
 the watchdog preserves the timeout terminal record and exits 3. The result's `ok`

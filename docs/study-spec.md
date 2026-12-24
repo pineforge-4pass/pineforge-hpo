@@ -1207,9 +1207,9 @@ When a progress pipe is full, the writer can observe cancellation or a deadline 
 the final drain with patience enabled or disabled, and the result reports that observed stop.
 
 Exit codes are 0 if a feasible best trial exists, 1 for initialization/I/O failure,
-2 if no feasible trial exists, and 3 on a trial timeout, on study wall grace expiry, or on a
-failed trial with `--fail-fast`, even if an earlier trial was feasible. Cooperative stops can
-write an empty trial table and exit 2.
+2 if no feasible trial exists, and 3 on a trial timeout, on study wall grace expiry, on a
+failed trial with `--fail-fast`, or with trials that ended because memory or disk space ran out,
+even if another trial was feasible. Cooperative stops can write an empty trial table and exit 2.
 Final JSON is emitted to stdout and to native `--output FILE`, including stop
 paths. `trials_completed` includes timeout terminal records; coverage and best
 selection use only the terminal table. Timeout records cannot be feasible and
@@ -1288,6 +1288,7 @@ key, and search-space definition:
 | `search_space_cardinality` | Exact Cartesian cardinality for a finite space; absent/null when no finite value exists. |
 | `trials_requested` | Positive trial budget from StudySpec. |
 | `trials_completed` | Number of terminal trial records emitted. |
+| `trials_out_of_room`, `out_of_room_trial_ids` | How many of them ended because memory or disk space ran out, and the first 100 of their ids. Absent when there is none. |
 | `unique_candidates_attempted` | Distinct complete parameter vectors represented by terminal trials. |
 | `duplicate_proposals_skipped` | Internal duplicate proposals rejected before trial execution; they do not consume trial budget. |
 | `remaining_candidates` | Finite cardinality minus unique attempted vectors; absent/null for a non-finite space. |

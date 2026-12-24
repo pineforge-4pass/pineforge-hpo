@@ -454,7 +454,8 @@ policy layer also persists `candidate_policy`,
 `search_space_cardinality`, `trials_requested`, `trials_completed`,
 `unique_candidates_attempted`, `duplicate_proposals_skipped`,
 `remaining_candidates`, `search_space_exhausted`, `stop_reason`,
-`full_parameter_coverage`, and `exhaustive_equivalent`.
+`full_parameter_coverage`, and `exhaustive_equivalent`. When trials ended because memory
+or disk space ran out, it adds `trials_out_of_room` and `out_of_room_trial_ids`.
 
 `full_parameter_coverage` is a parameter-set statement and may remain true when
 a terminal trial failed. `exhaustive_equivalent` additionally requires every

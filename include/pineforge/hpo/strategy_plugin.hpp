@@ -2,6 +2,7 @@
 
 #include <pineforge/pineforge.h>
 #include <pineforge/execution_observer.h>
+#include <pineforge/memory_plan.h>
 #include <pineforge/selected_window.h>
 #include <pineforge/hpo/symbol_feeds.hpp>
 
@@ -114,6 +115,19 @@ struct SymbolInfo {
     std::vector<SymbolFact> other_fields = {};
 };
 
+/// The most bytes that one run holds in memory, as its engine counts them before the run.
+struct RunMemoryPlan {
+    /// Trade, order, report and script stores at the engine's usual sizes. What is more goes to
+    /// the run's work files.
+    std::uint64_t stores = 0;
+    /// What every run has beside them: its work space, its copies of bars and the periods that its
+    /// requests read ahead.
+    std::uint64_t outside = 0;
+    /// The most waiting orders and open lots that the script can have, its largest call and its
+    /// own lists, each filled to its end.
+    std::uint64_t most = 0;
+};
+
 /// @brief RAII wrapper around one compiled PineForge strategy plugin.
 ///
 /// The dynamic library is loaded and ABI-validated once. It may serve concurrent calls made with
@@ -184,6 +198,10 @@ public:
 
     /// Installs fixed other-symbol facts and bars, and the chart's own bars of other timeframes,
     /// into a fresh strategy handle.
+    ///
+    /// The engine reads the bars of other symbols where they are: keep @p symbols alive and
+    /// unchanged until free_strategy(). A plugin without the borrowing setter copies them, and
+    /// the chart's own bars are always copied.
     /// @throws std::runtime_error naming a missing setter or refused symbol/timeframe.
     void set_symbol_feeds(pf_strategy_t strategy, const SymbolFeeds& symbols) const;
 
@@ -212,6 +230,28 @@ public:
     /// @throws HpoError with engine code `strategy_library_incompatible` if admission is absent.
     /// @throws EngineError preserving the engine's code and raw argument JSON on refusal.
     void require_scratch_arena(pf_strategy_t strategy) const;
+
+    /// Returns whether the plugin can count and limit what a run holds in memory.
+    bool can_limit_memory() const noexcept {
+        return strategy_memory_plan_v1_ && strategy_set_cache_policy_v1_;
+    }
+
+    /// Reads what a run with the settings of @p strategy holds in memory at most. The parameters
+    /// are those of run_backtest_full(). Empty when the plugin can't say.
+    std::optional<RunMemoryPlan> memory_plan(pf_strategy_t strategy,
+                                             std::size_t bar_count,
+                                             const std::string& input_timeframe,
+                                             const std::string& script_timeframe,
+                                             std::optional<bool> bar_magnifier,
+                                             int magnifier_samples) const;
+
+    /// Limits what the next run's stores hold in memory to @p bytes, or to the engine's smallest
+    /// limit when that is more. The rest goes to the run's work files, and the results stay the
+    /// same.
+    /// @returns the limit that holds.
+    /// @throws std::runtime_error when the plugin can't limit its stores.
+    /// @throws EngineError when the engine refuses the limit for another reason.
+    std::uint64_t set_memory_limit(pf_strategy_t strategy, std::uint64_t bytes) const;
 
     /// Invokes the plugin's full backtest entry point using immutable OHLCV input.
     ///
@@ -316,6 +356,9 @@ private:
     };
     using StrategySetScratchTablesFn = int (*)(pf_strategy_t, const ScratchTablesV1*);
     using StrategyRequireScratchArenaFn = int (*)(pf_strategy_t);
+    using StrategySetCachePolicyFn = int (*)(pf_strategy_t, const pf_cache_policy_v1*);
+    using StrategyMemoryPlanFn =
+        int (*)(pf_strategy_t, const pf_memory_plan_input_v1*, pf_memory_plan_v1*);
     using RunBacktestFullFn = void (*)(pf_strategy_t,
                                        pf_bar_t*,
                                        int,
@@ -370,6 +413,8 @@ private:
     StrategySetAuxFeedFn strategy_set_aux_security_feed_ = nullptr;
     StrategySetScratchTablesFn strategy_set_scratch_tables_v1_ = nullptr;
     StrategyRequireScratchArenaFn strategy_require_report_scratch_arena_v1_ = nullptr;
+    StrategySetCachePolicyFn strategy_set_cache_policy_v1_ = nullptr;
+    StrategyMemoryPlanFn strategy_memory_plan_v1_ = nullptr;
     RunBacktestFullFn run_backtest_full_ = nullptr;
     StrategyDeclarationFn strategy_declares_bar_magnifier_ = nullptr;
     StrategyGetLastErrorFn strategy_get_last_error_ = nullptr;

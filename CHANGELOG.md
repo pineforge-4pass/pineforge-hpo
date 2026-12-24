@@ -59,6 +59,16 @@
   them. `timeout_seconds` is the wall limit of the whole study. `fail_fast` ends the study at its
   first failed trial with `stop_reason: "trial_failed"` and exit 3; the native runner gains
   `--fail-fast` for it.
+- Fixed: a study could name a winner although better settings had run out of memory. Such a trial
+  was a failed row, the exit code was 0 and nothing said so, and when a container's memory was used
+  up the whole study was lost. A trial that ends because memory or disk space ran out now runs once
+  more while no other trial runs. If it ends the same way again, the study exits 3 with its result,
+  which has `trials_out_of_room` and `out_of_room_trial_ids`. When the runs of all workers could need
+  more memory than is free, each gets an equal part and writes the rest to its files, with the same
+  results. `PINEFORGE_MEMORY_LIMIT_BYTES` sets the part of each run; before, it had no effect. Bars of
+  other symbols are read where they are and no longer copied for each run. For C++ callers
+  `BacktestConfiguration` gains `memory_limit`, and `StrategyPlugin::set_symbol_feeds()` needs its
+  bars alive until `free_strategy()`.
 - The Python `run` prints and writes the result of a study that ended with exit 3, a trial timeout
   or a failed trial, and returns 3. Before, it reported an error, and the result was lost.
 - `execution.isolation` no longer takes `processes`, and `objective.kind` no longer takes

@@ -2101,6 +2101,10 @@ def _run(
                 chunk_bytes=chunk_bytes,
                 publication_state=publication_state,
             )
+            for line in completed.stderr.splitlines():
+                # The strategy library writes there too; these lines are the runner's own.
+                if line.startswith("pineforge-hpo-native: "):
+                    print(line, file=sys.stderr, flush=True)
             return completed.returncode
         finally:
             rendered.close()
