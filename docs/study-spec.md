@@ -1325,6 +1325,8 @@ objective expression, direction and constraints. Changing the trial budget, seed
 workers, batch size, HPO version or engine/codegen pins does not change its space hash.
 This identity does **not** certify unchanged market data, fixed inputs or strategy
 behavior: the caller is responsible for keeping observations semantically comparable.
+Engine 2.0.0 gives some strategies other trades than 1.16.0, so start a new study after
+that upgrade instead of continuing an old one.
 
 The input is auto-detected as binary v2 blocks (0.6.0), terminal-trial JSONL,
 a standalone trial array, or a complete result object. Result objects combine

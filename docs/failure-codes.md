@@ -216,7 +216,7 @@ an empty engine option.
 
 | Status | Planner refusal |
 | --- | --- |
-| `boundary_unaligned` | E or F is not a nominal script open; neither is ever snapped. A start T inside a script bar is not refused since `2.0.0`: that bar is left out. |
+| `boundary_unaligned` | E or F is not a nominal script open; neither is ever snapped. A start T inside a script bar is not refused since `2.0.0`: that bar is the last pre-roll bar, and the window's script bars start with the next one. |
 | `calendar_unsupported` | The clock, session, native calendar or timeframe pairing cannot serve the request. |
 | `feed_range_invalid` | A supplied row is below F or at/after E; the bounded DatasetView route excludes these rows before calling the planner. |
 | `internal_error` | The engine planner reports an internal exception or disagreement. |
