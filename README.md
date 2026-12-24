@@ -374,6 +374,10 @@ feasible, instead of trading another market than the declared one.
 
 SIGTERM and SIGINT produce cooperative `cancelled` stops; a wall limit produces
 `deadline`. In-flight trials may finish, but unstarted candidates are not reported.
+This is how the native runner answers a signal. The Python `run` does not relay signals:
+Ctrl-C ends the runner at once and there is no result, and after a SIGTERM to the Python
+command alone the runner goes on by itself. Give `--trials-file FILE` to keep every finished
+trial on disk; a new study can go on from that file with `--warm-start`.
 Use the per-trial cap to bound a non-returning engine call. All trials now include
 `backtest.magnifier_sample_ticks_total`, including zero when no report is available.
 
@@ -449,6 +453,11 @@ pineforge-hpo run study.json --warm-start parent.result.json > continued.result.
 pineforge-hpo warm-encode --spec study.json --input parent.result.json --output parent.warm
 pineforge-hpo run study.json --warm-start parent.warm > continued.result.json
 ```
+
+Continue a study with the release that began it; after an upgrade, start a new one. A
+continuation does not compare versions, and engine 2.0.0 gives some strategies other trades
+than 1.16.0: TPE would learn from scores that the new engine does not give, and grid and
+random would skip the combinations that the old one tried.
 
 `pineforge-hpo run` accepts `--trials-out all|best-k|none` and `--best-k N`
 (default 10); omitted flags preserve all-trial retention.

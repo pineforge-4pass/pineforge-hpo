@@ -6,6 +6,9 @@
 
 - Targets engine v2.0.0 and codegen v2.0.0; engine ABI version moved from 7 to 10.
   Modules built against the earlier ABI must be rebuilt.
+- Start a new study instead of continuing one that an earlier version began: engine 2.0.0 gives
+  some strategies other trades. `--warm-start` does not refuse the old study, but TPE would learn
+  from its scores, and grid and random would skip the combinations that it tried.
 - With `syminfo.variable_tick_size`, trades use the declared tick at every price, as in
   engine 2.0.0; with 1.16.0 they followed the band.
 - The plugin loader checks for engine 2.0.0's ABI 10 before resolving public strategy
