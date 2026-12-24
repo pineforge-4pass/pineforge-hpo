@@ -53,8 +53,8 @@ SPEC.loader.exec_module(DIFF)
 
 RELEASE_VERSION = "2.0.0"
 RELEASE_GITLINKS = {
-    "external/pineforge-engine": "75761b9a92d2f7cc6bd793b74c34c20e603454e0",
-    "external/pineforge-codegen-oss": "07489943d1e2cd6ca18eccc6fbbe494476e67526",
+    "external/pineforge-engine": "0249c06f723ae95786dca5287ca82c61d1685fa0",
+    "external/pineforge-codegen-oss": "5eaf3f385517b3dfcd582b7cd7973e428e5ab8af",
 }
 
 
