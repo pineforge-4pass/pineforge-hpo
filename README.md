@@ -131,7 +131,7 @@ cmake -S . -B build \
   -DCMAKE_BUILD_TYPE=Release \
   -DPINEFORGE_ENGINE_ROOT="$PINEFORGE_ENGINE_ROOT"
 cmake --build build -j4
-ctest --test-dir build --output-on-failure
+ctest --test-dir build -j4 --output-on-failure
 
 pineforge-hpo run examples/single_strategy/study.json \
   --engine-root "$PINEFORGE_ENGINE_ROOT" \

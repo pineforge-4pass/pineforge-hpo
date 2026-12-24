@@ -12,6 +12,11 @@ The loader requires that every ancestor of the run directory is root- or user-ow
 writable by others unless sticky.
 This ancestry check does not inspect ACLs or cover a group-only owner: ownership must
 match root or the effective user, not just one of the user's groups.
+With umask 0002, the usual one of a login on Ubuntu, every folder of a checkout is
+group-writable, and a run directory below it is refused: `planner snapshot ancestry is unsafe`,
+with the folder's path and mode. `mktemp -d` makes a run directory that is accepted, with mode
+0700 below the sticky `/tmp`. To keep it in the checkout, create it with `mkdir -m 700` and run
+`chmod g-w` on each folder that the message names.
 
 The loader opens the source read-only with close-on-exec and `O_NONBLOCK`, so opening a FIFO
 never waits for a writer. It requires a regular file and copies from that held descriptor into

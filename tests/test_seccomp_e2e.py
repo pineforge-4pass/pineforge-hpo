@@ -243,6 +243,12 @@ def run_suite(args):
                 normal(off, home)
             expected_count = 1 if execution or phase == "constructor" else 4
             require(len(off_probes) == expected_count, off_probes)
+            if operation == "clone3" and all(p["errno"] == errno.ENOSYS for p in off_probes):
+                # A filter from outside, such as Docker's own, has taken the call away already.
+                rows.append({"row": name, "verdict": "not tested", "off": off_probes})
+                print(f"SKIP seccomp {name}: clone3: not offered here (ENOSYS), not tested",
+                      flush=True)
+                continue
             for probe in off_probes:
                 require(probe["operation"] == operation and probe["phase"] == phase, probe)
                 require(probe["errno"] == 0, (

@@ -146,6 +146,47 @@ fs::path private_directory(const fs::path& base, const char* label) {
     return fs::path(name.data());
 }
 
+// The loader refuses a run directory below a folder that somebody else owns or may write to.
+bool fit_for_run_directories(fs::path folder) {
+    while (true) {
+        struct stat identity {};
+        require(::stat(folder.c_str(), &identity) == 0, "cannot inspect " + folder.string());
+        if ((identity.st_uid != 0 && identity.st_uid != ::geteuid()) ||
+            ((identity.st_mode & 0022) != 0 && (identity.st_mode & S_ISVTX) == 0))
+            return false;
+        if (folder == folder.parent_path())
+            return true;
+        folder = folder.parent_path();
+    }
+}
+
+// Where the rows write: the assigned folder, or a folder of their own in the system's temporary
+// folder where the assigned one is not fit. With umask 0002, the usual one of a login on Ubuntu,
+// no folder of a build is. The refusal has a row of its own, which makes such a folder itself.
+struct RunRoot {
+    explicit RunRoot(const fs::path& assigned) : path(assigned) {
+        fs::create_directories(assigned);
+        if (fit_for_run_directories(assigned))
+            return;
+        const auto temporary = checked_path(fs::temp_directory_path(), "temporary run root write");
+        require(fit_for_run_directories(temporary),
+                "others may write to a folder above " + assigned.string() + " and above " +
+                    temporary.string() + ": set TMPDIR to a folder below which only you may write");
+        path = private_directory(temporary, "window-plan-runs");
+        own = true;
+    }
+    ~RunRoot() {
+        std::error_code ignored;
+        if (own)
+            fs::remove_all(path, ignored);
+    }
+    RunRoot(const RunRoot&) = delete;
+    RunRoot& operator=(const RunRoot&) = delete;
+
+    fs::path path;
+    bool own = false;
+};
+
 std::string read_bytes(const fs::path& path) {
     const auto checked = checked_path(path, "read");
     std::ifstream input(checked, std::ios::binary);
@@ -948,7 +989,8 @@ int main(int argc, char** argv) {
     try {
         require(argc == 3, "usage: test_window_plan FAKE_STRATEGY ASSIGNED_RUN_DIRECTORY");
         const auto fake = checked_path(argv[1], "built fake library");
-        const auto base = checked_path(argv[2], "assigned run root write");
+        const RunRoot run_root(checked_path(argv[2], "assigned run root write"));
+        const auto& base = run_root.path;
         const char* helper_env = std::getenv("PFH_WINDOW_PLAN_LIB");
         const char* required_env = std::getenv("PFH_REQUIRE_WINDOW_PLAN");
         const bool required = required_env != nullptr && std::string(required_env) == "1";
@@ -957,7 +999,6 @@ int main(int argc, char** argv) {
             require(fs::path(helper_env).is_absolute(), "PFH_WINDOW_PLAN_LIB must be absolute");
             helper_path = checked_path(helper_env, "real planner helper");
         }
-        fs::create_directories(base);
         unit_rows();
         loader_failure_rows(fake, base);
         scenario = "real-helper-availability";
