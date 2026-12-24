@@ -34,6 +34,7 @@ HOSTED_X86 = "ubuntu-24.04"
 HOSTED_ARM = "ubuntu-24.04-arm"
 MACOS_LATEST = "macos-latest"
 DEFAULT_TIMEOUT_MINUTES = 15
+COMPARE_FILES = 300
 SHA = re.compile(r"[0-9a-f]{40}")
 BOTS = frozenset(("dependabot[bot]", "pineforge-app[bot]"))
 HEAVY_JOBS = frozenset(
@@ -77,12 +78,16 @@ def is_hosted_runner(value):
     )
 
 
-class IdentityRefusal(ValueError):
-    """Only fixed identity diagnostics may be shown in public workflow logs."""
+class FixedRefusal(ValueError):
+    """Only fixed sentences may be shown in public workflow logs."""
+
+
+class IdentityRefusal(FixedRefusal):
+    """The pull request, its head or its actors are not admitted."""
 
 
 def refusal_reason(error):
-    if isinstance(error, IdentityRefusal):
+    if isinstance(error, FixedRefusal):
         return str(error)
     return "workflow or API validation failed"
 
@@ -762,50 +767,40 @@ def decode_blob(row, payload):
     return data.decode("utf-8")
 
 
-def compare_paths(response, next_page=None):
-    """Validate every compare page; only a short page proves completeness."""
+def compare_paths(response):
+    """Every path of a comparison, the origin of a renamed file included.
+
+    GitHub lists the files on the first page alone, COMPARE_FILES at most, whatever
+    the page size. A list of that length may be cut and proves nothing.
+    """
+    rows = response.get("files") if isinstance(response, dict) else None
+    if not isinstance(rows, list):
+        raise ValueError("compare file list is unreadable")
+    if not rows:
+        raise ValueError("compare file list is empty")
+    if len(rows) >= COMPARE_FILES:
+        raise FixedRefusal(
+            f"GitHub's compare lists at most {COMPARE_FILES} changed files, "
+            "so a pull request with that many can't be judged"
+        )
     paths = []
-    total, page = 0, 1
-    while True:
-        rows = response.get("files") if isinstance(response, dict) else None
-        if not isinstance(rows, list) or len(rows) > 100:
-            raise ValueError("compare page is unreadable or oversized")
-        total += len(rows)
-        if total >= 3000:
-            raise ValueError("compare file list is capped")
-        for row in rows:
-            if not isinstance(row, dict):
-                raise ValueError("compare row is unreadable")
-            if row.get("status") == "renamed" and "previous_filename" not in row:
-                raise ValueError("compare rename has no origin")
-            for key in ("filename", "previous_filename"):
-                if key not in row and key == "previous_filename":
-                    continue
-                path = row.get(key)
-                if (
-                    not isinstance(path, str)
-                    or "\0" in path
-                    or any(part in ("", ".", "..") for part in path.split("/"))
-                ):
-                    raise ValueError("compare path is invalid")
-                paths.append(path)
-        if len(rows) < 100:
-            if not paths:
-                raise ValueError("compare file list is empty")
-            return paths
-        if next_page is None:
-            raise ValueError("compare continuation is unreadable")
-        page += 1
-        try:
-            response = next_page(page)
-        except (
-            KeyError,
-            TypeError,
-            ValueError,
-            OSError,
-            subprocess.CalledProcessError,
-        ) as error:
-            raise ValueError("compare page is unreadable") from error
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("compare row is unreadable")
+        if row.get("status") == "renamed" and "previous_filename" not in row:
+            raise ValueError("compare rename has no origin")
+        for key in ("filename", "previous_filename"):
+            if key not in row and key == "previous_filename":
+                continue
+            path = row.get(key)
+            if (
+                not isinstance(path, str)
+                or "\0" in path
+                or any(part in ("", ".", "..") for part in path.split("/"))
+            ):
+                raise ValueError("compare path is invalid")
+            paths.append(path)
+    return paths
 
 
 def docs_only(paths):
@@ -934,8 +929,7 @@ def main(argv=None):
         identity = identity_from_env()
         live_identity(identity)
         repo, head, base = (identity[key] for key in ("repo", "head_sha", "base_sha"))
-        compare = f"repos/{repo}/compare/{base}...{head}?per_page=100&page="
-        paths = compare_paths(api(compare + "1"), lambda page: api(compare + str(page)))
+        paths = compare_paths(api(f"repos/{repo}/compare/{base}...{head}?per_page=1"))
         cheap = docs_only(paths)
         if args.mode == "admit":
             rows = tree_entries(api(f"repos/{repo}/git/trees/{head}?recursive=1"))
