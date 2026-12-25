@@ -1193,7 +1193,7 @@ All terminal trials additionally expose `failure_code`, `failure_args`, and
 component-owned metadata independently of the human diagnostic. See
 [Stable failure codes](failure-codes.md) for the scalar/cap rules, initialization
 failure document, optional engine getters, and checked-setting fallback. A strategy
-stopped by an empty `runtime.error()` is an `engine_error`, never a scored partial
+stopped by `runtime.error("")` is an `engine_error`, never a scored partial
 success.
 
 All terminal trials expose `backtest.magnifier_sample_ticks_total` (zero when

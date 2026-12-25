@@ -397,7 +397,7 @@ pinned baseline and remain valid after tagging.
 CI builds the 0.9.0 native runner and compares a valid three-candidate grid study
 against the current runner. Existing trial fields, including parameters, metrics,
 and objective, must have identical canonical bytes. The same generated strategy
-with an empty `runtime.error()` must reproduce the old partial-report success and
+with a `runtime.error("")` must reproduce the old partial-report success and
 be rejected by the current runner. The test also exercises checked input and
 override refusals against the real engine. Getter presence is asserted explicitly;
 the pinned older engine expects null failure metadata for the empty runtime error.
