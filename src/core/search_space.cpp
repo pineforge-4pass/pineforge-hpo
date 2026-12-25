@@ -351,7 +351,15 @@ bool RealDimension::contains(const ParameterValue& value) const noexcept {
     const double nearest = detail::pair_round(coordinate);
     const double step_tolerance =
         64.0 * std::numeric_limits<double>::epsilon() * std::max(1.0, std::abs(index));
-    return std::abs(index - nearest) <= step_tolerance;
+    if (std::abs(index - nearest) <= step_tolerance) {
+        return true;
+    }
+    // The grid's own points belong to it. Each one is rounded to a double (see real_at), and where
+    // low is many steps away from zero, that rounding is more than the tolerance in steps allows.
+    const double point = detail::math::fma(nearest, *step_, low_);
+    const double above_high =
+        detail::math::nextafter(high_, std::numeric_limits<double>::infinity());
+    return *real == (point == above_high ? high_ : point);
 }
 
 BooleanDimension::BooleanDimension(std::string name) : name_(std::move(name)) {

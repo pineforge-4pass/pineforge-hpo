@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- A search over a real range with a `step` runs every value of the range, also where the range
+  begins many steps away from zero, such as price levels from 90 to 110 in steps of 0.01. Before,
+  the check of a value refused some of them: `grid` left those combinations out, and the other
+  samplers ended with exit 1 and no result.
+
 ## 2.0.0 (2026-12-25)
 
 - Targets engine v2.0.0 and codegen v2.0.0; engine ABI version moved from 7 to 10.
