@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 2.0.2 (2026-12-25)
+
+- Engine and codegen move to v2.0.2, and nothing else changes. The engine's fix is for live runs, so
+  a search gives the results of 2.0.1, and `--warm-start` goes on with a study that 2.0.1 began.
+  The first search with the new engine builds its strategy library again.
+  Pins: `external/pineforge-engine` (`99e74e6d9817e548975174a387fae9cc9068efe8`)
+  and `external/pineforge-codegen-oss` (`09e93490ff424fb059eeed53724720be3703d130`).
+
 ## 2.0.1 (2026-12-25)
 
 - Engine and codegen stay at v2.0.0, and strategy libraries that 2.0.0 built are used as they are.

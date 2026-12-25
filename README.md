@@ -70,9 +70,9 @@ git submodule update --init \
 The Python distribution exported by `pineforge-codegen-oss` is named
 `pineforge-codegen`; its import module is `pineforge_codegen`.
 
-The gitlinks pin the releases this HPO revision targets: engine v2.0.0
-(`442bd7608f2921b8138213ea15e5c9d03843e359`, C ABI 10) and codegen v2.0.0
-(`a58dc62326cd85cdced83403c2f937473701af70`). Linux CI gates the nine-trial example, real
+The gitlinks pin the releases this HPO revision targets: engine v2.0.2
+(`99e74e6d9817e548975174a387fae9cc9068efe8`, C ABI 10) and codegen v2.0.2
+(`09e93490ff424fb059eeed53724720be3703d130`). Linux CI gates the nine-trial example, real
 multi-symbol C-ABI equality and real-artifact D7 refusal; both native CI runners require
 the independently pinned serial golden rather than silently skipping it. From 1.0.0 on,
 codegen X.Y.Z is supported only with engine vX.Y.Z: a mismatched pair may still compile,
