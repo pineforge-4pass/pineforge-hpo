@@ -577,8 +577,8 @@ class CandidateListCliTests(unittest.TestCase):
 
     # ---- external stops and the trial watchdog ------------------------------------------------
 
-    def test_sigterm_reports_missing_positions(self) -> None:
-        vectors = [vector(length) for length in (10, 11, 12, 13, 14)]
+    def signal_in_the_third_row(self, vectors, number) -> dict:
+        """Send the signal while the row of length 12 runs, let it go on, and return the result."""
         path = self.write_list(vectors)
         entered_read, entered_write = os.pipe()
         release_read, release_write = os.pipe()
@@ -594,7 +594,7 @@ class CandidateListCliTests(unittest.TestCase):
         try:
             self.assertTrue(select.select([entered_read], [], [])[0], "gate never entered")
             self.assertEqual(os.read(entered_read, 1), b"G")
-            child.send_signal(signal.SIGTERM)
+            child.send_signal(number)
             time.sleep(0.4)
             os.write(release_write, b"R")
             stdout, stderr = child.communicate()
@@ -605,12 +605,27 @@ class CandidateListCliTests(unittest.TestCase):
             for descriptor in (entered_read, release_write):
                 os.close(descriptor)
         self.assertEqual(child.returncode, 0, stderr)
-        result = json.loads(stdout)
+        return json.loads(stdout)
+
+    def test_sigterm_reports_missing_positions(self) -> None:
+        vectors = [vector(length) for length in (10, 11, 12, 13, 14)]
+        result = self.signal_in_the_third_row(vectors, signal.SIGTERM)
         self.assertEqual(result["stop_reason"], "cancelled")
         # The started row finishes; nothing after it is claimed.
         self.assertEqual([trial["trial_id"] for trial in result["trials"]], [0, 1, 2])
         block = self.assert_block(result, vectors, evaluated=3, scored=3, ranges=[[3, 4]])
         self.assertFalse(block["complete"])
+
+    def test_signal_that_was_ignored_at_the_start_stays_ignored(self) -> None:
+        vectors = [vector(length) for length in (10, 11, 12, 13, 14)]
+        for number in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(signal=number.name):
+                # The runner inherits this, as the background jobs of a script do for SIGINT.
+                self.addCleanup(signal.signal, number, signal.signal(number, signal.SIG_IGN))
+                result = self.signal_in_the_third_row(vectors, number)
+                self.assertNotEqual(result["stop_reason"], "cancelled")
+                block = self.assert_block(result, vectors, evaluated=5, scored=5, ranges=[])
+                self.assertTrue(block["complete"])
 
     def test_deadline_reports_missing_positions(self) -> None:
         vectors = [vector(length) for length in range(10, 40)]

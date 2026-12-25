@@ -68,6 +68,9 @@ inline constexpr const char* kForeignSampler = "sobol parent was not produced by
 inline constexpr const char* kNotFullHistory = "sobol parent must retain all trials (trials_out all)";
 inline constexpr const char* kBlockInvalid = "sobol parent has no valid sobol descriptor block";
 inline constexpr const char* kFieldDiffers = "sobol parent descriptor field differs: ";
+inline constexpr const char* kForeignBuild =
+    "sobol parent descriptor field differs: numeric_build_identity (another version or build of "
+    "pineforge-hpo began this study; finish it with that one, or begin it again)";
 inline constexpr const char* kNumericUnavailable =
     "sobol parent numeric build identity has no flags binding and cannot be continued";
 inline constexpr const char* kIdentityForged = "sobol parent identity does not match its descriptor";
@@ -569,7 +572,7 @@ inline SobolAdmission admit_sobol_parent(const std::filesystem::path& path,
         if (parent.seed != expected.seed) differs("seed");
         if (parent.columns != expected.columns) differs("columns");
         if (parent.space_hash != expected.space_hash) differs("space_hash");
-        if (parent.numeric_build_identity != expected.numeric_build_identity) differs("numeric_build_identity");
+        if (parent.numeric_build_identity != expected.numeric_build_identity) sobol_refuse(kForeignBuild);
         if (parent.mapper_contract != expected.mapper_contract || parent.mapper_revision != expected.mapper_revision)
             differs("mapper");
         if (expected.scramble == SobolScramble::DigitalShift) {

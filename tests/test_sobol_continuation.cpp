@@ -684,7 +684,10 @@ void test_descriptor_forgery_is_refused() {
     const Env other(mixed_space(), SobolScramble::DigitalShift, 0x1235ULL, std::string(kNumeric));
     expect_refusal(env, make_document(other, {}, range(0, 4)), field_differs("seed"), "a self-consistent foreign seed");
     const Env other_numeric(mixed_space(), SobolScramble::DigitalShift, 0x1234ULL, std::string("portable-sobol-v1;other"));
-    expect_refusal(env, make_document(other_numeric, {}, range(0, 4)), field_differs("numeric_build_identity"),
+    // After an upgrade a user meets this one, so it also says what to do.
+    expect_refusal(env, make_document(other_numeric, {}, range(0, 4)),
+                   field_differs("numeric_build_identity (another version or build of pineforge-hpo began this study; "
+                                 "finish it with that one, or begin it again)"),
                    "a self-consistent foreign build");
     // The flags marker on the run's own side: the identity cannot be continued (N11).
     const Env unbound(mixed_space(), SobolScramble::DigitalShift, 0x1234ULL, std::string(kNumeric) + ";flags_sha256:unavailable");

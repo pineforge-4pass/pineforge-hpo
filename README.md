@@ -374,10 +374,11 @@ feasible, instead of trading another market than the declared one.
 
 SIGTERM and SIGINT produce cooperative `cancelled` stops; a wall limit produces
 `deadline`. In-flight trials may finish, but unstarted candidates are not reported.
-This is how the native runner answers a signal. The Python `run` does not relay signals:
-Ctrl-C ends the runner at once and there is no result, and after a SIGTERM to the Python
-command alone the runner goes on by itself. Give `--trials-file FILE` to keep every finished
-trial on disk; a new study can go on from that file with `--warm-start`.
+The Python `run` passes both signals on to the native runner, publishes its result, and ends
+with its exit code. Another signal, at least one second after the first, kills the runner, and
+then there is no result. A signal that was ignored when the command started stays ignored, as
+SIGINT is for the background jobs of a script. Give `--trials-file FILE` to keep every
+finished trial on disk in any case; a new study can go on from that file with `--warm-start`.
 Use the per-trial cap to bound a non-returning engine call. All trials now include
 `backtest.magnifier_sample_ticks_total`, including zero when no report is available.
 
