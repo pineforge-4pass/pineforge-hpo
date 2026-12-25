@@ -534,10 +534,26 @@ def load_warm_start(
         raise WarmStartError(f"warm-start incompatible: {error}") from error
 
 
+# The native runner reads a longer JSON parent: it keeps a few words a trial in memory, where
+# Python's JSON objects take many times the file's size.
+_NATIVE_JSON_BYTES = 32 * 1024 * 1024
+
+
 def is_binary_warm(path: str | Path) -> bool:
     """Detect binary input without reading its payload or interpreting JSON."""
     with Path(path).expanduser().open("rb") as source:
         return source.read(1) == b"P"
+
+
+def is_long_json_warm(path: str | Path) -> bool:
+    """Whether the native runner alone reads this JSON parent."""
+    try:
+        return (
+            not is_binary_warm(path)
+            and Path(path).expanduser().stat().st_size > _NATIVE_JSON_BYTES
+        )
+    except OSError as error:
+        raise WarmStartError(f"warm-start incompatible: {error}") from error
 
 
 def warm_start_metadata(
@@ -547,9 +563,10 @@ def warm_start_metadata(
     native: str | Path | None = None,
     defer_symbol_feeds: bool = False,
 ) -> dict[str, Any]:
-    """Inspect sampler history; binary validation stays in the native mmap loader."""
+    """Inspect sampler history; the native runner reads binary files and long JSON files."""
+    long_json = is_long_json_warm(path)
     try:
-        if is_binary_warm(path):
+        if long_json or is_binary_warm(path):
             from .cli import _resolve_native
 
             process = subprocess.run(
@@ -561,6 +578,7 @@ def warm_start_metadata(
                     "--warm-start",
                     str(Path(path).expanduser().resolve()),
                     "--warm-details",
+                    *(["--warm-digest"] if long_json else []),
                     *(["--defer-symbol-feeds"] if defer_symbol_feeds else []),
                 ],
                 capture_output=True,

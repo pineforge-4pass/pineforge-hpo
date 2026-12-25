@@ -516,7 +516,11 @@ there is no file footer or total-file trial count to rewrite. IDs are uint64 to
 preserve the existing ID domain. The app can use the dependency-free
 `pineforge_hpo.warm_binary.write_warm_block` reference writer for each ingested chunk.
 Keep the app's per-object SHA-256 and keep mapped files immutable during a run.
-JSON warm inputs remain accepted in 0.7.0 (with their existing 256-MiB cap).
+JSON warm inputs may have any length: the search keeps a few words a trial in memory.
+The text of one above 32 MiB waits in a file without a name, which needs as much room as
+the parent. `pineforge-hpo run` puts it into `TMPDIR`, or into `/tmp` when `TMPDIR` is not
+set: name another folder there if your `/tmp` is small. The native runner puts it beside
+`--output`. Where there is no room for it, up to 256 MiB stay in memory.
 Binary input currently requires `execution.pruner=none`; use JSON for rung history.
 See the [byte-level v2 specification](docs/study-spec.md)
 and [resource benchmark](benchmarks/warm/README.md).

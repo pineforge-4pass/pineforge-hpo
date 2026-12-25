@@ -21,9 +21,6 @@ inline constexpr std::array<unsigned char, 8> warm_state_magic{
 
 inline constexpr std::array<unsigned char, 8> warm_magic{'P', 'F', 'H', 'W', 'A', 'R', 'M', 0};
 inline constexpr std::uint64_t warm_null = 0x7ff8000000000000ULL;
-inline constexpr std::array<const char*, 9> warm_states{
-    "ok", "constraint_violation", "engine_error", "objective_error", "constraint_error",
-    "trial_error", "trial_timeout", "pruned", "partial"};
 
 inline std::vector<std::size_t> warm_constraint_order(const Json& recorded) {
     const auto& constraints = field(field(recorded, "objective"), "constraints").items;
@@ -153,7 +150,8 @@ private:
 
 class WarmMapping final {
 public:
-    explicit WarmMapping(const std::filesystem::path& path) {
+    // `overwritten`: the run writes one of its own files over this one, so its bytes are copied.
+    explicit WarmMapping(const std::filesystem::path& path, bool overwritten = false) {
         const auto descriptor = ::open(path.c_str(), O_RDONLY);
         if (descriptor < 0)
             throw TypedHpoError<std::runtime_error>("hpo_input_file_invalid", {},
@@ -172,6 +170,14 @@ public:
 #endif
         auto* mapping = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, descriptor, 0);
         ::close(descriptor);
+        if (overwritten && mapping != MAP_FAILED) {
+            auto* const copy = ::mmap(nullptr, size, PROT_READ | PROT_WRITE,
+                                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (copy != MAP_FAILED)
+                std::memcpy(copy, mapping, size);
+            ::munmap(mapping, size);
+            mapping = copy;
+        }
         if (mapping == MAP_FAILED)
             throw TypedHpoError<std::runtime_error>("hpo_study_spec_invalid", {{"reason", "study"}},
                                                     "cannot map binary warm input");
@@ -186,11 +192,12 @@ public:
     std::size_t size = 0;
 };
 
-class BinaryWarmSource final : public WarmStartSource {
+class BinaryWarmSource final : public WarmTrials {
 public:
     BinaryWarmSource(const std::filesystem::path& path, const SearchSpace& space,
-                     const Json& recorded, const ContinuationDataContext* data_context = nullptr)
-        : mapping_(path), space_(space) {
+                     const Json& recorded, const ContinuationDataContext* data_context = nullptr,
+                     bool overwritten = false)
+        : mapping_(path, overwritten), space_(space) {
         if (data_context)
             data_context_ = *data_context;
         std::map<std::string, Dimension> sorted;
@@ -421,14 +428,16 @@ public:
             ? codecs_[column].decode(warm_integer<std::uint32_t>(bytes))
             : ParameterValue(warm_real(bytes));
     }
-    std::optional<double> objective(std::uint64_t row) const override {
+    std::uint8_t state(std::uint64_t row) const override {
         const auto [block, local] = locate(raw_row(row));
-        const auto value = warm_real(block->objectives + local * 8);
-        return block->states[local] == 0 && std::isfinite(value)
-            ? std::optional<double>(value) : std::nullopt;
+        return block->states[local];
     }
-    std::uint64_t tried_count() const noexcept { return tried_.size(); }
-    bool contains(const Candidate& candidate) const {
+    double recorded_objective(std::uint64_t row) const override {
+        const auto [block, local] = locate(raw_row(row));
+        return warm_real(block->objectives + local * 8);
+    }
+    std::uint64_t tried_count() const noexcept override { return tried_.size(); }
+    bool contains(const Candidate& candidate) const override {
         std::vector<double> values;
         values.reserve(codecs_.size());
         for (const auto& codec : codecs_) {
@@ -448,7 +457,7 @@ public:
             [&](auto row, int) { return compare_value(row) < 0; });
         return found != tried_.end() && compare_value(*found) == 0;
     }
-    std::uint64_t ordinal(const SearchSpace& space, std::uint64_t row) const {
+    std::uint64_t ordinal(const SearchSpace& space, std::uint64_t row) const override {
         std::uint64_t result = 0;
         for (const auto column : columns_) {
             if (codecs_[column].encoding != 1)
@@ -458,7 +467,7 @@ public:
         }
         return result;
     }
-    Json record(std::uint64_t row) const {
+    Json record(std::uint64_t row) const override {
         const auto [block, local] = locate(raw_row(row));
         auto result = object_json();
         result.members["trial_id"] = Json::number(std::to_string(id(row)));
@@ -482,7 +491,7 @@ public:
             data_context_->annotate_row(result);
         return result;
     }
-    std::string digest() const {
+    std::string digest() const override {
         return sha256(std::string_view(reinterpret_cast<const char*>(mapping_.bytes),
                                        mapping_.size));
     }
@@ -584,26 +593,6 @@ private:
     std::optional<ContinuationDataContext> data_context_;
 };
 
-inline std::uint64_t WarmHistory::size() const {
-    return binary ? binary->size() : observations.size();
-}
-inline std::uint64_t WarmHistory::tried_count() const {
-    return binary ? binary->tried_count() : tried.size();
-}
-inline bool WarmHistory::contains(const Candidate& candidate) const {
-    return binary ? binary->contains(candidate) : tried.count(candidate_key(candidate)) != 0;
-}
-inline std::uint64_t WarmHistory::ordinal(const SearchSpace& space, std::uint64_t row) const {
-    return binary ? binary->ordinal(space, row) :
-        space.candidate_ordinal(observations.at(static_cast<std::size_t>(row)).candidate);
-}
-inline Json WarmHistory::record(const SearchSpace&, std::uint64_t row) const {
-    return binary ? binary->record(row) : records.at(static_cast<std::size_t>(row));
-}
-inline std::string WarmHistory::source_digest() const {
-    return binary ? binary->digest() : source_sha256;
-}
-
 inline bool binary_warm_file(const std::filesystem::path& path) {
     std::ifstream input(path, std::ios::binary);
     std::array<unsigned char, 8> prefix{};
@@ -611,28 +600,36 @@ inline bool binary_warm_file(const std::filesystem::path& path) {
     return input.gcount() != 0 && prefix[0] == 'P';
 }
 
+// `output` decides where the work file of a long JSON parent goes; `overwritten` is for a binary
+// one, which is not copied otherwise (see WarmMapping).
 inline WarmHistory load_warm_history(const std::filesystem::path& path,
                                      const SearchSpace& space, const Json& recorded,
-                                     const ContinuationDataContext* data_context = nullptr) {
+                                     const ContinuationDataContext* data_context = nullptr,
+                                     const std::filesystem::path& output = {},
+                                     bool overwritten = false) {
     if (path.empty() || !binary_warm_file(path))
-        return load_json_warm_history(path, space, recorded, data_context);
+        return load_json_warm_history(path, space, recorded, data_context, output);
     try {
         WarmHistory history;
-        auto source = std::make_shared<BinaryWarmSource>(path, space, recorded, data_context);
+        auto source = std::make_shared<BinaryWarmSource>(path, space, recorded, data_context,
+                                                         overwritten);
         if (data_context)
             history.data_context = *data_context;
         history.completed = source->completed;
         history.feasible = source->feasible;
         history.sampler_state = source->sampler_state;
         history.next_id = source->id(source->size() - 1) + 1;
-        history.binary = std::move(source);
+        history.trials = std::move(source);
+        history.binary = true;
         return history;
     } catch (const std::exception& error) {
         throw WarmStartError(error.what());
     }
 }
 
-inline void validate_warm_history_context(const WarmHistory& history, const SearchSpace& space,
+// Whether a history belongs to this context. Every trial was held against the history's own one
+// when it was read.
+inline void validate_warm_history_context(const WarmHistory& history,
                                           const ContinuationDataContext* context) {
     if (context) {
         if (!history.data_context ||
@@ -640,12 +637,6 @@ inline void validate_warm_history_context(const WarmHistory& history, const Sear
             throw WarmStartError("missing or differing data_context_sha256");
     } else if (history.data_context) {
         throw WarmStartError("bound parent requires a data context; binding cannot be dropped");
-    }
-    for (std::uint64_t index = 0; index < history.size(); ++index) {
-        const auto row = history.record(space, index);
-        validate_warm_data_context(row, context, true);
-        if (context)
-            context->validate_row(row);
     }
 }
 
@@ -655,13 +646,32 @@ inline void warm_write_integer(std::ostream& output, Integer value) {
         output.put(static_cast<char>(value >> (byte * 8)));
 }
 
-inline void warm_write_real(std::ostream& output, const Json& value) {
+// Anything but a finite number is written as nothing.
+inline void warm_write_real(std::ostream& output, double value) {
     std::uint64_t bits = warm_null;
-    if (value.kind != Json::Kind::Null) {
-        const auto real = value.real();
-        std::memcpy(&bits, &real, sizeof(bits));
-    }
+    if (std::isfinite(value))
+        std::memcpy(&bits, &value, sizeof(bits));
     warm_write_integer(output, bits);
+}
+
+// The constraint values of these trials, `columns` of them for each, NaN where one has none.
+inline std::vector<double> warm_constraint_values(const WarmTrials& trials, std::uint64_t begin,
+                                                  std::uint64_t count, std::size_t columns) {
+    std::vector<double> result(static_cast<std::size_t>(warm_multiply(count, columns)),
+                               std::numeric_limits<double>::quiet_NaN());
+    for (std::uint64_t row = 0; columns != 0 && row < count; ++row) {
+        const auto record = trials.record(begin + row);
+        const auto* values = record.find("constraint_values");
+        if (!values)
+            continue;
+        if (values->kind != Json::Kind::Array || values->items.size() != columns)
+            throw TypedHpoError<std::runtime_error>("hpo_study_spec_invalid", {{"reason", "study"}},
+                                                    "constraint column counts do not match study");
+        for (std::size_t column = 0; column < columns; ++column)
+            if (values->items[column].kind != Json::Kind::Null)
+                result[row * columns + column] = values->items[column].real();
+    }
+    return result;
 }
 
 inline void encode_warm_history(const std::filesystem::path& path, const SearchSpace& space,
@@ -674,13 +684,17 @@ inline void encode_warm_history(const std::filesystem::path& path, const SearchS
             throw TypedHpoError<std::runtime_error>(
                 "hpo_study_spec_invalid", {{"reason", "study"}},
                 "binary warm input must contain at least one trial");
-        validate_warm_history_context(history, space, data_context);
-        std::map<std::string, Dimension> sorted;
-        for (const auto& dimension : space.dimensions())
-            sorted.emplace(std::string(dimension_name(dimension)), dimension);
+        validate_warm_history_context(history, data_context);
+        const auto& trials = *history.trials;
+        std::map<std::string, std::size_t> sorted;  // the name and the place in the space
+        for (std::size_t index = 0; index < space.dimensions().size(); ++index)
+            sorted.emplace(std::string(dimension_name(space.dimensions()[index])), index);
         std::vector<WarmParameterCodec> codecs;
-        for (const auto& entry : sorted)
-            codecs.emplace_back(entry.second);
+        std::vector<std::size_t> places;
+        for (const auto& entry : sorted) {
+            codecs.emplace_back(space.dimensions()[entry.second]);
+            places.push_back(entry.second);
+        }
         const auto constraints = field(field(recorded, "objective"), "constraints").items.size();
         const auto constraint_order = warm_constraint_order(recorded);
         const auto hash = space_hash(recorded);
@@ -733,48 +747,24 @@ inline void encode_warm_history(const std::filesystem::path& path, const SearchS
                         data_context->data_context_sha256().substr(index * 2, 2), nullptr, 16)));
             }
             for (std::uint64_t row = begin; row < begin + count; ++row)
-                warm_write_integer(output, history.binary ? history.binary->id(row) :
-                    history.observations[row].candidate.id);
-            for (std::uint64_t row = begin; row < begin + count; ++row) {
-                const auto temporary_record = history.binary ? history.record(space, row) : Json{};
-                const auto& record = history.binary ? temporary_record : history.records[row];
-                const auto state = field(record, "status").text();
-                const auto found = std::find(warm_states.begin(), warm_states.end(), state);
-                output.put(static_cast<char>(std::distance(warm_states.begin(), found)));
-            }
-            for (const auto& codec : codecs) {
+                warm_write_integer(output, trials.id(row));
+            for (std::uint64_t row = begin; row < begin + count; ++row)
+                output.put(static_cast<char>(trials.state(row)));
+            for (std::size_t column = 0; column < codecs.size(); ++column) {
                 for (std::uint64_t row = begin; row < begin + count; ++row) {
-                    const auto temporary_observation = history.binary
-                        ? history.binary->observation(space, row) : WarmStartObservation{};
-                    const auto& observation = history.binary
-                        ? temporary_observation : history.observations[row];
-                    const auto& value = observation.candidate.values.at(codec.name());
-                    if (codec.encoding == 1)
-                        warm_write_integer(output, codec.encode(value));
+                    const auto value = trials.parameter(row, places[column]);
+                    if (codecs[column].encoding == 1)
+                        warm_write_integer(output, codecs[column].encode(value));
                     else
-                        warm_write_real(output, scalar_json(value));
+                        warm_write_real(output, std::get<double>(value));
                 }
             }
-            for (std::uint64_t row = begin; row < begin + count; ++row) {
-                const auto temporary_record = history.binary ? history.record(space, row) : Json{};
-                const auto& record = history.binary ? temporary_record : history.records[row];
-                warm_write_real(output, field(record, "objective"));
-            }
-            for (std::size_t column = 0; column < constraints; ++column) {
-                for (std::uint64_t row = begin; row < begin + count; ++row) {
-                    const auto temporary_record = history.binary
-                        ? history.record(space, row) : Json{};
-                    const auto& record = history.binary ? temporary_record : history.records[row];
-                    const auto* values = record.find("constraint_values");
-                    if (values && (values->kind != Json::Kind::Array ||
-                                   values->items.size() != constraints))
-                        throw TypedHpoError<std::runtime_error>(
-                            "hpo_study_spec_invalid", {{"reason", "study"}},
-                            "constraint column counts do not match study");
-                    warm_write_real(output, values && column < values->items.size()
-                        ? values->items[constraint_order[column]] : Json{});
-                }
-            }
+            for (std::uint64_t row = begin; row < begin + count; ++row)
+                warm_write_real(output, trials.recorded_objective(row));
+            const auto values = warm_constraint_values(trials, begin, count, constraints);
+            for (std::size_t column = 0; column < constraints; ++column)
+                for (std::uint64_t row = 0; row < count; ++row)
+                    warm_write_real(output, values[row * constraints + constraint_order[column]]);
             begin += count;
         }
         if (!history.sampler_state.empty()) {

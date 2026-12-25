@@ -1482,7 +1482,7 @@ public:
                 options.warm_history->size();
             if (finite_) {
                 for (std::uint64_t row = 0; row < options.warm_history->size(); ++row)
-                    ordinals_.insert(options.warm_history->ordinal(space, row));
+                    ordinals_.insert(options.warm_history->trials->ordinal(space, row));
             }
         }
     }
@@ -2464,11 +2464,11 @@ pfh::detail::ResultDocument render_results(
     }
     out << ",\n  \"trials\": [\n";
 
-    std::string before_trials;
-    auto* spool = archive.spool();
-    if (spool) {
+    pfh::detail::ResultDocument document;
+    if (auto* spool = archive.spool()) {
         spool->seal(archive.completed);
-        before_trials = out.str();
+        document.trials = spool;
+        document.before_trials = out.str();
         out.str(std::string{});
     } else {
         for (std::size_t i = 0; options.trials_out != "none" && i < trials.size(); ++i) {
@@ -2536,24 +2536,25 @@ pfh::detail::ResultDocument render_results(
         }
         if (options.trials_out == "all") {
             out << ",\n  \"warm_start_trials\": [";
-            for (std::uint64_t index = 0; index < warm.size(); ++index) {
-                if (index)
-                    out << ',';
-                auto record = warm.record(space, index);
-                if (options.row_space != RowSpace::kFull) {
+            document.before_parents = out.str();
+            out.str(std::string{});
+            document.parents = warm.size();
+            document.parent_row = [trials = warm.trials, row_space = options.row_space,
+                                   space_hash = options.space_hash](std::uint64_t index) {
+                auto record = trials->record(index);
+                if (row_space != RowSpace::kFull) {
                     record.members.erase("space");
-                    if (options.row_space == RowSpace::kHash) {
+                    if (row_space == RowSpace::kHash) {
                         record.members["space_hash_version"] = pfh::detail::Json::number(
                             std::to_string(pfh::detail::space_hash_version));
-                        record.members["space_hash"] =
-                            pfh::detail::Json::string(options.space_hash);
+                        record.members["space_hash"] = pfh::detail::Json::string(space_hash);
                     } else {
                         record.members.erase("space_hash_version");
                         record.members.erase("space_hash");
                     }
                 }
-                out << pfh::detail::dump_json(record);
-            }
+                return pfh::detail::dump_json(record);
+            };
             out << ']';
         }
     }
@@ -2617,7 +2618,8 @@ pfh::detail::ResultDocument render_results(
         out << ",\n  \"candidate_list\": "
             << pfh::detail::candidate_list_json(*options.candidate_list, *archive.coverage());
     out << "\n}\n";
-    return {std::move(before_trials), out.str(), spool};
+    document.end = out.str();
+    return document;
 }
 
 void write_result_file(const Options& options, const pfh::detail::ResultDocument& json) {
@@ -2659,7 +2661,7 @@ pfh::detail::ResultDocument append_process_failure(pfh::detail::ResultDocument j
         try {
             std::rethrow_exception(failure);
         } catch (const std::exception& error) {
-            json.after_trials.insert(json.after_trials.rfind('}'), ",\"failure\":" +
+            json.end.insert(json.end.rfind('}'), ",\"failure\":" +
                 pfh::detail::failure_json(error, exit_code));
         }
     }
@@ -2856,6 +2858,14 @@ bool same_dataset_file(const std::filesystem::path& input,
            std::filesystem::absolute(output).lexically_normal();
 }
 
+// Whether the run writes one of its own files over this one.
+bool overwrites(const Options& options, const std::filesystem::path& path) {
+    const auto same = [&](const std::filesystem::path& output) {
+        return !output.empty() && same_dataset_file(path, output);
+    };
+    return same(options.trials_file) || same(options.output) || same(options.scheduler_stats);
+}
+
 void refuse_mapped_output_aliases(
     const Options& options, const std::vector<std::filesystem::path>& inputs) {
     const std::pair<const char*, const std::filesystem::path*> outputs[] = {
@@ -3047,7 +3057,7 @@ PreparedStudy prepare(Options options) {
     if (options.sampler == "candidates") {
         // Whole-file admission before any symbol feed, plugin, dataset or trial work.
         auto list = pfh::detail::load_candidate_list(options.candidates, space,
-                                                     options.fixed_inputs);
+                                                     options.fixed_inputs, options.output);
         // An explicit budget must be N and N is positive, so an explicit 0 is refused; zero
         // keeps its "not given" meaning for every other sampler.
         if (options.max_trials_given && options.max_trials == 0)
@@ -3125,13 +3135,15 @@ PreparedStudy prepare(Options options) {
             // to another history shape. Sobol samples with replacement, so no finite-space
             // exhaustion test applies, and admission already checked the trial-ID budget.
             auto admission = pfh::detail::admit_sobol_parent(
-                options.warm_start, space, recorded, *options.sobol_descriptor, options.max_trials);
+                options.warm_start, space, recorded, *options.sobol_descriptor, options.max_trials,
+                options.output);
             options.sobol_first_index = admission.next_id;
             options.sobol_parent_exact = admission.parent_exact;
             warm = std::make_shared<pfh::detail::WarmHistory>(std::move(admission.history));
         } else {
-            warm = std::make_shared<pfh::detail::WarmHistory>(
-                pfh::detail::load_warm_history(options.warm_start, space, recorded));
+            warm = std::make_shared<pfh::detail::WarmHistory>(pfh::detail::load_warm_history(
+                options.warm_start, space, recorded, nullptr, options.output,
+                overwrites(options, options.warm_start)));
         }
         if (warm->binary && options.pruner != pfh::PrunerKind::None)
             throw pfh::detail::WarmStartError("binary history has no pruning rungs");
@@ -3269,11 +3281,9 @@ struct TrialContextPlan {
 
 bool restore_context_tpe_history(
     pfh::TpeSampler& sampler, const pfh::detail::WarmHistory& history,
-    const pfh::SearchSpace& space, const pfh::detail::ContinuationDataContext& context,
-    const std::string& checkpoint) {
-    pfh::detail::validate_warm_history_context(history, space, &context);
-    return history.binary ? sampler.warm_start(history.binary, checkpoint)
-                          : sampler.warm_start(history.observations, checkpoint);
+    const pfh::detail::ContinuationDataContext& context, const std::string& checkpoint) {
+    pfh::detail::validate_warm_history_context(history, &context);
+    return sampler.warm_start(history.trials, checkpoint);
 }
 
 // Internal prepared studies can bypass prepare(), so admission belongs before even the
@@ -3282,7 +3292,7 @@ void admit_context_continuation(Options& options, const pfh::SearchSpace& space,
                                  pfh::Pruner& pruner) {
     if (!options.context_selector) {
         if (options.warm_history && options.warm_history->data_context)
-            pfh::detail::validate_warm_history_context(*options.warm_history, space, nullptr);
+            pfh::detail::validate_warm_history_context(*options.warm_history, nullptr);
         return;
     }
     if (!options.warm_history && options.warm_start.empty())
@@ -3299,13 +3309,15 @@ void admit_context_continuation(Options& options, const pfh::SearchSpace& space,
         if (options.symbol_feeds_record)
             recorded.members["symbol_feeds"] = *options.symbol_feeds_record;
         auto history = std::make_shared<const pfh::detail::WarmHistory>(
-            pfh::detail::load_warm_history(options.warm_start, space, recorded, &context));
+            pfh::detail::load_warm_history(options.warm_start, space, recorded, &context,
+                                           options.output,
+                                           overwrites(options, options.warm_start)));
         for (const auto& scores : history->rung_scores)
             pruner.observe(scores);
         options.warm_history = std::move(history);
     }
     const auto& history = *options.warm_history;
-    pfh::detail::validate_warm_history_context(history, space, &context);
+    pfh::detail::validate_warm_history_context(history, &context);
     std::optional<std::uint64_t> finite;
     try {
         finite = space.finite_cardinality();
@@ -3760,11 +3772,10 @@ StudyResult run_study_contexts(
                     const pfh::detail::ContinuationDataContext context(
                         options.context_selector->catalogue().canonical_descriptor());
                     options.tpe_warm_restored = restore_context_tpe_history(
-                        sampler, *options.warm_history, space, context, state);
+                        sampler, *options.warm_history, context, state);
                 } else {
-                    options.tpe_warm_restored = options.warm_history->binary
-                        ? sampler.warm_start(options.warm_history->binary, state)
-                        : sampler.warm_start(options.warm_history->observations, state);
+                    options.tpe_warm_restored =
+                        sampler.warm_start(options.warm_history->trials, state);
                 }
             } catch (const std::exception& error) {
                 throw pfh::detail::WarmStartError(error.what());
@@ -3780,7 +3791,7 @@ StudyResult run_study_contexts(
             options.tpe_sampler_state = sampler.sampler_state();
         duplicate_proposals_skipped.store(sampler.duplicate_proposals_skipped());
     } else if (options.sampler == "candidates") {
-        pfh::detail::CandidateListCursor cursor(*options.candidate_list);
+        pfh::detail::CandidateListCursor cursor(*options.candidate_list, space);
         evaluate_loop([&]() -> std::optional<pfh::Candidate> { return cursor.next(); },
                       [](const TrialRecord&) {});
     } else if (options.sampler == "sobol") {
@@ -4011,7 +4022,8 @@ int main(int argc, char** argv) {
                 usage_error("warm-encode requires --spec, --input and --output");
             const auto recorded = pfh::detail::space_with_symbol_feeds(spec, symbol_feeds);
             const auto space = pfh::detail::search_space_from_recorded(recorded);
-            const auto history = pfh::detail::load_warm_history(input, space, recorded);
+            const auto history =
+                pfh::detail::load_warm_history(input, space, recorded, nullptr, output);
             pfh::detail::encode_warm_history(output, space, recorded, history, block_trials);
             return 0;
         }

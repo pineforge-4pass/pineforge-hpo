@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- A list of candidates may have any length. Before, it could have 50,000 lines and 32 MiB.
+- `--warm-start` takes a JSON parent of any length: a complete result, its `trials` array or a
+  trials file. Before, one above 256 MiB was refused with exit 4. A search now keeps a few words a
+  trial of its parent in memory, where it kept every row.
+- A list or a JSON parent is read at the start alone, so it may change after that. Its text, when
+  above 32 MiB, waits in a file without a name until the search has ended. `pineforge-hpo run` puts
+  that file into `TMPDIR`, or into `/tmp` when `TMPDIR` is not set; the native runner and the jailed
+  profile put it beside `--output`. Where there is no room for it, up to 256 MiB stay in memory.
+
 ## 2.0.2 (2026-12-25)
 
 - Engine and codegen move to v2.0.2, and nothing else changes. The engine's fix is for live runs, so

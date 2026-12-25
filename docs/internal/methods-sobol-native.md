@@ -86,12 +86,11 @@ Order, cheap before heavy:
    unique; `first_index` must be 0 without ancestors and the largest ancestor ID plus one otherwise; no
    part ID may be below it; `next_index` must be `first_index` for an empty part and the largest part ID
    plus one otherwise; `exact_stream` is recomputed from the rows and any contradiction is refused.
-4. The generic loader (`load_json_warm_history`) runs unchanged: space and objective identity, symbol
-   feeds, statuses, parameter validity and canonicalization, and the same 256 MiB caps.
-5. The loader re-reads the file, so its content digest must equal the digest taken in step 1.
-6. Every row, ancestors included, must equal `SobolSampler::at(trial_id)` under the descriptor, bit for
+4. The generic loader's checks (`admit_json_parent`) run on the same bytes: space and objective
+   identity, symbol feeds, statuses, parameter validity and canonicalization.
+5. Every row, ancestors included, must equal `SobolSampler::at(trial_id)` under the descriptor, bit for
    bit for reals. A forged row is refused; metadata can never make it exact.
-7. Budget: `next_id` must not be 2^64-1 and `max_trials` must not exceed 2^64-1 minus `next_id`.
+6. Budget: `next_id` must not be 2^64-1 and `max_trials` must not exceed 2^64-1 minus `next_id`.
 
 Gapped, cancelled and timed-out parents are admitted with `parent_exact` false. A parent whose combined
 rows are exactly IDs 0 to `next_id - 1` yields `parent_exact` true, and the child's parameter stream is
@@ -131,9 +130,6 @@ Line numbers refer to the baseline `main.cpp` of commit `d2f83326`.
   the `--sobol-scramble` flag (spellings from `sobol_scramble_from_name`).
 - CMake: register `tests/test_sobol_continuation.cpp` with include directories `src/cli`, `src/core`,
   `include`, the definition `PFH_SOBOL_CONTINUATION_FIXTURES`, and link `PineForgeHPO::core`.
-- Optional, performance only: a loader entry point that accepts an already parsed document and its
-  content digest would avoid parsing a large parent twice. Correctness does not need it: the digest guard
-  in step 5 makes the double read safe.
 - Doxygen: `Doxyfile` recurses over `docs` with warnings as errors, so this note is part of that gate;
   the owner may prefer to add `*/docs/internal/*` to `EXCLUDE_PATTERNS`.
 
@@ -142,8 +138,6 @@ Line numbers refer to the baseline `main.cpp` of commit `d2f83326`.
 - The verified Sobol numeric build identity (source and flag binding) is the final integrator's input.
 - A parent containing subnormal real parameters depends on how `Json::real()` treats `ERANGE` from
   `std::stod`; that is the generic loader's behavior and outside this helper.
-- `kChanged` (the file changed between the two reads) is reachable only with a concurrent writer and is
-  not exercised by the unit tests.
 
 ## Proof commands for the spot box
 

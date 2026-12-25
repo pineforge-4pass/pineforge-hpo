@@ -4,18 +4,30 @@
 
 #include "json.hpp"
 #include "sha256.hpp"
+#include "work_file.hpp"
 #include "../core/sampler_checkpoint.hpp"
 
 #include <pineforge/hpo/sampler.hpp>
 #include <algorithm>
+#include <array>
+#include <cerrno>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <limits>
+#include <memory>
+#include <numeric>
+#include <optional>
 #include <set>
 #include <sstream>
-#include <unordered_set>
+#include <string_view>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace pineforge::hpo::detail {
 
@@ -354,9 +366,14 @@ inline std::string symbol_feeds_identity(const Json* record) {
     return sha256(dump_json(normalized));
 }
 
+// The Python command asks for a history before it has read the feeds; the run compares them.
+inline bool symbol_feeds_deferred(const Json& current) {
+    const auto* deferred = current.find("_defer_symbol_feeds");
+    return deferred && deferred->kind == Json::Kind::Bool && deferred->value == "true";
+}
+
 inline void validate_symbol_feeds_identity(const Json* parent, const Json& current) {
-    if (const auto* deferred = current.find("_defer_symbol_feeds");
-        deferred && deferred->kind == Json::Kind::Bool && deferred->value == "true")
+    if (symbol_feeds_deferred(current))
         return;
     if (symbol_feeds_identity(parent) != symbol_feeds_identity(current.find("symbol_feeds")))
         throw TypedHpoError<std::runtime_error>(
@@ -604,7 +621,7 @@ inline std::string read_document(const std::filesystem::path& path) {
         if (result.size() > 256 * 1024 * 1024)
             throw TypedHpoError<std::runtime_error>(
                 "hpo_input_file_invalid", {},
-                "warm-start document exceeds 256 MiB; use JSONL shards");
+                "document exceeds 256 MiB: " + path.string());
     }
     if (input.bad())
         throw TypedHpoError<std::runtime_error>("hpo_input_file_invalid", {},
@@ -612,45 +629,264 @@ inline std::string read_document(const std::filesystem::path& path) {
     return result;
 }
 
-class BinaryWarmSource;
+// The states of a recorded trial; the binary form holds a state's place in this list.
+inline constexpr std::array<const char*, 9> warm_states{
+    "ok", "constraint_violation", "engine_error", "objective_error", "constraint_error",
+    "trial_error", "trial_timeout", "pruned", "partial"};
+
+// The recorded trials of a parent, in the order of their IDs.
+class WarmTrials : public WarmStartSource {
+public:
+    virtual std::uint8_t state(std::uint64_t row) const = 0;  // a place in warm_states
+    // What the trial records, whatever its state; NaN for nothing.
+    virtual double recorded_objective(std::uint64_t row) const = 0;
+    virtual Json record(std::uint64_t row) const = 0;
+    virtual std::uint64_t ordinal(const SearchSpace& space, std::uint64_t row) const {
+        return space.candidate_ordinal(observation(space, row).candidate);
+    }
+    virtual std::uint64_t tried_count() const noexcept = 0;
+    virtual bool contains(const Candidate& candidate) const = 0;
+    virtual std::string digest() const = 0;  // of the parent's bytes
+
+    std::optional<double> objective(std::uint64_t row) const final {
+        const auto value = recorded_objective(row);
+        return state(row) == 0 && std::isfinite(value) ? std::optional<double>(value)
+                                                       : std::nullopt;
+    }
+};
+
+// Those of a JSON parent. What a sampler asks for is kept, a few words a trial; a whole row is
+// read again from its place in the parent's text.
+class JsonWarmSource final : public WarmTrials {
+public:
+    JsonWarmSource(KeptBytes bytes, const SearchSpace& space)
+        : bytes_(std::move(bytes)), space_(space), columns_(space.dimensions().size()) {
+        for (const auto& dimension : space_.dimensions())
+            kinds_.push_back(dimension_kind(dimension));
+    }
+
+    const KeptBytes& bytes() const noexcept { return bytes_; }
+
+    // `row` is a part of bytes(), `objective` what it records, whatever its state.
+    void add(std::string_view row, const Candidate& candidate, std::size_t state,
+             std::optional<double> objective) {
+        rows_.push_back(row);
+        ids_.push_back(candidate.id);
+        states_.push_back(static_cast<std::uint8_t>(state));
+        objectives_.push_back(objective.value_or(std::numeric_limits<double>::quiet_NaN()));
+        const auto added = cells(candidate);
+        cells_.insert(cells_.end(), added.begin(), added.end());
+    }
+
+    // Behind the last row: tried_count() and contains() can answer from here on.
+    void seal() {
+        tried_.resize(ids_.size());
+        std::iota(tried_.begin(), tried_.end(), std::uint64_t{0});
+        std::sort(tried_.begin(), tried_.end(), [this](auto left, auto right) {
+            return compare(row_cells(left), row_cells(right)) < 0;
+        });
+        tried_.erase(std::unique(tried_.begin(), tried_.end(), [this](auto left, auto right) {
+            return compare(row_cells(left), row_cells(right)) == 0;
+        }), tried_.end());
+    }
+
+    std::uint64_t size() const noexcept override { return ids_.size(); }
+    std::uint64_t id(std::uint64_t row) const override { return ids_.at(row); }
+    ParameterValue parameter(std::uint64_t row, std::size_t dimension) const override {
+        const auto cell = cells_.at(row * columns_ + dimension);
+        return std::visit([cell](const auto& item) -> ParameterValue {
+            using Item = std::decay_t<decltype(item)>;
+            if constexpr (std::is_same_v<Item, IntegerDimension>) {
+                return static_cast<std::int64_t>(cell);
+            } else if constexpr (std::is_same_v<Item, RealDimension>) {
+                double value;
+                std::memcpy(&value, &cell, sizeof(value));
+                return value;
+            } else if constexpr (std::is_same_v<Item, BooleanDimension>) {
+                return cell != 0;
+            } else {
+                auto value = item.choices().at(static_cast<std::size_t>(cell & ~kNegativeZero));
+                if (auto* const real = std::get_if<double>(&value); real && *real == 0.0)
+                    *real = cell & kNegativeZero ? -0.0 : 0.0;
+                return value;
+            }
+        }, space_.dimensions().at(dimension));
+    }
+    std::uint8_t state(std::uint64_t row) const override { return states_.at(row); }
+    double recorded_objective(std::uint64_t row) const override { return objectives_.at(row); }
+    Json record(std::uint64_t row) const override {
+        const auto text = rows_.at(row);
+        bytes_.passed(text.size());
+        return parse_json(text, text.size());
+    }
+    std::string digest() const override { return bytes_.sha256(); }
+    std::uint64_t tried_count() const noexcept override { return tried_.size(); }
+    bool contains(const Candidate& candidate) const override {
+        const auto wanted = cells(candidate);
+        const auto found = std::lower_bound(tried_.begin(), tried_.end(), wanted.data(),
+            [this](auto row, const std::uint64_t* cells) {
+                return compare(row_cells(row), cells) < 0;
+            });
+        return found != tried_.end() && compare(row_cells(*found), wanted.data()) == 0;
+    }
+
+private:
+    // The bits of -0.0. A parent keeps the sign that its rows give a zero.
+    static constexpr std::uint64_t kNegativeZero = std::uint64_t{1} << 63;
+
+    // One word a parameter: an integer, the bits of a real, or the place of a choice with the sign
+    // of a zero before it.
+    std::vector<std::uint64_t> cells(const Candidate& candidate) const {
+        std::vector<std::uint64_t> result;
+        result.reserve(columns_);
+        for (const auto& dimension : space_.dimensions()) {
+            const auto& value = candidate.values.at(std::string(dimension_name(dimension)));
+            const auto* const real = std::get_if<double>(&value);
+            std::uint64_t cell = 0;
+            if (const auto* categorical = std::get_if<CategoricalDimension>(&dimension)) {
+                const auto& choices = categorical->choices();
+                cell = static_cast<std::uint64_t>(
+                    std::find(choices.begin(), choices.end(), value) - choices.begin());
+                if (real && *real == 0.0 && std::signbit(*real))
+                    cell |= kNegativeZero;
+            } else if (real) {
+                std::memcpy(&cell, real, sizeof(cell));
+            } else if (const auto* integer = std::get_if<std::int64_t>(&value)) {
+                cell = static_cast<std::uint64_t>(*integer);
+            } else {
+                cell = std::get<bool>(value);
+            }
+            result.push_back(cell);
+        }
+        return result;
+    }
+    const std::uint64_t* row_cells(std::uint64_t row) const {
+        return cells_.data() + row * columns_;
+    }
+    // Some fixed order in which the two zeros are the same value.
+    int compare(const std::uint64_t* left, const std::uint64_t* right) const {
+        for (std::size_t column = 0; column < columns_; ++column) {
+            const auto plain = [kind = kinds_[column]](std::uint64_t cell) {
+                if (kind == DimensionKind::Categorical)
+                    return cell & ~kNegativeZero;
+                return kind == DimensionKind::Real && cell == kNegativeZero ? 0 : cell;
+            };
+            const auto a = plain(left[column]), b = plain(right[column]);
+            if (a != b)
+                return a < b ? -1 : 1;
+        }
+        return 0;
+    }
+
+    KeptBytes bytes_;
+    SearchSpace space_;
+    std::size_t columns_;
+    std::vector<DimensionKind> kinds_;
+    std::vector<std::string_view> rows_;
+    std::vector<std::uint64_t> ids_;
+    std::vector<std::uint8_t> states_;
+    std::vector<double> objectives_;
+    std::vector<std::uint64_t> cells_;
+    std::vector<std::uint64_t> tried_;
+};
+
+// A JSON parent as it was read: the document without its trials, and where each of them stands.
+struct JsonParent {
+    struct Row {
+        std::string_view text;
+        std::optional<std::uint64_t> id;  // nothing where the row has no valid one
+
+        // Or an error that says what is wrong with it.
+        std::uint64_t valid_id() const {
+            return id ? *id : json_id(field(parse_json(text, text.size()), "trial_id"));
+        }
+    };
+
+    static Row row(std::string_view text, const Json& record) {
+        try {
+            return {text, json_id(field(record, "trial_id"))};
+        } catch (const std::exception&) {
+            return {text, std::nullopt};
+        }
+    }
+
+    std::shared_ptr<JsonWarmSource> source;
+    std::optional<Json> document;  // nothing where the text is not one JSON document
+    std::vector<Row> inherited;
+    std::vector<Row> trials;
+};
+
+inline KeptBytes read_json_parent(const std::filesystem::path& path,
+                                  const std::filesystem::path& output) {
+    const OpenFile input(::open(path.c_str(), O_RDONLY | O_CLOEXEC));
+    if (input.get() < 0)
+        throw TypedHpoError<std::runtime_error>("hpo_input_file_invalid", {},
+                                                "cannot read " + path.string());
+    struct stat status {};
+    const auto expected = ::fstat(input.get(), &status) == 0 && status.st_size > 0
+                              ? static_cast<std::uint64_t>(status.st_size) : 0;
+    const auto read = [&](char* data, std::size_t size) {
+        for (;;) {
+            const auto count = ::read(input.get(), data, size);
+            if (count >= 0)
+                return static_cast<std::size_t>(count);
+            if (errno != EINTR)
+                throw TypedHpoError<std::runtime_error>("hpo_input_file_invalid", {},
+                                                        "failed reading " + path.string());
+        }
+    };
+    return KeptBytes(read, expected, output, ".pineforge-hpo-parent-XXXXXX",
+                     "the work file of the parent result");
+}
+
+inline JsonParent parse_json_parent(KeptBytes bytes, const SearchSpace& space) {
+    JsonParent parent;
+    parent.source = std::make_shared<JsonWarmSource>(std::move(bytes), space);
+    const auto& kept = parent.source->bytes();
+    const auto text = kept.view();
+    try {
+        parent.document = JsonParser(text, text.size()).run_rows(
+            {"trials", "warm_start_trials"},
+            [&](const std::string& array, std::string_view row, const Json& record) {
+                (array == "warm_start_trials" ? parent.inherited : parent.trials)
+                    .push_back(JsonParent::row(row, record));
+                kept.passed(row.size());
+            });
+    } catch (const std::runtime_error&) {
+        parent.inherited.clear();
+        parent.trials.clear();
+    }
+    return parent;
+}
 
 struct WarmHistory {
-    std::string source_sha256;
+    std::shared_ptr<const WarmTrials> trials;  // none where there is no parent
+    bool binary = false;                       // the parent's form
     std::string sampler_state;
-    std::vector<WarmStartObservation> observations;
-    std::vector<std::vector<std::optional<double>>> rung_scores;
-    std::vector<Json> records;
-    std::unordered_set<std::string> tried;
+    std::vector<std::vector<std::optional<double>>> rung_scores;  // of the trials that have some
     std::uint64_t completed = 0;
     std::uint64_t feasible = 0;
     std::uint64_t next_id = 0;
-    std::shared_ptr<const BinaryWarmSource> binary;
     std::optional<ContinuationDataContext> data_context;
 
-    std::uint64_t size() const;
-    std::uint64_t tried_count() const;
-    bool contains(const Candidate& candidate) const;
-    std::uint64_t ordinal(const SearchSpace& space, std::uint64_t row) const;
-    Json record(const SearchSpace& space, std::uint64_t row) const;
-    std::string source_digest() const;
+    std::uint64_t size() const { return trials ? trials->size() : 0; }
+    std::uint64_t tried_count() const { return trials ? trials->tried_count() : 0; }
+    bool contains(const Candidate& candidate) const {
+        return trials && trials->contains(candidate);
+    }
+    std::string source_digest() const { return trials ? trials->digest() : std::string{}; }
 };
 
-inline WarmHistory load_json_warm_history(const std::filesystem::path& path,
+// `path` is the parent's own, for a study file that it names; its text is not read from there.
+inline WarmHistory admit_json_parent(JsonParent parent, const std::filesystem::path& path,
                                      const SearchSpace& space, const Json& current_space,
                                      const ContinuationDataContext* data_context = nullptr) {
     WarmHistory history;
     if (data_context)
         history.data_context = *data_context;
-    if (path.empty())
-        return history;
     try {
-        const auto content = read_document(path);
-        history.source_sha256 = sha256(content);
-        std::optional<Json> document;
-        try {
-            document = parse_json(content, 256 * 1024 * 1024);
-        } catch (const std::runtime_error&) {
-        }
+        const auto& document = parent.document;
+        const auto& kept = parent.source->bytes();
         const Json* parent_space = nullptr;
         std::optional<Json> legacy_space;
         if (document && document->kind == Json::Kind::Object && document->find("trials")) {
@@ -664,30 +900,25 @@ inline WarmHistory load_json_warm_history(const std::filesystem::path& path,
                 throw TypedHpoError<std::runtime_error>(
                     "hpo_study_spec_invalid", {{"reason", "study"}},
                     "summary/none result is not a complete trial history");
-            const auto& records = field(*document, "trials");
-            if (records.kind != Json::Kind::Array)
+            if (field(*document, "trials").kind != Json::Kind::Array)
                 throw TypedHpoError<std::runtime_error>(
                     "hpo_study_spec_invalid", {{"reason", "study"}}, "trials must be an array");
             if (const auto* count = document->find("trials_completed"); count &&
-                json_integer(*count) != static_cast<std::int64_t>(records.items.size()))
+                json_integer(*count) != static_cast<std::int64_t>(parent.trials.size()))
                 throw TypedHpoError<std::runtime_error>(
                     "hpo_study_spec_invalid", {{"reason", "study"}},
                     "result does not contain all completed trials");
-            if (const auto* inherited = document->find("warm_start_trials")) {
-                if (inherited->kind != Json::Kind::Array)
-                    throw TypedHpoError<std::runtime_error>("hpo_study_spec_invalid",
-                                                            {{"reason", "study"}},
-                                                            "warm_start_trials must be an array");
-                history.records = inherited->items;
-            }
+            if (const auto* inherited = document->find("warm_start_trials");
+                inherited && inherited->kind != Json::Kind::Array)
+                throw TypedHpoError<std::runtime_error>("hpo_study_spec_invalid",
+                                                        {{"reason", "study"}},
+                                                        "warm_start_trials must be an array");
             if (const auto* warm = document->find("warm_start"); warm &&
                 json_integer(field(*warm, "trials")) !=
-                    static_cast<std::int64_t>(history.records.size()))
+                    static_cast<std::int64_t>(parent.inherited.size()))
                 throw TypedHpoError<std::runtime_error>("hpo_study_spec_invalid",
                                                         {{"reason", "study"}},
                                                         "result is missing ancestor trials");
-            history.records.insert(history.records.end(), records.items.begin(),
-                                   records.items.end());
             parent_space = document->find("space");
             if (!parent_space) {
                 if (const auto* spec = document->find("study_spec"))
@@ -701,17 +932,22 @@ inline WarmHistory load_json_warm_history(const std::filesystem::path& path,
                 if (legacy_space)
                     parent_space = &*legacy_space;
             }
-        } else if (document && document->kind == Json::Kind::Array) {
-            history.records = document->items;
-        } else {
-            std::istringstream lines(content);
-            std::string line;
-            while (std::getline(lines, line)) {
-                if (line.find_first_not_of(" \r\t") != std::string::npos)
-                    history.records.push_back(parse_json(line, 256 * 1024 * 1024));
+        } else if (!document || document->kind != Json::Kind::Array) {
+            // One trial a line. A document of another shape can only be a line of its own.
+            parent.inherited.clear();
+            parent.trials.clear();
+            for (auto rest = kept.view(); !rest.empty();) {
+                const auto end = std::min(rest.find('\n'), rest.size());
+                const auto line = rest.substr(0, end);
+                rest.remove_prefix(std::min(end + 1, rest.size()));
+                kept.passed(line.size());
+                if (line.find_first_not_of(" \r\t") != std::string_view::npos)
+                    parent.trials.push_back(JsonParent::row(line, parse_json(line, line.size())));
             }
         }
-        if (history.records.empty())
+        auto rows = std::move(parent.inherited);
+        rows.insert(rows.end(), parent.trials.begin(), parent.trials.end());
+        if (rows.empty())
             throw TypedHpoError<std::runtime_error>("hpo_study_spec_invalid", {{"reason", "study"}},
                                                     "parent has no trials");
         const auto expected = canonical_space(current_space);
@@ -736,7 +972,8 @@ inline WarmHistory load_json_warm_history(const std::filesystem::path& path,
                 if (!data_context || runtime->find("symbol_feeds"))
                     validate_symbol_feeds_identity(runtime->find("symbol_feeds"), current_space);
             }
-            if (const auto* digest = document->find("runtime_sha256")) {
+            if (const auto* digest = document->find("runtime_sha256");
+                digest && !symbol_feeds_deferred(current_space)) {
                 if (digest->text() != symbol_feeds_identity(current_space.find("symbol_feeds")))
                     throw TypedHpoError<std::runtime_error>(
                         "hpo_study_spec_invalid", {{"reason", "study"}},
@@ -745,12 +982,15 @@ inline WarmHistory load_json_warm_history(const std::filesystem::path& path,
         }
         if (parent_space && document)
             verify_hash(*document);
-        std::sort(history.records.begin(), history.records.end(), [](const auto& left,
-                                                                    const auto& right) {
-            return json_id(field(left, "trial_id")) < json_id(field(right, "trial_id"));
-        });
-        std::set<std::uint64_t> ids;
-        for (const auto& record : history.records) {
+        if (rows.size() > 1) {
+            std::sort(rows.begin(), rows.end(), [](const auto& left, const auto& right) {
+                return left.valid_id() < right.valid_id();
+            });
+        }
+        std::optional<std::uint64_t> previous;
+        for (const auto& row : rows) {
+            kept.passed(row.text.size());
+            const auto record = parse_json(row.text, row.text.size());
             const auto* recorded = record.find("space");
             if (!recorded && !parent_space)
                 throw TypedHpoError<std::runtime_error>(
@@ -764,19 +1004,18 @@ inline WarmHistory load_json_warm_history(const std::filesystem::path& path,
                 validate_symbol_feeds_identity(recorded->find("symbol_feeds"), current_space);
             verify_hash(record);
             const auto status = field(record, "status").text();
-            const std::set<std::string> statuses{"ok", "constraint_violation", "engine_error",
-                "objective_error", "constraint_error", "trial_error", "trial_timeout",
-                "pruned", "partial"};
-            if (!statuses.count(status))
+            const auto state = std::find(warm_states.begin(), warm_states.end(), status);
+            if (state == warm_states.end())
                 throw TypedHpoError<std::runtime_error>("hpo_study_spec_invalid",
                                                         {{"reason", "study"}},
                                                         "unknown trial status: " + status);
             Candidate candidate;
             candidate.id = json_id(field(record, "trial_id"));
-            if (!ids.insert(candidate.id).second)
+            if (previous == candidate.id)
                 throw TypedHpoError<std::runtime_error>(
                     "hpo_study_spec_invalid", {{"reason", "study"}}, "duplicate trial_id");
-            history.next_id = std::max(history.next_id, candidate.id + 1);
+            previous = candidate.id;
+            history.next_id = candidate.id + 1;
             const auto& values = field(record, "parameters");
             if (values.kind != Json::Kind::Object)
                 throw TypedHpoError<std::runtime_error>("hpo_study_spec_invalid",
@@ -819,16 +1058,12 @@ inline WarmHistory load_json_warm_history(const std::filesystem::path& path,
                 throw TypedHpoError<std::runtime_error>(
                     "hpo_study_spec_invalid", {{"reason", "study"}},
                     "inconsistent status/feasibility/objective");
-            std::optional<double> score;
-            if (objective.kind != Json::Kind::Null) {
-                const auto parsed = objective.real();
-                if (completed && is_feasible)
-                    score = parsed;
-            }
+            const auto score = objective.kind == Json::Kind::Null
+                                   ? std::nullopt : std::optional<double>(objective.real());
             history.completed += completed;
             history.feasible += is_feasible;
-            history.tried.insert(candidate_key(candidate));
-            history.observations.push_back({std::move(candidate), score});
+            parent.source->add(row.text, candidate,
+                               static_cast<std::size_t>(state - warm_states.begin()), score);
             std::vector<std::optional<double>> scores;
             if (const auto* pruning = record.find("pruning")) {
                 if (pruning->kind != Json::Kind::Object)
@@ -845,9 +1080,35 @@ inline WarmHistory load_json_warm_history(const std::filesystem::path& path,
                             std::optional<double>(rung.real()));
                 }
             }
-            history.rung_scores.push_back(std::move(scores));
+            if (!scores.empty())
+                history.rung_scores.push_back(std::move(scores));
         }
+        parent.source->seal();
+        history.trials = std::move(parent.source);
         return history;
+    } catch (const std::exception& error) {
+        throw WarmStartError(error.what());
+    }
+}
+
+// A file of any length. `output` decides where the work file of a long one goes.
+inline WarmHistory load_json_warm_history(const std::filesystem::path& path,
+                                          const SearchSpace& space, const Json& current_space,
+                                          const ContinuationDataContext* data_context = nullptr,
+                                          const std::filesystem::path& output = {}) {
+    if (path.empty()) {
+        WarmHistory history;
+        if (data_context)
+            history.data_context = *data_context;
+        return history;
+    }
+    try {
+        return admit_json_parent(parse_json_parent(read_json_parent(path, output), space), path,
+                                 space, current_space, data_context);
+    } catch (const WarmStartError&) {
+        throw;
+    } catch (const WorkFileError&) {
+        throw;
     } catch (const std::exception& error) {
         throw WarmStartError(error.what());
     }

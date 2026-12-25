@@ -42,6 +42,7 @@ from .continuation import (
     cardinality,
     space_info,
     is_binary_warm,
+    is_long_json_warm,
     warm_start_metadata,
 )
 from .study_spec import (
@@ -1331,7 +1332,7 @@ def prepare_run(
             raise WarmStartError(
                 "warm-start incompatible: candidates continuation is not supported"
             )
-        if preflight.sampler.kind != "sobol":
+        if preflight.sampler.kind != "sobol" and not is_long_json_warm(warm_start):
             history = warm_start_metadata(
                 preflight, warm_start, native=native, defer_symbol_feeds=True
             )
@@ -1363,6 +1364,8 @@ def prepare_run(
         # finite-space exhaustion test nor Python-side parsing of the parent. The native runner
         # admits only a complete Sobol result with a matching descriptor, validates its rows and
         # trial IDs, and refuses anything else with exit 4 before any trial.
+        # A long JSON parent is not looked at here either: that takes as long as the run's own
+        # reading of it, and the native runner refuses all of the above itself.
     study = load_study_spec(
         study_path, require_files=True, continuation=warm_start is not None
     )
