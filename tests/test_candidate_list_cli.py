@@ -406,14 +406,16 @@ class CandidateListCliTests(unittest.TestCase):
     def test_long_list_gives_the_rows_of_its_parts(self) -> None:
         vectors = [vector(1 + position % 100, position % 5 / 4, position % 2 == 0,
                           "fast" if position % 3 else "slow") for position in range(60000)]
+        # The strategy sleeps some milliseconds in each trial unless it is told not to.
+        quick = ("--workers", "4", "--fixed-input", "BatchPrefixJitter", "0")
         path = self.write_list(vectors)
-        result = json.loads(self.run_cli(path, "--workers", "4").stdout)
+        result = json.loads(self.run_cli(path, *quick).stdout)
         self.assertEqual(result["trials_completed"], 60000)
         self.assert_block(result, vectors, evaluated=60000, scored=60000, ranges=[], source=path)
         rows = []
         for first in (0, 30000):
             part = self.write_list(vectors[first:first + 30000], "part.jsonl")
-            for row in json.loads(self.run_cli(part, "--workers", "4").stdout)["trials"]:
+            for row in json.loads(self.run_cli(part, *quick).stdout)["trials"]:
                 rows.append({**row, "trial_id": row["trial_id"] + first})
         self.assertTrue(result["trials"] == rows, "other rows than those of the two parts")
         self.assertEqual(result["best_value"], max(row["objective"] for row in rows))
