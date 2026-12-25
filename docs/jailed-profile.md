@@ -205,7 +205,9 @@ parent, native selects a non-empty `TMPDIR`, otherwise `/tmp`.
 
 `pineforge-hpo run` also accepts `--trials-out all|best-k|none` and `--best-k N`.
 With `--trials-out best-k` or `none`, native opens no trial spool, so no writable
-output parent is needed for the spool. A precompiled study that needs no other
+output parent is needed for the spool. A candidate list or a JSON parent above
+32 MiB waits in that directory, too; without one, up to 256 MiB stay in memory and
+a longer one is refused. A precompiled study that needs no other
 HPO scratch can publish its bounded result on stdout without `--output` or
 `--trials-file`; explicitly requested result or trial files still need writable
 destinations.

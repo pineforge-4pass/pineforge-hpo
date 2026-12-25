@@ -6,10 +6,11 @@
 // the error taxonomy and the exact hooks.
 //
 // Four independent pieces:
-//   1. read_candidate_list_file / parse_candidate_list / load_candidate_list: bounded
-//      regular-file admission of the whole list, before any plugin or dataset is touched.
-//   2. CandidateList: immutable canonical vectors with source and list digests.
-//   3. CandidateListCursor: ordered occurrence access, usable as an evaluate_batches
+//   1. load_candidate_list: admission of the whole regular file, line by line, before any
+//      plugin or dataset is touched.
+//   2. CandidateList: the admitted bytes, in memory or in a work file, with the number of
+//      vectors and both digests.
+//   3. CandidateListCursor: decodes the vectors in order, usable as an evaluate_batches
 //      proposer. Duplicates are separate occurrences; trial id == zero-based position.
 //   4. CandidateCoverage: terminal-position bitmap for the archive's existing lock.
 //
@@ -25,13 +26,14 @@
 #include "continuation.hpp"
 #include "json.hpp"
 #include "sha256.hpp"
+#include "work_file.hpp"
 
 #include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
-#include <iterator>
 #include <map>
 #include <new>
 #include <optional>
@@ -52,18 +54,8 @@ namespace pineforge::hpo::detail {
 inline constexpr std::string_view candidate_list_format = "pineforge_candidates_v1";
 inline constexpr std::string_view candidate_list_implementation = "pineforge_candidate_list_v1";
 
-// Admission maxima. They bound INPUT only: they do not bound output size, resident memory or
-// whether a wide result can be re-imported by the warm-start loader.
-inline constexpr std::uint64_t candidate_list_max_occurrences = 50'000;
-inline constexpr std::uint64_t candidate_list_max_file_bytes = 32ULL * 1024 * 1024;
-inline constexpr std::uint64_t candidate_list_max_line_bytes = 64ULL * 1024;
-
-// Callers may only tighten the maxima (tests do); a larger value is an invariant violation.
-struct CandidateListLimits {
-    std::uint64_t max_occurrences = candidate_list_max_occurrences;
-    std::uint64_t max_file_bytes = candidate_list_max_file_bytes;
-    std::uint64_t max_line_bytes = candidate_list_max_line_bytes;
-};
+// One line is one vector; this bounds what is decoded at once. A list has no limit of its own.
+inline constexpr std::size_t candidate_list_max_line_bytes = 64 * 1024;
 
 [[noreturn]] inline void candidate_list_input_error(const std::string& message) {
     throw TypedHpoError<std::runtime_error>("hpo_input_file_invalid", {}, message);
@@ -77,13 +69,6 @@ struct CandidateListLimits {
 
 [[noreturn]] inline void candidate_list_invariant(const std::string& message) {
     throw TypedHpoError<std::logic_error>("hpo_invariant", {}, message);
-}
-
-inline void validate_candidate_list_limits(const CandidateListLimits& limits) {
-    if (limits.max_occurrences == 0 || limits.max_occurrences > candidate_list_max_occurrences ||
-        limits.max_file_bytes == 0 || limits.max_file_bytes > candidate_list_max_file_bytes ||
-        limits.max_line_bytes == 0 || limits.max_line_bytes > candidate_list_max_line_bytes)
-        candidate_list_invariant("candidate list limits exceed the admission maxima");
 }
 
 // A fixed input that shares a name with a search dimension would be found per trial today;
@@ -139,13 +124,9 @@ inline bool candidate_list_valid_utf8(std::string_view text) noexcept {
     return true;
 }
 
-// Opens one path read-only and reads it once. The descriptor is inspected, not the path, so
-// a swap between check and read cannot change what is validated. O_NONBLOCK keeps a FIFO
-// from blocking open(); anything that is not a regular file is refused before any read.
-// Symlinks are resolved by the OS; the identity of the input is the bytes read.
-inline std::string read_candidate_list_file(const std::filesystem::path& path,
-                                            const CandidateListLimits& limits = {}) {
-    validate_candidate_list_limits(limits);
+// Opens one path read-only. O_NONBLOCK keeps a FIFO from blocking open(). Symlinks are resolved
+// by the OS; the identity of the input is the bytes read.
+inline OpenFile open_candidate_list(const std::filesystem::path& path) {
     const auto& native = path.native();
     if (native.empty())
         candidate_list_input_error("candidate list path is empty");
@@ -155,120 +136,85 @@ inline std::string read_candidate_list_file(const std::filesystem::path& path,
 #ifdef O_CLOEXEC
     flags |= O_CLOEXEC;
 #endif
-    const int descriptor = ::open(native.c_str(), flags);
-    if (descriptor < 0)
+    OpenFile file(::open(native.c_str(), flags));
+    if (file.get() < 0)
         candidate_list_input_error("candidate list cannot be opened");
-    struct Closer {
-        int descriptor;
-        ~Closer() { ::close(descriptor); }
-    } closer{descriptor};
+    return file;
+}
+
+// The descriptor is inspected, not the path, so a swap between check and read cannot change what
+// is validated. Anything that is not a regular file is refused before any read.
+inline KeptBytes read_candidate_list(const std::filesystem::path& path,
+                                     const std::filesystem::path& output) {
+    const auto list = open_candidate_list(path);
     struct stat status {};
-    if (::fstat(descriptor, &status) != 0)
+    if (::fstat(list.get(), &status) != 0)
         candidate_list_input_error("candidate list cannot be inspected");
     if (!S_ISREG(status.st_mode))
         candidate_list_input_error("candidate list is not a regular file");
-    const std::string too_large =
-        "candidate list exceeds " + std::to_string(limits.max_file_bytes) + " bytes";
-    if (status.st_size < 0 || static_cast<std::uint64_t>(status.st_size) > limits.max_file_bytes)
-        candidate_list_input_error(too_large);
-    std::string bytes;
-    bytes.reserve(static_cast<std::size_t>(status.st_size));
-    char buffer[65536];
-    for (;;) {
-        const auto count = ::read(descriptor, buffer, sizeof(buffer));
-        if (count < 0) {
-            if (errno == EINTR)
-                continue;
-            candidate_list_input_error("candidate list read failed");
+    const auto read = [&list](char* data, std::size_t size) {
+        for (;;) {
+            const auto count = ::read(list.get(), data, size);
+            if (count >= 0)
+                return static_cast<std::size_t>(count);
+            if (errno != EINTR)
+                candidate_list_input_error("candidate list read failed");
         }
-        if (count == 0)
-            break;
-        // A file that grows while it is read is bounded by the same cap.
-        if (bytes.size() + static_cast<std::size_t>(count) > limits.max_file_bytes)
-            candidate_list_input_error(too_large);
-        bytes.append(buffer, static_cast<std::size_t>(count));
-    }
-    return bytes;
+    };
+    return KeptBytes(read, static_cast<std::uint64_t>(status.st_size), output,
+                     ".pineforge-hpo-candidates-XXXXXX", "the work file of the candidate list");
 }
 
-// Immutable canonical vectors in list order, stored flat (occurrence-major, dimension
-// declaration order). Duplicates are kept as separate occurrences; occurrence ids are the
-// zero-based positions. Safe to read from many threads.
+// The lines of a list one after the other, without their LF. One final LF is allowed.
+class CandidateListLines final {
+public:
+    explicit CandidateListLines(const KeptBytes& bytes) : bytes_(&bytes), rest_(bytes.view()) {}
+
+    std::optional<std::string_view> next() {
+        if (rest_.empty())
+            return std::nullopt;
+        const auto newline = rest_.find('\n');
+        const auto line = rest_.substr(0, newline);
+        rest_.remove_prefix(newline == std::string_view::npos ? rest_.size() : newline + 1);
+        bytes_->passed(line.size());
+        return line;
+    }
+
+private:
+    const KeptBytes* bytes_;
+    std::string_view rest_;
+};
+
+// An admitted list. Its vectors are decoded where they are needed, by a CandidateListCursor.
+// Duplicates are separate occurrences; occurrence ids are the zero-based positions.
 class CandidateList final {
 public:
-    CandidateList(std::vector<std::string> names, std::vector<ParameterValue> values,
-                  std::uint64_t count, std::string source_sha256)
-        : names_(std::move(names)), values_(std::move(values)), count_(count),
-          source_sha256_(std::move(source_sha256)) {
-        if (count_ == 0 || values_.size() != count_ * names_.size())
-            candidate_list_invariant("candidate list storage is inconsistent");
-        // The digest is a pure function of the canonical vectors: the format line, then one
-        // candidate_key line per occurrence in order. Key order, whitespace and number
-        // spelling of the source file do not matter; duplicates and order do.
-        std::string material(candidate_list_format);
-        material += '\n';
-        for (std::uint64_t position = 0; position < count_; ++position) {
-            material += candidate_key(at(position));
-            material += '\n';
-        }
-        list_sha256_ = sha256(material);
-    }
+    CandidateList(KeptBytes bytes, std::uint64_t count, std::string list_sha256)
+        : bytes_(std::move(bytes)), count_(count), list_sha256_(std::move(list_sha256)) {}
 
     std::uint64_t size() const noexcept { return count_; }
-
-    // The occurrence at `position`; Candidate::id is the position.
-    Candidate at(std::uint64_t position) const {
-        if (position >= count_)
-            throw TypedHpoError<std::out_of_range>("hpo_invariant", {},
-                                                   "candidate list position is out of range");
-        Candidate candidate;
-        candidate.id = position;
-        const std::size_t width = names_.size();
-        const std::size_t base = static_cast<std::size_t>(position) * width;
-        for (std::size_t index = 0; index < width; ++index)
-            candidate.values.emplace(names_[index], values_[base + index]);
-        return candidate;
-    }
-
+    const KeptBytes& bytes() const noexcept { return bytes_; }
     // SHA-256 of the exact source bytes.
-    const std::string& source_sha256() const noexcept { return source_sha256_; }
-    // SHA-256 of the ordered canonical list (see the constructor).
+    const std::string& source_sha256() const noexcept { return bytes_.sha256(); }
+    // SHA-256 of the ordered canonical list (see load_candidate_list).
     const std::string& list_sha256() const noexcept { return list_sha256_; }
 
 private:
-    std::vector<std::string> names_;
-    std::vector<ParameterValue> values_;
+    KeptBytes bytes_;
     std::uint64_t count_;
-    std::string source_sha256_;
     std::string list_sha256_;
 };
 
-// Ordered proposer for evaluate_batches. propose() runs on the coordinator thread only, so
-// the cursor is not synchronized. The list must outlive the cursor.
-class CandidateListCursor final {
-public:
-    explicit CandidateListCursor(const CandidateList& list) : list_(&list) {}
-
-    std::optional<Candidate> next() {
-        if (position_ >= list_->size())
-            return std::nullopt;
-        return list_->at(position_++);
+// True when the space has a finite cardinality: vectors are then canonicalized through
+// candidate_ordinal/candidate_at exactly as the warm-start importer does.
+inline bool candidate_list_on_lattice(const SearchSpace& space) {
+    try {
+        return space.finite_cardinality().has_value();
+    } catch (const std::overflow_error&) {
+        // Too large to index, as in the importer: validated but not canonicalized.
+        return false;
     }
-
-    std::uint64_t position() const noexcept { return position_; }
-
-private:
-    const CandidateList* list_;
-    std::uint64_t position_ = 0;
-};
-
-struct CandidateListContext {
-    const SearchSpace& space;
-    const CandidateListLimits& limits;
-    // True when the space has a finite cardinality: vectors are then canonicalized through
-    // candidate_ordinal/candidate_at exactly as the warm-start importer does.
-    bool lattice;
-};
+}
 
 inline const char* candidate_list_kind_word(DimensionKind kind) noexcept {
     switch (kind) {
@@ -307,15 +253,18 @@ inline ParameterValue decode_candidate_list_value(const Dimension& dimension, co
     return scalar;
 }
 
-// Validates one line completely and returns its canonical vector in dimension order.
-inline std::vector<ParameterValue> decode_candidate_list_line(
-    const CandidateListContext& context, std::string_view line, std::uint64_t line_number) {
-    const std::string where = "candidate list line " + std::to_string(line_number);
+// Validates one line completely and returns its canonical vector; the id is the position.
+inline Candidate decode_candidate_list_line(const SearchSpace& space, bool lattice,
+                                            std::string_view line, std::uint64_t position) {
+    const std::string where = "candidate list line " + std::to_string(position + 1);
+    if (line.size() > candidate_list_max_line_bytes)
+        candidate_list_input_error(where + " exceeds " +
+                                   std::to_string(candidate_list_max_line_bytes) + " bytes");
     if (!candidate_list_valid_utf8(line))
         candidate_list_input_error(where + " is not valid UTF-8");
     Json document;
     try {
-        document = parse_json(line, static_cast<std::size_t>(context.limits.max_line_bytes));
+        document = parse_json(line, candidate_list_max_line_bytes);
     } catch (const std::bad_alloc&) {
         throw;
     } catch (const std::exception&) {
@@ -324,9 +273,8 @@ inline std::vector<ParameterValue> decode_candidate_list_line(
     }
     if (document.kind != Json::Kind::Object)
         candidate_list_study_error("search_space", where + " must be a JSON object");
-    const auto& dimensions = context.space.dimensions();
     Candidate candidate;
-    for (const auto& dimension : dimensions) {
+    for (const auto& dimension : space.dimensions()) {
         const std::string name(dimension_name(dimension));
         const Json* member = document.find(name);
         if (member == nullptr)
@@ -355,18 +303,18 @@ inline std::vector<ParameterValue> decode_candidate_list_line(
     }
     // Every dimension is present and keys are unique, so a size mismatch means extra keys. A
     // key that names only a fixed input is one of them. The key is never echoed.
-    if (document.members.size() != dimensions.size())
+    if (document.members.size() != space.dimensions().size())
         candidate_list_study_error(
             "search_space", where + " has a parameter that is not a search dimension");
-    if (!context.space.is_valid(candidate))
+    if (!space.is_valid(candidate))
         candidate_list_study_error("search_space", where + " is not a valid search-space point");
     // A finite space is canonicalized through the lattice exactly as the importer does. A space
     // that is continuous (or too large to index) keeps every accepted scalar as decoded, sign
     // bit of a zero included: the digest of candidate_key treats -0.0 and +0.0 alike, and
     // source_sha256 is what distinguishes the original bytes.
-    if (context.lattice) {
+    if (lattice) {
         try {
-            candidate = context.space.candidate_at(context.space.candidate_ordinal(candidate), 0);
+            candidate = space.candidate_at(space.candidate_ordinal(candidate), 0);
         } catch (const std::bad_alloc&) {
             throw;
         } catch (const std::exception&) {
@@ -374,79 +322,70 @@ inline std::vector<ParameterValue> decode_candidate_list_line(
                 "search_space", where + " is not a canonical point of the finite search space");
         }
     }
-    std::vector<ParameterValue> row;
-    row.reserve(dimensions.size());
-    for (const auto& dimension : dimensions)
-        row.push_back(std::move(candidate.values.at(std::string(dimension_name(dimension)))));
-    return row;
+    candidate.id = position;
+    return candidate;
 }
 
-// Admits a whole list from memory. Checks run in this order, so the first failure is
-// deterministic: limits, fixed-input overlap, empty, file size, then each line in file order
-// (occurrence count, line length, UTF-8, JSON, vector against the space). Nothing is returned
-// unless every line is valid. One final LF is allowed; blank lines, comments, a header and a
-// BOM are not. A trailing CR is JSON whitespace, so CRLF files are accepted.
-inline CandidateList parse_candidate_list(
-    std::string bytes, const SearchSpace& space,
-    const std::map<std::string, std::string>& fixed_inputs = {},
-    const CandidateListLimits& limits = {}) {
-    validate_candidate_list_limits(limits);
-    require_no_fixed_input_overlap(space, fixed_inputs);
-    if (bytes.empty())
-        candidate_list_study_error("sampler", "candidate list is empty");
-    if (bytes.size() > limits.max_file_bytes)
-        candidate_list_input_error(
-            "candidate list exceeds " + std::to_string(limits.max_file_bytes) + " bytes");
-    bool lattice = false;
-    try {
-        lattice = space.finite_cardinality().has_value();
-    } catch (const std::overflow_error&) {
-        // Too large to index, as in the importer: validated but not canonicalized.
-    }
-    const CandidateListContext context{space, limits, lattice};
-    std::vector<std::string> names;
-    names.reserve(space.dimensions().size());
-    for (const auto& dimension : space.dimensions())
-        names.emplace_back(dimension_name(dimension));
-    std::vector<ParameterValue> values;
-    std::uint64_t count = 0;
-    const std::string_view text(bytes);
-    for (std::size_t begin = 0; begin < text.size();) {
-        const std::size_t newline = text.find('\n', begin);
-        const std::size_t stop = newline == std::string_view::npos ? text.size() : newline;
-        const std::string_view line = text.substr(begin, stop - begin);
-        const std::uint64_t line_number = count + 1;
-        if (count >= limits.max_occurrences)
-            candidate_list_study_error(
-                "sampler",
-                "candidate list exceeds " + std::to_string(limits.max_occurrences) +
-                    " occurrences");
-        if (line.size() > limits.max_line_bytes)
-            candidate_list_input_error("candidate list line " + std::to_string(line_number) +
-                                       " exceeds " + std::to_string(limits.max_line_bytes) +
-                                       " bytes");
-        auto row = decode_candidate_list_line(context, line, line_number);
-        values.insert(values.end(), std::make_move_iterator(row.begin()),
-                      std::make_move_iterator(row.end()));
-        ++count;
-        begin = stop + 1;
-    }
-    std::string source = sha256(text);
-    // Release the raw bytes before the digest material is built; `text` dangles after this.
-    std::string().swap(bytes);
-    return CandidateList(std::move(names), std::move(values), count, std::move(source));
-}
-
-// Admission from a path. Configuration conflicts are reported before the file is touched.
+// Admits a whole list. Checks run in this order, so the first failure is deterministic:
+// fixed-input overlap (before the file is touched), path and file type, then each line in file
+// order (line length, UTF-8, JSON, vector against the space), and at the end that there was one.
+// Nothing is returned unless every line is valid. One final LF is allowed; blank lines, comments,
+// a header and a BOM are not. A trailing CR is JSON whitespace, so CRLF files are accepted. The
+// work file of a long list goes where the run's other work files go, which `output` decides.
 inline CandidateList load_candidate_list(
     const std::filesystem::path& path, const SearchSpace& space,
     const std::map<std::string, std::string>& fixed_inputs = {},
-    const CandidateListLimits& limits = {}) {
-    validate_candidate_list_limits(limits);
+    const std::filesystem::path& output = {}) {
     require_no_fixed_input_overlap(space, fixed_inputs);
-    return parse_candidate_list(read_candidate_list_file(path, limits), space, fixed_inputs,
-                                limits);
+    auto bytes = read_candidate_list(path, output);
+    CandidateListLines lines(bytes);
+    const bool lattice = candidate_list_on_lattice(space);
+    // The list's digest is a pure function of the canonical vectors: the format line, then one
+    // candidate_key line per occurrence in order. Key order, whitespace and number spelling of
+    // the source file do not matter; duplicates and order do.
+    Sha256 list;
+    const auto add = [&list](std::string text) {
+        text += '\n';
+        list.update(text.data(), text.size());
+    };
+    add(std::string(candidate_list_format));
+    std::uint64_t count = 0;
+    while (const auto line = lines.next())
+        add(candidate_key(decode_candidate_list_line(space, lattice, *line, count++)));
+    if (count == 0)
+        candidate_list_study_error("sampler", "candidate list is empty");
+    return CandidateList(std::move(bytes), count, list.hex_digest());
 }
+
+// Ordered proposer for evaluate_batches. next() runs on the coordinator thread only, so the
+// cursor is not synchronized. The list and the space, which is the one of its admission, must
+// outlive the cursor.
+class CandidateListCursor final {
+public:
+    CandidateListCursor(const CandidateList& list, const SearchSpace& space)
+        : space_(&space), lattice_(candidate_list_on_lattice(space)), lines_(list.bytes()) {}
+
+    std::optional<Candidate> next() {
+        const auto line = lines_.next();
+        if (!line)
+            return std::nullopt;
+        return decode_candidate_list_line(*space_, lattice_, *line, position_++);
+    }
+
+    // Goes on to this position without decoding what lies before it.
+    void skip_to(std::uint64_t position) {
+        while (position_ < position && lines_.next())
+            ++position_;
+    }
+
+    std::uint64_t position() const noexcept { return position_; }
+
+private:
+    const SearchSpace* space_;
+    bool lattice_;
+    CandidateListLines lines_;
+    std::uint64_t position_ = 0;
+};
 
 // An explicit trial budget (Options::max_trials, 0 when not given) must equal the list
 // length; there is no prefix semantics.
@@ -493,7 +432,7 @@ inline void require_candidate_list_settings(bool sampler_selected, bool file_giv
 // Terminal-position coverage of one list. NOT synchronized: call record() under the lock
 // that already guards the archive counters (TrialArchive::add is reached only with
 // RunState's mutex held), and read it after RunState::shutdown() or once a timeout has
-// frozen the archive. Memory is ceil(count / 64) words, at most 782 words for 50,000.
+// frozen the archive. Memory is one bit per position: 125 kB for a million.
 //
 // Complete means every position has a terminal row of any status. It says nothing about
 // whether those rows were scored; scored() counts ok and constraint_violation rows only.
@@ -502,8 +441,8 @@ public:
     using Range = std::pair<std::uint64_t, std::uint64_t>;  // inclusive [first, last]
 
     explicit CandidateCoverage(std::uint64_t count) : count_(count) {
-        if (count == 0 || count > candidate_list_max_occurrences)
-            candidate_list_invariant("candidate coverage size is outside the admission bound");
+        if (count == 0)
+            candidate_list_invariant("candidate coverage needs at least one position");
         words_.assign(static_cast<std::size_t>((count + 63) / 64), 0);
     }
 

@@ -265,7 +265,7 @@ follow their maximum, independent of block/row ordering.
 | `warm-encode --spec STUDY --input JSON --output WARM [--block-trials N]` | Native converter, also exposed by the Python CLI; converts complete result JSON, trial arrays or JSONL. `N` is positive; omit it for one block. No plugin, data or strategy compilation. |
 | `space-info --spec STUDY --warm-start WARM` | Existing four-field response, using the read-only mapped loader and an exact tried-vector index. |
 | Native `space-info ... --warm-details` | Adds `warm_trials`, `next_id`, `completed` and `feasible`, without hashing the payload. Add `--warm-digest` to request exact-input `source_sha256`. |
-| Python `warm_start_metadata(study, file, native=...)` | JSON preflight or native binary preflight. Binary use needs the native executable, not a compiler or engine plugin. |
+| Python `warm_start_metadata(study, file, native=...)` | Preflight of a parent. Binary files, and JSON files above 32 MiB, need the native executable, not a compiler or engine plugin. |
 | Python `encode_warm_block(study, trials, sampler_state=None)` | Returns validated rows sorted by ID; the optional keyword-only checkpoint appends a state block. |
 | Python `write_warm_block(stream, study, trials, sampler_state=None)` | Writes rows and optional state to a binary stream and returns its byte count. Concatenate chunks without separators. |
 | C++ `TpeSampler::warm_start(shared_ptr<const WarmStartSource>, state)` | A pristine sampler retains immutable shared rows, validates and reconstructs without proposal replay. A matching optional checkpoint restores exact state. |
@@ -285,10 +285,10 @@ records without this array encode null columns, never invented evaluations.
 The [precise format](study-spec.md) includes golden
 vectors. There is no metrics/text/rung column. Binary warm input is incompatible
 with active prefix pruning; legacy JSON continues to restore rung history.
-With `trials_out=all`, binary ancestors are materialized only during final result
-rendering as minimal JSON records, so that result can itself be a complete parent.
+With `trials_out=all`, ancestors are written one by one into the final result, binary
+ones as minimal JSON records, so that result can itself be a complete parent.
 Avoid `all` when retaining the original binary plus new chunk records is sufficient.
-The legacy 256-MiB cap applies only to JSON; binary supports up to `UINT32_MAX`
+JSON may have any length. Binary supports up to `UINT32_MAX`
 total rows across blocks and int32 indices for at most 2^31 grid/choice values.
 
 ## Contract changes in 0.7.0
@@ -410,8 +410,9 @@ With `trials_out=all`, `warm_start_trials` separately preserves the full ancesto
 history for another continuation. Summary/none results are not complete parents:
 retain the original parent and concatenate its complete JSONL with the new job's
 JSONL instead. A standalone `trials` array must likewise contain the entire intended
-ancestry and each trial's recorded space. JSON inputs are capped at 256 MiB;
-the v2 binary cap and minimal ancestor representation are described above.
+ancestry and each trial's recorded space. JSON inputs may have any length; Python's
+`load_warm_start`, which returns every trial as an object, takes at most 256 MiB. The v2
+binary cap and minimal ancestor representation are described above.
 
 Since 0.7.0, TPE results expose
 `warm_start_model: "restored_sampler_state" | "rebuilt_history"`,
@@ -512,6 +513,8 @@ options and are not passed to the native command.
   process exits. A chosen directory is not retried elsewhere if creation fails. On read-only root
   filesystems, native `run` and the jailed Python `run` wrapper can use a writable
   `--output` parent for the native spool; `--trials-out best-k` or `none` avoids opening it.
+  A [candidate list or a JSON parent](study-spec.md) above 32 MiB waits in one more such
+  file, whatever `--trials-out` says; without one, up to 256 MiB of it stay in memory.
   The wrapper adds two anonymous spools: raw stdout and the indented rendering published
   as the result. In the jailed profile (`PF_SCRATCH_ARENA_FD` is set), an explicit `--output`
   selects its resolved parent for both wrapper spools, even if inherited `TMPDIR` is unusable.

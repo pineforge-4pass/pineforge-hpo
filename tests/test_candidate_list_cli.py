@@ -332,8 +332,8 @@ class CandidateListCliTests(unittest.TestCase):
              invalid_input, None),
             ("line over 64 KiB",
              (good + " " * (65537 - len(good))).encode() + b"\n", invalid_input, None),
-            ("file over 32 MiB", b" " * (32 * 1024 * 1024 + 1), invalid_input, None),
-            ("50,001 occurrences", ((good + "\n") * 50001).encode(), invalid_study, "sampler"),
+            ("bad last line of a long list", ((good + "\n") * 60000 + "x").encode(),
+             invalid_input, None),
             ("not an object", b"[1,2,3]\n", invalid_study, "search_space"),
             ("missing key", line({"Length": 10, "Mult": 0.25, "Fast": True}).encode() + b"\n",
              invalid_study, "search_space"),
@@ -400,6 +400,43 @@ class CandidateListCliTests(unittest.TestCase):
         no_final_lf = self.directory / "no-final-lf.jsonl"
         no_final_lf.write_bytes(f"{good}\n{good}".encode())
         self.assertEqual(json.loads(self.run_cli(no_final_lf).stdout)["trials_completed"], 2)
+
+    # ---- length ---------------------------------------------------------------------------
+
+    def test_long_list_gives_the_rows_of_its_parts(self) -> None:
+        vectors = [vector(1 + position % 100, position % 5 / 4, position % 2 == 0,
+                          "fast" if position % 3 else "slow") for position in range(60000)]
+        path = self.write_list(vectors)
+        result = json.loads(self.run_cli(path, "--workers", "4").stdout)
+        self.assertEqual(result["trials_completed"], 60000)
+        self.assert_block(result, vectors, evaluated=60000, scored=60000, ranges=[], source=path)
+        rows = []
+        for first in (0, 30000):
+            part = self.write_list(vectors[first:first + 30000], "part.jsonl")
+            for row in json.loads(self.run_cli(part, "--workers", "4").stdout)["trials"]:
+                rows.append({**row, "trial_id": row["trial_id"] + first})
+        self.assertTrue(result["trials"] == rows, "other rows than those of the two parts")
+        self.assertEqual(result["best_value"], max(row["objective"] for row in rows))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"),
+                         "macOS keeps counting the pages of a file that were let go")
+    def test_longer_list_takes_no_more_memory(self) -> None:
+        row = line(vector(10)).encode().ljust(60000 - 1) + b"\n"
+        path = self.directory / "wide.jsonl"
+
+        def peak(lines: int) -> int:
+            with path.open("wb") as file:
+                for _ in range(lines):
+                    file.write(row)
+            with (self.directory / "result.json").open("wb") as out:
+                child = subprocess.Popen(self.argv(path, "--trials-out", "none"), stdout=out)
+                _, status, usage = os.wait4(child.pid, 0)
+            child.returncode = os.waitstatus_to_exitcode(status)
+            self.assertEqual(child.returncode, 0)
+            return usage.ru_maxrss  # in KiB
+
+        # 30 MB of list wait in memory, 180 MB in a work file.
+        self.assertLess(peak(3000), peak(500) + 8 * 1024)
 
     def test_flag_conflicts_are_usage_errors_and_warm_start_is_exit_four(self) -> None:
         path = self.write_list([vector(10), vector(11)])

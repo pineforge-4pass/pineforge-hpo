@@ -13,9 +13,9 @@ ee8f77c684bd7c38a9231029b5a99c2cd36f9a596ddf726c5845869d4813390c).
 
 | Piece | Purpose |
 |---|---|
-| `read_candidate_list_file`, `parse_candidate_list`, `load_candidate_list` | bounded regular-file JSONL admission of the whole list before any plugin or dataset is touched |
-| `CandidateList` | immutable canonical vectors in list order, `source_sha256`, `list_sha256`, `at(position)` |
-| `CandidateListCursor` | ordered proposer for `evaluate_batches`; duplicates are separate occurrences |
+| `load_candidate_list` | regular-file JSONL admission of the whole list, line by line, before any plugin or dataset is touched |
+| `CandidateList` | the admitted bytes, in memory or in a work file, with the count, `source_sha256` and `list_sha256` |
+| `CandidateListCursor` | decodes the vectors in order, a proposer for `evaluate_batches`; duplicates are separate occurrences |
 | `CandidateCoverage`, `candidate_list_json` | terminal-position bitmap for the archive's lock, plus the `candidate_list` block |
 | `require_candidate_list_settings`, `require_candidate_list_budget` | the pin's flag and budget refusals, as typed errors |
 
@@ -28,32 +28,26 @@ Everything is in `pineforge::hpo::detail`, header-only, C++17, POSIX (`open`/`fs
 ```cpp
 inline constexpr std::string_view candidate_list_format = "pineforge_candidates_v1";
 inline constexpr std::string_view candidate_list_implementation = "pineforge_candidate_list_v1";
-inline constexpr std::uint64_t candidate_list_max_occurrences = 50'000;
-inline constexpr std::uint64_t candidate_list_max_file_bytes = 32ULL * 1024 * 1024;
-inline constexpr std::uint64_t candidate_list_max_line_bytes = 64ULL * 1024;
-struct CandidateListLimits { max_occurrences, max_file_bytes, max_line_bytes };  // may only be lowered
+inline constexpr std::size_t candidate_list_max_line_bytes = 64 * 1024;
 
-std::string   read_candidate_list_file(const std::filesystem::path&, const CandidateListLimits& = {});
-CandidateList parse_candidate_list(std::string bytes, const SearchSpace&,
-                                   const std::map<std::string, std::string>& fixed_inputs = {},
-                                   const CandidateListLimits& = {});
 CandidateList load_candidate_list(const std::filesystem::path&, const SearchSpace&,
                                   const std::map<std::string, std::string>& fixed_inputs = {},
-                                  const CandidateListLimits& = {});   // read + parse
+                                  const std::filesystem::path& output = {});  // where work files go
 
-class CandidateList {              // immutable, safe to read from many threads
+class CandidateList {              // immutable
     std::uint64_t size() const;                 // N >= 1
-    Candidate at(std::uint64_t position) const; // Candidate::id == position; hpo_invariant past the end
+    const KeptBytes& bytes() const;             // the source bytes, for a cursor
     const std::string& source_sha256() const;   // SHA-256 of the exact file bytes
     const std::string& list_sha256() const;     // see "Digests"
 };
-class CandidateListCursor {        // coordinator thread only; list must outlive it
-    explicit CandidateListCursor(const CandidateList&);
+class CandidateListCursor {        // coordinator thread only; list and space must outlive it
+    CandidateListCursor(const CandidateList&, const SearchSpace&);  // the space of the admission
     std::optional<Candidate> next();            // occurrence 0..N-1 in order, then nullopt forever
+    void skip_to(std::uint64_t position);       // forwards only, without decoding
     std::uint64_t position() const;
 };
 class CandidateCoverage {          // NOT synchronized, see "Coverage"
-    explicit CandidateCoverage(std::uint64_t count);   // 1..50,000, else hpo_invariant
+    explicit CandidateCoverage(std::uint64_t count);   // at least 1, else hpo_invariant
     void record(std::uint64_t position, bool scored);  // out of range or twice: hpo_invariant
     std::uint64_t count() const, evaluated() const, scored() const;
     bool complete() const;                      // evaluated == count; says nothing about scores
@@ -72,7 +66,9 @@ void require_candidate_list_budget(std::uint64_t explicit_budget /* 0 = not give
 * The file is opened once, read-only, `O_NONBLOCK`; the **descriptor** is `fstat`ed and must be a
   regular file (FIFO, directory, device, socket refused before any read). Symlinks are resolved by
   the OS; the identity of the input is the bytes read. No path, URL, environment or include
-  expansion, no credential. A file that grows while it is read is still capped.
+  expansion, no credential. The bytes are kept until the search has ended, in memory up to 32 MiB,
+  otherwise in a work file (`src/cli/work_file.hpp`), so the list's own file may change after that.
+  Where a work file can't be made or filled, up to 256 MiB stay in memory.
 * UTF-8 JSON Lines. Each line is one flat object whose keys are exactly the search-dimension names
   and whose values are scalars. No header, comment or blank line; one final LF is optional. A BOM is
   not JSON and is refused. A trailing CR is JSON whitespace, so CRLF files are accepted (their
@@ -80,13 +76,11 @@ void require_candidate_list_budget(std::uint64_t explicit_budget /* 0 = not give
   overlong forms, no surrogates, nothing above U+10FFFF) before the JSON parser runs; the parser
   adds depth 32, duplicate-key refusal and the RFC number grammar (no NaN, Infinity, `+1`, `.5`,
   `1.`, `01`).
-* Limits, all inclusive and all checked before the plugin or dataset loads: 50,000 occurrences,
-  32 MiB file, 64 KiB per line (excluding the LF), at least one occurrence. They bound **input
-  only**: they do not bound output size, resident memory, or whether a wide result can be
-  re-imported (the importer refuses documents above 256 MiB).
-* Order of checks, so the first failure is deterministic: limits sanity, fixed-input overlap, empty
-  list, file size, then each line in file order (occurrence count, line length, UTF-8, JSON,
-  vector against the space). The whole file is validated before anything is returned.
+* Limits, both checked before the plugin or dataset loads: 64 KiB per line (excluding the LF,
+  inclusive) and at least one occurrence. There is no upper limit on the list.
+* Order of checks, so the first failure is deterministic: fixed-input overlap, path and file type,
+  then each line in file order (line length, UTF-8, JSON, vector against the space), then an empty
+  list. The whole file is validated before anything is returned.
 * Vector rules are the importer's (`load_json_warm_history`), applied in the same order: a real
   dimension takes any JSON number as binary64 (`5` and `5.0` alike); any other dimension takes the
   scalar its spelling denotes (no `.`/`e`/`E` is int64, else real); a number that is not a declared
@@ -109,18 +103,20 @@ void require_candidate_list_budget(std::uint64_t explicit_budget /* 0 = not give
 
 | Condition | Code | `reason` | Exit |
 |---|---|---|---|
-| empty/NUL path, cannot open, not a regular file, read failure, file or line over limit, invalid UTF-8, invalid JSON (including duplicate JSON keys), blank line | `hpo_input_file_invalid` | none | 1 |
-| empty list, more than 50,000 occurrences, explicit budget differs from N | `hpo_study_spec_invalid` | `sampler` | 1 |
+| empty/NUL path, cannot open, not a regular file, read failure, line over limit, invalid UTF-8, invalid JSON (including duplicate JSON keys), blank line | `hpo_input_file_invalid` | none | 1 |
+| empty list, explicit budget differs from N | `hpo_study_spec_invalid` | `sampler` | 1 |
+| the work file of a list above 256 MiB cannot be created, written or mapped | `hpo_output_io_failed` | none | 1 |
 | line not an object, missing key, unknown key (a key naming only a fixed input is unknown), wrong type, out of bounds or off-lattice, unknown choice, non-canonical lattice point | `hpo_study_spec_invalid` | `search_space` | 1 |
 | fixed input named like a search dimension | `hpo_study_spec_invalid` | `input` | 1 |
 | `--sampler candidates` without `--candidates` or the reverse, non-default candidate policy, pruner other than none, positive no-improvement patience | `hpo_cli_usage` | none | 1 |
 | `--warm-start` with `--sampler candidates` | `hpo_warm_start_rejected` (`WarmStartError`) | none | 4 |
-| limits above the maxima, coverage misuse, position out of range | `hpo_invariant` | none | 1 |
+| coverage misuse | `hpo_invariant` | none | 1 |
 
-Diagnostics contain the 1-based line number, a **declared** dimension name, the numbers 50000 and
-the like, and fixed words (`integer`, `real`, `boolean`, `categorical choice`). They never contain
+Diagnostics contain the 1-based line number, a **declared** dimension name, the number 65536
+and fixed words (`integer`, `real`, `boolean`, `categorical choice`). They never contain
 the path, a list key, or a list value: the parser's own text (which names a duplicate key) is
-replaced wholesale, and unknown keys are reported by line number only.
+replaced wholesale, and unknown keys are reported by line number only. A work file's failure names
+its folder and the system's reason.
 
 ## Digests
 
@@ -137,7 +133,7 @@ replaced wholesale, and unknown keys are reported by line number only.
 
 ## Coverage
 
-`CandidateCoverage` is one bit per position (782 words for 50,000), two counters, no lock. Call
+`CandidateCoverage` is one bit per position (125 kB for a million), two counters, no lock. Call
 `record()` only where `TrialArchive::add` already runs: both callers (`RunState::finish`, and
 `check_timeouts` for the single `trial_timeout` row) hold `RunState::mutex_`, and `finish` returns
 early once `timed_out_` is set, so a position is never recorded twice. Read it after
@@ -207,9 +203,8 @@ with the native golden.
 ## Not guaranteed
 
 No cost statement (an invalid list is refused before any trial, but cost is the app's concern).
-No whole-process memory bound: the file (up to 32 MiB) is held while it is parsed, the canonical
-vectors are held flat (about 40 bytes per scalar) and the list digest is built from a transient
-buffer that is a small multiple of the file size, because the in-tree SHA-256 is one-shot. No claim
+No whole-process memory bound: of the list, at most 32 MiB of its bytes, one decoded vector and one
+coverage bit per position are in memory, but rows and samplers have their own needs. No claim
 that a wide result is importable or that warm import is universally cheap. `std::stod` is
 locale-sensitive in the importer and here alike.
 
@@ -218,9 +213,9 @@ locale-sensitive in the importer and here alike.
 `tests/test_candidate_list.cpp`, run in the proof phase: golden digests (order, duplicates, spelling, CRLF,
 no final LF); positional ids and cursor; canonical spellings (`5`/`5.0`/`5e0`, zero spellings,
 int-to-real choice fallback, UTF-8 versus `\u` escapes); an invalid-vector table (about 30 cases);
-JSON, UTF-8, BOM, NUL, surrogate, duplicate-key and depth refusals; exact and over limits at the
-real maxima (50,000 / 50,001 lines, 65,536 / 65,537-byte lines, 32 MiB / 32 MiB + 1 file) and with
-tightened limits; paths and file types (empty, missing, directory, FIFO, `/dev/null`, `/dev/zero`,
+JSON, UTF-8, BOM, NUL, surrogate, duplicate-key and depth refusals; 65,536 and 65,537-byte lines,
+200,000 lines, and lines of all lengths in 40 MB; a list's file that changes after the admission;
+a missing directory and a full disk for the work file; paths and file types (empty, missing, directory, FIFO, `/dev/null`, `/dev/zero`,
 symlink, dangling symlink, NUL path, unreadable); fixed-input conflict ordering; importer parity on
 mixed, finite and overflowing spaces (about 100 cases); settings and budget refusals; coverage
 bitmap (word boundaries, gaps, complete with zero scored, misuse) and the metadata block. Every

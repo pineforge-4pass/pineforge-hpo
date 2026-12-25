@@ -26,6 +26,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -221,9 +222,9 @@ Json make_document(const Env& env, const std::vector<std::uint64_t>& ancestor_id
 Json make_child_document(const Env& env, const SobolAdmission& parent,
                          const std::vector<std::uint64_t>& part_ids) {
     Json ancestors = array_json();
-    for (const auto& record : parent.history.records)
-        ancestors.items.push_back(record);
-    return assemble(env, std::move(ancestors), parent.history.records.size(), parent.next_id,
+    for (std::uint64_t row = 0; row < parent.history.size(); ++row)
+        ancestors.items.push_back(parent.history.trials->record(row));
+    return assemble(env, std::move(ancestors), parent.history.size(), parent.next_id,
                     parent.parent_exact, part_ids);
 }
 
@@ -252,6 +253,33 @@ Json edited(Json document, const std::function<void(Json&)>& edit) {
 }
 
 std::string field_differs(const char* name) { return std::string(refusal::kFieldDiffers) + name; }
+
+// The text of a long parent waits in a work file. That none can be made says nothing about the parent:
+// up to 256 MiB it stays in memory, above that the failure is told as the work file's own.
+void test_parent_without_a_work_file() {
+    const Env env(k8_space(), SobolScramble::None, 0, std::nullopt);
+    const auto path = g_scratch->write(dump_json(make_document(env, {}, range(0, 8))) +
+                                       std::string(40 * 1024 * 1024, ' '));
+    const auto missing = (g_scratch->dir / "missing").string();
+    const char* before = std::getenv("TMPDIR");
+    const std::string saved = before ? before : "";
+    require(::setenv("TMPDIR", missing.c_str(), 1) == 0, "cannot set TMPDIR");
+    const auto load = [&] {
+        return admit_sobol_parent(path, env.space, env.recorded, env.descriptor, 10).next_id;
+    };
+    require(load() == 8, "a parent of 40 MiB was read wrongly");
+    std::filesystem::resize_file(path, (std::uint64_t{256} << 20) + 1);
+    try {
+        (void)load();
+        throw std::runtime_error("a parent above 256 MiB stayed in memory");
+    } catch (const HpoError& error) {
+        require(error.code() == "hpo_output_io_failed" &&
+                    error.what() == "cannot create the work file of the parent result in " + missing +
+                                        ": No such file or directory",
+                "a work file's failure is told as " + error.code() + ": " + error.what());
+    }
+    require((before ? ::setenv("TMPDIR", saved.c_str(), 1) : ::unsetenv("TMPDIR")) == 0, "cannot restore TMPDIR");
+}
 
 // ---- constants, names, decimals ------------------------------------------------------------------
 
@@ -468,7 +496,7 @@ void test_static_fixture_parent() {
     // The hand-written rows are the published van der Corput prefix on an eight-point lattice.
     const std::int64_t lattice[8] = {0, 4, 6, 2, 3, 7, 5, 1};
     for (std::uint64_t id = 0; id < 8; ++id)
-        require(std::get<std::int64_t>(admission.history.observations[id].candidate.values.at("k")) == lattice[id],
+        require(std::get<std::int64_t>(admission.history.trials->parameter(id, 0)) == lattice[id],
                 "fixture row " + std::to_string(id));
 
     const auto forged = g_scratch->write(read_file("parent-k8-none-forged-row.json"));
@@ -489,7 +517,7 @@ void test_chain_of_complete_parts() {
             "part three continues the chain");
     // Shifted PARAMETER stream: history row i is exactly the uninterrupted stream's row i.
     for (std::uint64_t id = 0; id < 23; ++id) {
-        const auto& candidate = third.history.observations[id].candidate;
+        const auto candidate = third.history.trials->observation(env.space, id).candidate;
         require(candidate.id == id, "history IDs are 0..22");
         const Candidate expected = env.sampler.at(id);
         for (const auto& [name, value] : expected.values)
@@ -509,7 +537,7 @@ void test_gapped_and_high_id_parents() {
     require(gapped.next_id == 7 && !gapped.parent_exact && gapped.part_rows == 5, "gapped parent");
     const auto child = admit(env, make_child_document(env, gapped, {7, 8, 9}));
     require(child.next_id == 10 && !child.parent_exact, "a part after an inexact parent is never exact");
-    require(child.history.observations[5].candidate.id == 7, "ID 3 and 4 stay holes; the next row is 7");
+    require(child.history.trials->id(5) == 7, "ID 3 and 4 stay holes; the next row is 7");
     // A gapped ANCESTOR set with a contiguous part: still inexact overall.
     const auto after_gap = admit(env, make_document(env, {0, 1, 3}, {4, 5}));
     require(after_gap.next_id == 6 && !after_gap.parent_exact, "ancestors with a hole make the history inexact");
@@ -554,7 +582,7 @@ void test_unsorted_arrays_are_normalized() {
     const auto admission = admit(env, document);
     require(admission.next_id == 11 && admission.parent_exact && admission.history.size() == 11,
             "row order carries no meaning: point-by-ID");
-    require(admission.history.observations.front().candidate.id == 0 && admission.history.observations.back().candidate.id == 10,
+    require(admission.history.trials->id(0) == 0 && admission.history.trials->id(10) == 10,
             "the generic loader returns the history sorted by ID");
 }
 
@@ -857,7 +885,7 @@ void test_diagnostics_are_source_stable() {
     for (const char* text : {refusal::kNotResult, refusal::kBinary, refusal::kUnreadable, refusal::kForeignSampler,
                              refusal::kNotFullHistory, refusal::kBlockInvalid, refusal::kNumericUnavailable,
                              refusal::kIdentityForged, refusal::kIdentityMismatch, refusal::kNoRows, refusal::kDuplicateId,
-                             refusal::kCounts, refusal::kIndices, refusal::kExactClaim, refusal::kChanged, refusal::kRowForged,
+                             refusal::kCounts, refusal::kIndices, refusal::kExactClaim, refusal::kRowForged,
                              refusal::kBudget}) {
         const std::string message = text;
         require(!message.empty() && message.find('{') == std::string::npos,
@@ -867,10 +895,10 @@ void test_diagnostics_are_source_stable() {
     for (const char* text : {refusal::kNotResult, refusal::kBinary, refusal::kUnreadable, refusal::kForeignSampler,
                              refusal::kNotFullHistory, refusal::kBlockInvalid, refusal::kNumericUnavailable,
                              refusal::kIdentityForged, refusal::kIdentityMismatch, refusal::kNoRows, refusal::kDuplicateId,
-                             refusal::kCounts, refusal::kIndices, refusal::kExactClaim, refusal::kChanged, refusal::kRowForged,
+                             refusal::kCounts, refusal::kIndices, refusal::kExactClaim, refusal::kRowForged,
                              refusal::kBudget})
         distinct.insert(text);
-    require(distinct.size() == 17, "each refusal reason has its own text");
+    require(distinct.size() == 16, "each refusal reason has its own text");
     // The refusal is the existing typed warm-start error.
     const WarmStartError error("x");
     require(error.code() == "hpo_warm_start_rejected", "WarmStartError code");
@@ -902,6 +930,7 @@ int main() {
         {"forged_rows_are_refused", test_forged_rows_are_refused},
         {"budget_is_checked_before_any_trial", test_budget_is_checked_before_any_trial},
         {"diagnostics_are_source_stable", test_diagnostics_are_source_stable},
+        {"parent_without_a_work_file", test_parent_without_a_work_file},
     };
     int failures = 0;
     for (const Test& test : tests) {
