@@ -71,8 +71,8 @@ The Python distribution exported by `pineforge-codegen-oss` is named
 `pineforge-codegen`; its import module is `pineforge_codegen`.
 
 The gitlinks pin the releases this HPO revision targets: engine v2.0.2
-(`99e74e6d9817e548975174a387fae9cc9068efe8`, C ABI 10) and codegen v2.0.2
-(`09e93490ff424fb059eeed53724720be3703d130`). Linux CI gates the nine-trial example, real
+(`0c53b3e71b9ec10ba30a0e4154a9cff1a6c38d25`, C ABI 10) and codegen v2.0.2
+(`6a257131043104ca75e3dcee93ce1a2e14d7cb77`). Linux CI gates the nine-trial example, real
 multi-symbol C-ABI equality and real-artifact D7 refusal; both native CI runners require
 the independently pinned serial golden rather than silently skipping it. From 1.0.0 on,
 codegen X.Y.Z is supported only with engine vX.Y.Z: a mismatched pair may still compile,
@@ -516,11 +516,7 @@ there is no file footer or total-file trial count to rewrite. IDs are uint64 to
 preserve the existing ID domain. The app can use the dependency-free
 `pineforge_hpo.warm_binary.write_warm_block` reference writer for each ingested chunk.
 Keep the app's per-object SHA-256 and keep mapped files immutable during a run.
-JSON warm inputs may have any length: the search keeps a few words a trial in memory.
-The text of one above 32 MiB waits in a file without a name, which needs as much room as
-the parent. `pineforge-hpo run` puts it into `TMPDIR`, or into `/tmp` when `TMPDIR` is not
-set: name another folder there if your `/tmp` is small. The native runner puts it beside
-`--output`. Where there is no room for it, up to 256 MiB stay in memory.
+JSON warm inputs remain accepted in 0.7.0 (with their existing 256-MiB cap).
 Binary input currently requires `execution.pruner=none`; use JSON for rung history.
 See the [byte-level v2 specification](docs/study-spec.md)
 and [resource benchmark](benchmarks/warm/README.md).

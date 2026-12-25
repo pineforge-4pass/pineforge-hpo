@@ -5,10 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-import os
 from pathlib import Path
-import resource
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,12 +17,6 @@ sys.path.insert(0, str(ROOT / "python"))
 def require(condition, message):
     if not condition:
         raise AssertionError(message)
-
-
-def limit_files():
-    """In a child: a file may have 20 MiB, and a longer write fails as on a full disk."""
-    _, most = resource.getrlimit(resource.RLIMIT_FSIZE)
-    resource.setrlimit(resource.RLIMIT_FSIZE, (20 << 20, most))
 
 
 def run(
@@ -42,7 +33,6 @@ def run(
     expected=0,
     label="run",
     dimensions=("--int-dim", "Length", "0", "399", "1"),
-    small_files=False,
 ):
     progress_path = directory / f"{label}.fd3.jsonl"
     trials_path = directory / f"{label}.trials.jsonl"
@@ -93,9 +83,6 @@ def run(
             text=True,
             capture_output=True,
             pass_fds=(progress.fileno(),),
-            # Python ignores the signal that comes with such a write; the child has to as well.
-            preexec_fn=limit_files if small_files else None,
-            restore_signals=not small_files,
         )
     require(
         completed.returncode == expected,
@@ -641,107 +628,6 @@ def main():
                 and json.loads(mixed_info.stdout)["cardinality"] is None,
                 "mixed typed/continuous native/Python space-info differs",
             )
-
-        def go_on(parent, label, **options):
-            return run(
-                native,
-                plugin,
-                csv,
-                directory,
-                "tpe",
-                8,
-                trials=40,
-                dimensions=mixed_dimensions,
-                warm=parent,
-                label=label,
-                **options,
-            )
-
-        def require_same(child, wanted, message):
-            require(
-                child["trials"] == wanted["trials"]
-                and child["warm_start_trials"] == wanted["warm_start_trials"],
-                message,
-            )
-
-        # A JSON parent above 32 MiB waits in a work file. Spaces make it as long as it has to be,
-        # and it gives the same as without them. Before, one above 256 MiB was refused; a shorter
-        # one took no room on the disk, so it still goes on where there is none.
-        long_path = directory / "long-parent.json"
-        for mebibytes, small_files in ((40, True), (257, False)):
-            long_path.write_text(
-                mixed_path.read_text().replace(
-                    '"trials": [', '"trials": [' + " " * (mebibytes << 20), 1
-                )
-            )
-            _, long_child, _, _ = go_on(
-                long_path, f"long-{mebibytes}-child", small_files=small_files
-            )
-            require_same(
-                long_child, mixed_child, f"a parent of {mebibytes} MiB goes on otherwise"
-            )
-        require(
-            space_info(mixed_study, long_path, native=native)
-            == space_info(mixed_study, mixed_path),
-            "Python reads a parent above 256 MiB differently",
-        )
-        refused = go_on(long_path, "long-no-room", small_files=True, expected=1)
-        require(
-            json.loads(refused.stdout)["failure"]["code"] == "hpo_output_io_failed"
-            and "cannot write the work file of the parent result in "
-            f"{os.environ.get('TMPDIR') or '/tmp'}: File too large" in refused.stderr,
-            f"a full disk is told as a fault of the parent: {refused.stderr}",
-        )
-        long_path.unlink()
-
-        # A run may write its files over its own parent, by the parent's name or through a link.
-        binary_path = directory / "mixed-parent.warm"
-        encoded = subprocess.run(
-            [str(native), "warm-encode", "--spec", str(mixed_spec_path)]
-            + ["--input", str(mixed_path), "--output", str(binary_path)],
-            text=True,
-            capture_output=True,
-        )
-        require(encoded.returncode == 0, encoded.stderr)
-        _, binary_child, _, _ = go_on(binary_path, "binary-child")
-        require(
-            binary_child["trials"] == mixed_child["trials"]
-            and len(binary_child["warm_start_trials"]) == 40,
-            "the binary parent goes on otherwise",
-        )
-        for source, wanted in ((mixed_path, mixed_child), (binary_path, binary_child)):
-            for way in ("name", "link"):
-                label = f"over{source.suffix}-{way}"
-                parent = directory / f"{label}-parent"
-                shutil.copy(source, parent)
-                output = parent
-                if way == "link":
-                    output = directory / f"{label}-link"
-                    output.symlink_to(parent)
-                _, over, _, _ = go_on(parent, label, extra=("--output", str(output)))
-                require_same(over, wanted, f"{label}: the result differs")
-                require(
-                    json.loads(parent.read_text()) == over, f"{label}: another result file"
-                )
-            label = f"over{source.suffix}-trials-file"
-            parent = directory / f"{label}.trials.jsonl"  # as run() names its trials file
-            shutil.copy(source, parent)
-            _, over, _, _ = go_on(parent, label)
-            require_same(over, wanted, f"{label}: the result differs")
-
-        # Of two rows with one ID and different faults, the parent's own parent's is named.
-        both = copy.deepcopy(mixed_child)
-        for name in ("trials", "warm_start_trials"):
-            both[name] = both[name][:1]
-            both[name][0].update(trial_id=0, status=f"wrong in {name}")
-        both["trials_completed"] = both["warm_start"]["trials"] = 1
-        both_path = directory / "two-faults.json"
-        both_path.write_text(json.dumps(both))
-        refused = go_on(both_path, "two-faults", expected=4)
-        require(
-            "unknown trial status: wrong in warm_start_trials" in refused.stderr,
-            f"another one of two faults is named: {refused.stderr}",
-        )
         pruner_csv = directory / "pruner.csv"
         pruner_csv.write_text(
             "timestamp,open,high,low,close,volume\n"

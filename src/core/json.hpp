@@ -2,9 +2,7 @@
 
 #include <pineforge/hpo/error.hpp>
 
-#include <algorithm>
 #include <cmath>
-#include <functional>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -76,16 +74,9 @@ struct Json {
 // The map entries remain valid while the returned document is alive and unmodified.
 using JsonMemberOrder = std::vector<const std::map<std::string, Json>::value_type*>;
 
-// Takes the elements of a long array one by one: the name of the array, the element's place in
-// the text, and the element itself.
-using JsonRowVisitor =
-    std::function<void(const std::string& array, std::string_view text, const Json& row)>;
-
 class JsonParser {
     std::string_view input_;
     std::size_t position_ = 0;
-    std::vector<std::string> row_arrays_;
-    const JsonRowVisitor* visit_row_ = nullptr;
     [[noreturn]] void fail() const {
         throw TypedHpoError<std::runtime_error>(
             "hpo_input_file_invalid", {}, "invalid JSON at byte " + std::to_string(position_));
@@ -218,9 +209,7 @@ class JsonParser {
         }
         fail();
     }
-    // With `rows`, the elements of an array of this name go to the visitor.
-    Json parse(std::size_t depth, JsonMemberOrder* member_order,
-               const std::string* rows = nullptr) {
+    Json parse(std::size_t depth, JsonMemberOrder* member_order) {
         if (depth >= 32)
             fail();
         skip_whitespace();
@@ -240,9 +229,7 @@ class JsonParser {
                 skip_whitespace();
                 if (!take(':'))
                     fail();
-                const bool of_rows = depth == 0 && std::find(row_arrays_.begin(), row_arrays_.end(),
-                                                             key) != row_arrays_.end();
-                auto value = parse(depth + 1, member_order, of_rows ? &key : nullptr);
+                auto value = parse(depth + 1, member_order);
                 const auto [member, inserted] = json.members.emplace(key, std::move(value));
                 if (!inserted)
                     throw TypedHpoError<std::invalid_argument>("hpo_input_file_invalid", {},
@@ -264,13 +251,7 @@ class JsonParser {
             if (take(']'))
                 return json;
             do {
-                skip_whitespace();
-                const auto begin = position_;
-                auto item = parse(depth + 1, nullptr);
-                if (rows)
-                    (*visit_row_)(*rows, input_.substr(begin, position_ - begin), item);
-                else
-                    json.items.push_back(std::move(item));
+                json.items.push_back(parse(depth + 1, nullptr));
                 skip_whitespace();
                 if (take(']'))
                     return json;
@@ -322,20 +303,8 @@ public:
                 "hpo_input_file_invalid", {},
                 "JSON frame exceeds " + std::to_string(limit) + " bytes");
     }
-    Json run(JsonMemberOrder* member_order = nullptr) { return whole(parse(0, member_order)); }
-
-    // The elements of the document's arrays `names`, and those of a document that is an array
-    // itself (its name is empty), go to `visit` and not into the result: each such array is empty
-    // there. A long history is never in memory as a whole this way.
-    Json run_rows(std::vector<std::string> names, const JsonRowVisitor& visit) {
-        row_arrays_ = std::move(names);
-        visit_row_ = &visit;
-        const std::string document;
-        return whole(parse(0, nullptr, &document));
-    }
-
-private:
-    Json whole(Json json) {
+    Json run(JsonMemberOrder* member_order = nullptr) {
+        auto json = parse(0, member_order);
         skip_whitespace();
         if (position_ != input_.size())
             fail();

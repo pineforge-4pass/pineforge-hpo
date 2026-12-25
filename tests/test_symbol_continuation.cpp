@@ -491,11 +491,12 @@ void binary_contracts(const Path& directory, const Fixture& fixture,
     }
     require(old_refused, "unchanged old reader flag logic accepted the bound file");
     const auto binary = detail::load_warm_history(output, space, recorded, &expected);
-    require(binary.binary && binary.next_id == 20 && binary.size() == 2,
-            "binary continuation was read as JSON or lost IDs");
+    require(binary.binary && binary.records.empty() && binary.observations.empty() &&
+                binary.next_id == 20 && binary.size() == 2,
+            "binary continuation retained per-row JSON or lost IDs");
     auto decoded = detail::array_json();
     for (std::uint64_t index = 0; index < binary.size(); ++index)
-        decoded.items.push_back(binary.trials->record(index));
+        decoded.items.push_back(binary.record(space, index));
     require(detail::dump_json(decoded) == read(directory / "decoded.json"),
             "binary decoded JSON bytes differ from independent expected rows");
     rejected([&] { detail::load_warm_history(output, space, recorded); },
@@ -704,13 +705,13 @@ void tpe_contracts(const Path& directory, const Fixture& fixture,
         const auto pristine = sampler.sampler_state();
         rejected([&] {
             cli::restore_context_tpe_history(
-                sampler, *imported, other, imported->sampler_state);
+                sampler, *imported, prepared.space, other, imported->sampler_state);
         }, "missing or differing data_context_sha256");
         require(sampler.completed() == 0 && sampler.generated() == 0 &&
                     sampler.retained_observations() == 0 && sampler.sampler_state() == pristine,
                 "data mismatch trained or restored the real TPE sampler");
         require(cli::restore_context_tpe_history(
-                    sampler, *imported, context, imported->sampler_state),
+                    sampler, *imported, prepared.space, context, imported->sampler_state),
                 "checkpoint bytes used by the mismatch test were not otherwise restorable");
         require(sampler.completed() == history.completed,
                 "matching restore did not import completed observations");

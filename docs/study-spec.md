@@ -738,17 +738,15 @@ deduplicated, cached or fanned out.
   refused like any other mismatch (N is at least 1), whereas zero keeps its "no cap" meaning for
   the other samplers. `seed` is required and recorded; it never changes a value.
 - **Admission** happens once, before any plugin, dataset or trial work: the whole file is
-  validated, or nothing runs. A list has at least one line and any number of them; a line holds
-  at most 64 KiB. The file is read once, so it may change while the search runs. A list above
-  32 MiB waits in a file without a name, which needs as much room as the list:
-  `pineforge-hpo run` puts it into `TMPDIR` or `/tmp`, the native runner and the jailed profile
-  beside `--output`. Where there is no room for it, up to 256 MiB stay in memory.
-  Failures use existing codes: `hpo_input_file_invalid` (path, file type, line length, UTF-8,
-  JSON), `hpo_output_io_failed` (no room for a longer list; the message names the folder and the
-  reason), `hpo_study_spec_invalid` with reason `sampler` (empty list, budget), `search_space` (a
-  vector against the space) or `input` (fixed-input overlap), and `hpo_cli_usage`. Any other
-  diagnostic names a 1-based line number and a declared dimension name at most; none contains the
-  list's path or a value of it.
+  validated, or nothing runs. Initial caps are 50,000 occurrences, 32 MiB per file and 64 KiB
+  per line, and at least one occurrence. They bound **input only**; they do not bound output
+  size, resident memory, cost, or whether a wide result can be re-imported (the importer
+  refuses documents above 256 MiB, and warm loading keeps its own limits and refusals).
+  Failures use existing codes: `hpo_input_file_invalid` (path, file type, size, line length,
+  UTF-8, JSON), `hpo_study_spec_invalid` with reason `sampler` (empty list, count, budget),
+  `search_space` (a vector against the space) or `input` (fixed-input overlap), and
+  `hpo_cli_usage`. A diagnostic names a 1-based line number and a declared dimension name at
+  most; it never contains the path or a list value.
 - **Refused combinations:** a candidate policy other than `sampler_default`, a pruner other than
   `none`, a positive `--no-improvement-trials` (zero is accepted), and `--warm-start` (exit 4,
   `hpo_warm_start_rejected`). There is no resume for a candidate list in this release and no
@@ -826,8 +824,8 @@ dimensions 2 to 1024, dimension 1 implicit; see `NOTICE`). It is native `--sampl
   hash, the numeric identity and the mapper revision); `next_index` is one more than this part's
   largest terminal trial ID and counts every terminal trial whether or not its row is retained
   (`trials_out` best-k and none included, and a timed-out or fatal result too).
-- **Continuation.** `--warm-start` accepts only a complete Sobol result (`trials_out` all, earlier
-  parts in `warm_start_trials`) whose identity equals the new run's. Rows-only
+- **Continuation.** `--warm-start` accepts only a complete Sobol result (`trials_out` all, at most
+  256 MiB, earlier parts in `warm_start_trials`) whose identity equals the new run's. Rows-only
   files, arrays, JSONL, binary history, results of other samplers, summaries and any identity
   mismatch are refused with exit 4 (`hpo_warm_start_rejected`), with no fallback mode and no new
   checkpoint format. Every parent row, ancestors included, must equal the generator at its trial
@@ -836,7 +834,7 @@ dimensions 2 to 1024, dimension 1 implicit; see `NOTICE`). It is native `--sampl
   has no meaning), a repeated ID is not, a parent with no row at all is refused, and a parent
   whose largest ID is 2^64 - 2 or whose budget would pass 2^64 - 2 is refused. The child starts at
   the parent's largest ID plus one and never refills a hole. The generic loader's own limits
-  (subnormal parameters, capacity) still apply and are not relaxed; this is not a
+  (document size, subnormal parameters, capacity) still apply and are not relaxed; this is not a
   claim that arbitrary history continues exactly.
 - **What the claims are.** (P) A row with trial ID `t` holds the point fixed by the run identity
   and `t` alone, whatever the workers, batch size, lag, failures or other rows. (E) If the parent
@@ -1367,11 +1365,8 @@ extracted arrays require the containing result's space alongside them.
 Hash rows can be joined to it by `space_hash`; `none` rows have no space join key.
 To import compact rows alone as a continuation, attach that declarative `space`
 to each row; complete `trials_out=all` results remain valid parents in every mode.
-Budget for per-line space overhead when using `full`. A JSON parent may have any length: a
-search keeps about 40 bytes a trial and 8 for each parameter in memory, and a text above
-32 MiB waits in a file without a name: `pineforge-hpo run` puts it into `TMPDIR` or `/tmp`,
-the native runner and the jailed profile beside `--output`. Where there is no room for it, up
-to 256 MiB stay in memory; a longer parent ends the run with exit 1 and `hpo_output_io_failed`.
+Budget for per-line space overhead when using `full`; the 256 MiB input cap is a
+byte cap, not a constant-memory import guarantee.
 Trial IDs must be unique uint64 integers leaving room for a continuation ID, parameters
 must lie in the declared space, objectives/rung scores must be finite or null, and
 statuses must be `ok`, `constraint_violation`, `engine_error`, `objective_error`,
@@ -1427,8 +1422,7 @@ Native wall-only continuations stop at that capacity rather than wrapping IDs, a
 refuse before loading plugins/data when no additional trial ID is available.
 An `exhaustive` continuation's additional budget must equal the remaining cardinality;
 `without_replacement` cannot request more than remains. Incompatible warm budgets
-are refused with exit 4 before compilation or billing. With a JSON parent above 32 MiB
-the native runner alone looks at it, so there a strategy is compiled first.
+are refused with exit 4 before compilation or billing.
 
 Random uses `continuation_seed(seed, warm_trials)`: for nonzero warm count, unsigned
 64-bit SplitMix-style mixing of `seed XOR (warm_trials + 0x9e3779b97f4a7c15)`, using
@@ -1666,7 +1660,7 @@ The release additionally compares actual v0.5 JSON suggestions with v0.6 JSON,
 single-block and reordered multi-block inputs, using packed binary64/uint64
 suggestion hashes. See `benchmarks/warm/README.md` for reproduction and boundaries.
 
-JSON/JSONL v0.5 inputs stay accepted.
+JSON/JSONL v0.5 inputs stay accepted for this release with the existing 256-MiB cap.
 Binary v2 currently supports grid/random/TPE with no active prefix pruner; use JSON
 when restoring pruning rungs. `dlib_global` warm start remains unsupported. Warm
 rows never go to fd 3. A final `trials_out=all` result reconstructs minimal ancestor

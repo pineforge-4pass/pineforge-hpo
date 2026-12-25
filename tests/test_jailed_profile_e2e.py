@@ -225,7 +225,7 @@ def run_suite(args):
         )
         return completed
 
-    def cli_command(name, *extra, study=study):
+    def cli_command(name, *extra):
         return [
             str(interpreter),
             "-m",
@@ -296,43 +296,6 @@ def run_suite(args):
     require(events == actual["trials"], f"lost or changed progress records: {events}")
     require(not missing_tmp.exists(), "the engine fallback directory became usable")
     record("jailed-study-and-progress", trials=actual["trials"], progress_events=events)
-    # A parent that is too long for Python's own reader goes on in the jail, too. The only folder
-    # for its work file is that of --output.
-    parts = {}
-    for name, trials in (("first-trial", 1), ("other-trials", 2)):
-        part = read_json(study)
-        part["sampler"]["trials"] = trials
-        parts[name] = checked_path(directory / f"{name}-study.json")
-        parts[name].write_text(json.dumps(part), encoding="utf-8")
-    first = invoke(
-        "first-trial",
-        cli_command("first-trial", study=parts["first-trial"]),
-        environment,
-        "closed",
-    )
-    require(first.returncode == 0, first.stderr)
-    parent_text = checked_path(directory / "first-trial.json").read_text(encoding="utf-8")
-    long_parent = checked_path(directory / "long-parent.json")
-    long_parent.write_text(
-        parent_text.replace('"trials": [', '"trials": [' + " " * (40 * CHUNK), 1),
-        encoding="utf-8",
-    )
-    other = invoke(
-        "other-trials",
-        cli_command(
-            "other-trials", "--warm-start", str(long_parent), study=parts["other-trials"]
-        ),
-        jailed_environment,
-    )
-    require(other.returncode == 0, other.stderr)
-    continued = read_json(directory / "other-trials.json")
-    require(
-        continued["warm_start_trials"] + continued["trials"] == expected["trials"],
-        f"a long parent goes on otherwise in the jail: {continued}",
-    )
-    require(not missing_tmp.exists(), "the missing directory for work files became usable")
-    long_parent.unlink()
-    record("jailed-long-parent", trials=continued["trials"])
     direction = document["objective"]["direction"]
     require(direction in ("maximize", "minimize"), f"objective direction: {direction!r}")
 

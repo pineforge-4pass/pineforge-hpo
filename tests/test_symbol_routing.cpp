@@ -587,16 +587,6 @@ struct Fixture {
     }
 };
 
-// A list that is given as text goes through a file, as every list does.
-std::shared_ptr<const detail::CandidateList> admitted_list(
-    const Fixture& fixture, const std::string& text, const pfh::SearchSpace& space,
-    const std::map<std::string, std::string>& fixed_inputs) {
-    const auto path = fixture.a.path.parent_path() / "list.jsonl";
-    write(path, text);
-    return std::make_shared<const detail::CandidateList>(
-        detail::load_candidate_list(path, space, fixed_inputs));
-}
-
 cli::PreparedStudy study(const Fixture& fixture,
                          std::shared_ptr<const pfh::StrategyPlugin> plugin,
                          cli::Options options = {}) {
@@ -630,7 +620,8 @@ cli::PreparedStudy study(const Fixture& fixture,
                 row.members[value.first] = detail::scalar_json(value.second);
             list += detail::dump_json(row) + "\n";
         }
-        options.candidate_list = admitted_list(fixture, list, space, options.fixed_inputs);
+        options.candidate_list = std::make_shared<const detail::CandidateList>(
+            detail::parse_candidate_list(list, space, options.fixed_inputs));
     }
     if (options.sampler == "sobol") {
         const pfh::SobolSampler probe(space, options.seed,
@@ -1442,11 +1433,12 @@ void timeout_publication(const Path& directory, const Fixture& fixture,
                             {"ReleaseFd", std::to_string(release.reader())}};
                         auto prepared = study(fixture, plugin, options);
                         const auto preceding = wall ? fixture.b.symbol : fixture.a.symbol;
-                        prepared.options.candidate_list = admitted_list(
-                            fixture,
-                            "{\"Length\":1,\"Market\":\"" + preceding + "\"}\n" +
-                                "{\"Length\":1,\"Market\":\"" + market + "\"}\n",
-                            prepared.space, prepared.options.fixed_inputs);
+                        prepared.options.candidate_list =
+                            std::make_shared<const detail::CandidateList>(
+                                detail::parse_candidate_list(
+                                    "{\"Length\":1,\"Market\":\"" + preceding + "\"}\n" +
+                                    "{\"Length\":1,\"Market\":\"" + market + "\"}\n",
+                                    prepared.space, prepared.options.fixed_inputs));
                         cli::StudyCallbacks callbacks;
                         callbacks.timeout_publish = [&](const detail::ResultDocument& document) {
                             std::ostringstream bytes;

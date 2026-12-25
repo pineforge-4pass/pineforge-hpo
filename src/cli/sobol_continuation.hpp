@@ -63,7 +63,7 @@ inline constexpr const char* kNotResult =
     "sobol parent must be a complete JSON result object with a trials array "
     "(rows-only, array and JSONL histories lose provenance)";
 inline constexpr const char* kBinary = "sobol parent cannot be a binary history (no sobol provenance)";
-inline constexpr const char* kUnreadable = "sobol parent file cannot be read";
+inline constexpr const char* kUnreadable = "sobol parent file cannot be read or exceeds the 256 MiB cap";
 inline constexpr const char* kForeignSampler = "sobol parent was not produced by the sobol sampler";
 inline constexpr const char* kNotFullHistory = "sobol parent must retain all trials (trials_out all)";
 inline constexpr const char* kBlockInvalid = "sobol parent has no valid sobol descriptor block";
@@ -80,6 +80,7 @@ inline constexpr const char* kDuplicateId = "sobol parent has duplicate trial ID
 inline constexpr const char* kCounts = "sobol parent trial counts contradict its rows";
 inline constexpr const char* kIndices = "sobol parent first_index/next_index contradict its rows";
 inline constexpr const char* kExactClaim = "sobol parent exact_stream claim contradicts its rows";
+inline constexpr const char* kChanged = "sobol parent changed while it was being read";
 inline constexpr const char* kRowForged =
     "sobol parent row does not match the sobol generator at its trial ID";
 inline constexpr const char* kBudget = "new trial budget would overflow trial IDs";
@@ -329,6 +330,8 @@ struct SobolAdmission {
 
 namespace sobol_detail {
 
+constexpr std::size_t kDocumentCap = 256U * 1024U * 1024U;  // the generic loader's cap
+
 struct IdStats {
     std::uint64_t count = 0;
     std::uint64_t minimum = 0;
@@ -486,10 +489,11 @@ inline bool same_point(const Candidate& left, const Candidate& right) noexcept {
 ///
 /// Order, cheap before heavy: (1) format and sampler gates; (2) descriptor field and identity
 /// comparison, recomputing the parent's identity hash; (3) ID extraction, duplicate, partition, count,
-/// index and exact_stream checks against the rows; (4) the generic loader's checks of the same bytes
-/// (space/objective/symbol-feed identity, statuses, parameter validity and canonicalization, uint64
-/// ID rules); (5) row-by-row generator agreement; (6) the trial-ID budget. Nothing is trusted from
-/// `identity` or `exact_stream`: both are recomputed and any contradiction is a refusal.
+/// index and exact_stream checks against the rows; (4) the generic loader (space/objective/symbol-feed
+/// identity, statuses, parameter validity and canonicalization, the same 256 MiB caps, uint64 ID
+/// rules); (5) a content-digest guard because the loader re-reads the file; (6) row-by-row generator
+/// agreement; (7) the trial-ID budget. Nothing is trusted from `identity` or `exact_stream`: both are
+/// recomputed and any contradiction is a refusal.
 ///
 /// Gapped, cancelled and timed-out parents are admitted with point-by-ID meaning and
 /// parent_exact == false; the child's first index is always the largest history ID plus one, so lower
@@ -497,15 +501,13 @@ inline bool same_point(const Candidate& left, const Candidate& right) noexcept {
 ///
 /// @param expected the run's descriptor (make_sobol_descriptor()).
 /// @param max_trials the run's requested budget (0 = limited only by wall time / available IDs).
-/// @param output the run's output, which decides where a long parent's work file goes.
 /// @throws WarmStartError (`hpo_warm_start_rejected`, exit 4) for every refusal; messages are the
 ///         sobol_refusal constants or the generic loader's own diagnostics.
 inline SobolAdmission admit_sobol_parent(const std::filesystem::path& path,
                                          const SearchSpace& space,
                                          const Json& recorded_space,
                                          const SobolDescriptor& expected,
-                                         std::uint64_t max_trials,
-                                         const std::filesystem::path& output = {}) {
+                                         std::uint64_t max_trials) {
     using namespace sobol_refusal;
     using namespace sobol_detail;
     try {
@@ -514,26 +516,25 @@ inline SobolAdmission admit_sobol_parent(const std::filesystem::path& path,
                                                   "sobol descriptor identity is stale");
 
         // (1) Format and sampler gates.
-        auto parsed = [&] {
-            std::optional<KeptBytes> bytes;
-            try {
-                bytes.emplace(read_json_parent(path, output));
-            } catch (const WorkFileError&) {
-                throw;
-            } catch (const std::exception&) {
-                sobol_refuse(kUnreadable);
-            }
-            if (!bytes->view().empty() && bytes->view().front() == 'P')  // as binary_warm_file()
-                sobol_refuse(kBinary);
-            try {
-                return parse_json_parent(std::move(*bytes), space);
-            } catch (const std::exception&) {
-                sobol_refuse(kNotResult);
-            }
-        }();
-        if (!parsed.document || parsed.document->kind != Json::Kind::Object)
+        std::string content;
+        try {
+            content = read_document(path);
+        } catch (const std::exception&) {
+            sobol_refuse(kUnreadable);
+        }
+        const std::string content_digest = sha256(content);
+        if (!content.empty() && content.front() == 'P')  // the generic dispatcher's binary test
+            sobol_refuse(kBinary);
+        std::optional<Json> parsed;
+        try {
+            parsed = parse_json(content, kDocumentCap);
+        } catch (const std::exception&) {
             sobol_refuse(kNotResult);
-        const Json& document = *parsed.document;
+        }
+        content = std::string();
+        const Json& document = *parsed;
+        if (document.kind != Json::Kind::Object)
+            sobol_refuse(kNotResult);
         const Json* trials = document.find("trials");
         if (!trials || trials->kind != Json::Kind::Array)
             sobol_refuse(kNotResult);
@@ -594,7 +595,7 @@ inline SobolAdmission admit_sobol_parent(const std::filesystem::path& path,
         const Json* warm = document.find("warm_start");
         if (inherited && inherited->kind != Json::Kind::Array)
             sobol_refuse(kCounts);
-        const std::uint64_t inherited_count = parsed.inherited.size();
+        const std::uint64_t inherited_count = inherited ? inherited->items.size() : 0;
         if (warm) {
             if (warm->kind != Json::Kind::Object ||
                 json_integer(field(*warm, "trials")) != static_cast<std::int64_t>(inherited_count))
@@ -602,17 +603,19 @@ inline SobolAdmission admit_sobol_parent(const std::filesystem::path& path,
         } else if (inherited_count != 0) {
             sobol_refuse(kCounts);
         }
-        if (json_integer(field(document, "trials_completed")) != static_cast<std::int64_t>(parsed.trials.size()))
+        if (json_integer(field(document, "trials_completed")) != static_cast<std::int64_t>(trials->items.size()))
             sobol_refuse(kCounts);
-        if (inherited_count + parsed.trials.size() == 0)
+        if (inherited_count + trials->items.size() == 0)
             sobol_refuse(kNoRows);
 
         std::vector<std::uint64_t> all_ids;
-        all_ids.reserve(static_cast<std::size_t>(inherited_count + parsed.trials.size()));
-        const auto collect = [&](const std::vector<JsonParent::Row>& rows) {
+        all_ids.reserve(static_cast<std::size_t>(inherited_count + trials->items.size()));
+        const auto collect = [&](const Json* rows) {
             IdStats stats;
-            for (const auto& row : rows) {
-                const std::uint64_t id = row.valid_id();
+            if (!rows)
+                return stats;
+            for (const auto& row : rows->items) {
+                const std::uint64_t id = json_id(field(row, "trial_id"));  // refuses 2^64-1
                 if (stats.count == 0)
                     stats.minimum = stats.maximum = id;
                 else {
@@ -624,11 +627,14 @@ inline SobolAdmission admit_sobol_parent(const std::filesystem::path& path,
             }
             return stats;
         };
-        const IdStats ancestors = collect(parsed.inherited);
-        const IdStats part = collect(parsed.trials);
-        std::sort(all_ids.begin(), all_ids.end());
-        if (std::adjacent_find(all_ids.begin(), all_ids.end()) != all_ids.end())
-            sobol_refuse(kDuplicateId);
+        const IdStats ancestors = collect(inherited);
+        const IdStats part = collect(trials);
+        {
+            auto sorted = all_ids;
+            std::sort(sorted.begin(), sorted.end());
+            if (std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end())
+                sobol_refuse(kDuplicateId);
+        }
         const std::uint64_t first_index = ancestors.count == 0 ? 0 : ancestors.maximum + 1;
         if (block_facts.first_index != first_index)
             sobol_refuse(kIndices);
@@ -645,20 +651,23 @@ inline SobolAdmission admit_sobol_parent(const std::filesystem::path& path,
         if (block_facts.exact_stream != exact)
             sobol_refuse(kExactClaim);
 
-        // (4) Generic validation (space, objective, symbol feeds, statuses, parameters).
-        auto history = admit_json_parent(std::move(parsed), path, space, recorded_space);
-        if (history.size() != all_ids.size() || history.next_id != next_index)
+        // (4) Generic validation (space, objective, symbol feeds, statuses, parameters, caps).
+        WarmHistory history = load_json_warm_history(path, space, recorded_space);
+
+        // (5) The loader re-read the file: it must be the bytes validated above.
+        if (history.source_sha256 != content_digest)
+            sobol_refuse(kChanged);
+        if (history.binary || history.observations.size() != all_ids.size() ||
+            history.records.size() != all_ids.size() || history.next_id != next_index)
             sobol_refuse(kCounts);
 
-        // (5) Generator agreement for every row, ancestors included.
+        // (6) Generator agreement for every row, ancestors included.
         const SobolSampler verifier(space, expected.seed.value_or(0), expected.scramble);
-        for (std::uint64_t row = 0; row < history.size(); ++row) {
-            const auto point = history.trials->observation(space, row).candidate;
-            if (!same_point(point, verifier.at(point.id)))
+        for (const auto& observation : history.observations)
+            if (!same_point(observation.candidate, verifier.at(observation.candidate.id)))
                 sobol_refuse(kRowForged);
-        }
 
-        // (6) Trial-ID budget (same rule and text as the generic preflight).
+        // (7) Trial-ID budget (same rule and text as the generic preflight).
         if (history.next_id == std::numeric_limits<std::uint64_t>::max() ||
             max_trials > std::numeric_limits<std::uint64_t>::max() - history.next_id)
             sobol_refuse(kBudget);
@@ -672,8 +681,6 @@ inline SobolAdmission admit_sobol_parent(const std::filesystem::path& path,
         return admission;
     } catch (const WarmStartError&) {
         throw;
-    } catch (const WorkFileError&) {
-        throw;  // says nothing about the parent
     } catch (const TypedHpoError<std::logic_error>&) {
         throw;  // integrator bugs keep hpo_invariant
     } catch (const std::exception& error) {

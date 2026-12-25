@@ -13,14 +13,12 @@
 
 #include "../src/cli/candidate_list.hpp"
 
-#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cmath>
-#include <csignal>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -198,6 +196,13 @@ pfh::SearchSpace tiny_space() {
     return pfh::SearchSpace(std::move(dimensions));
 }
 
+pfh::SearchSpace blob_space() {
+    std::vector<pfh::Dimension> dimensions;
+    dimensions.emplace_back(
+        pfh::CategoricalDimension("Blob", {std::string("s"), std::string(60000, 'x')}));
+    return pfh::SearchSpace(std::move(dimensions));
+}
+
 pfh::SearchSpace name_space() {
     std::vector<pfh::Dimension> dimensions;
     dimensions.emplace_back(pfh::CategoricalDimension(
@@ -261,38 +266,26 @@ void write_file(const fs::path& path, const std::string& bytes) {
     require(output.good(), "cannot write a test fixture");
 }
 
-// A list that is given as text goes through a file, as every list does.
-struct TextList {
-    det::CandidateList list;
-    pfh::SearchSpace space;
-
-    std::uint64_t size() const { return list.size(); }
-    const std::string& source_sha256() const { return list.source_sha256(); }
-    const std::string& list_sha256() const { return list.list_sha256(); }
-
-    // The occurrence at this position, read from the start of the file.
-    pfh::Candidate at(std::uint64_t position) const {
-        det::CandidateListCursor cursor(list, space);
-        auto candidate = cursor.next();
-        while (candidate && candidate->id != position)
-            candidate = cursor.next();
-        require(candidate.has_value(), "the list ends before this position");
-        return *candidate;
-    }
-};
-
-TextList parse_candidate_list(const std::string& text, const pfh::SearchSpace& space,
-                              const std::map<std::string, std::string>& fixed_inputs = {}) {
-    const auto path = scratch / "text.jsonl";
-    write_file(path, text);
-    return {det::load_candidate_list(path, space, fixed_inputs), space};
-}
-
 std::string tiny_lines(std::uint64_t count) {
     std::string text;
     text.reserve(static_cast<std::size_t>(count) * 16);
     for (std::uint64_t index = 0; index < count; ++index)
         text += "{\"Mode\":\"fast\"}\n";
+    return text;
+}
+
+// Exactly `target` bytes of valid blob_space lines (the last line is padded with spaces).
+std::string blob_text(std::uint64_t target) {
+    const std::string full = "{\"Blob\":\"" + std::string(60000, 'x') + "\"}\n";
+    const std::string small = "{\"Blob\":\"s\"}";
+    std::string text;
+    while (text.size() + full.size() + small.size() + 1 <= target)
+        text += full;
+    const std::size_t remaining = static_cast<std::size_t>(target) - text.size();
+    text += small;
+    text += std::string(remaining - small.size() - 1, ' ');
+    text += '\n';
+    require(text.size() == target, "blob fixture has the wrong size");
     return text;
 }
 
@@ -326,7 +319,7 @@ const std::string golden_pair_list =
 
 void golden_order_and_duplicates() {
     const auto space = golden_space();
-    const auto list = parse_candidate_list(golden_text, space);
+    const auto list = det::parse_candidate_list(golden_text, space);
     require(list.size() == 3, "three occurrences expected, duplicates must be kept");
     require(list.source_sha256() == golden_source, "source digest differs from the golden");
     require(list.list_sha256() == golden_list, "list digest differs from the golden");
@@ -346,7 +339,7 @@ void golden_order_and_duplicates() {
     require(!std::get<bool>(second.values.at("Fast")), "second Fast wrong");
     require(std::get<std::string>(second.values.at("Mode")) == "fast", "second Mode wrong");
 
-    det::CandidateListCursor cursor(list.list, space);
+    det::CandidateListCursor cursor(list);
     for (std::uint64_t position = 0; position < 3; ++position) {
         const auto next = cursor.next();
         require(next.has_value() && next->id == position &&
@@ -356,10 +349,11 @@ void golden_order_and_duplicates() {
     }
     require(!cursor.next().has_value() && !cursor.next().has_value() && cursor.position() == 3,
             "an exhausted cursor must stay exhausted");
+    expect_refusal("position past the end", "hpo_invariant", "", [&] { (void)list.at(3); });
 
     // Whitespace, key order, number spelling, CRLF and the final LF do not change the list
     // digest; they do change the source digest.
-    const auto spelled = parse_candidate_list(golden_variant, space);
+    const auto spelled = det::parse_candidate_list(golden_variant, space);
     require(spelled.size() == 3, "variant spelling changed the occurrence count");
     require(spelled.list_sha256() == golden_list, "list digest depends on spelling");
     require(spelled.source_sha256() == golden_variant_source, "variant source digest differs");
@@ -369,11 +363,11 @@ void golden_order_and_duplicates() {
                 "variant spelling changed a canonical vector");
 
     // Multiplicity and order are part of the identity.
-    const auto pair = parse_candidate_list(golden_pair, space);
+    const auto pair = det::parse_candidate_list(golden_pair, space);
     require(pair.size() == 2 && pair.list_sha256() == golden_pair_list,
             "two-vector digest differs from the golden");
     require(pair.list_sha256() != list.list_sha256(), "dropping a duplicate kept the digest");
-    const auto swapped = parse_candidate_list(
+    const auto swapped = det::parse_candidate_list(
         "{\"Mode\":\"fast\",\"Fast\":false,\"Level\":-1.25,\"Length\":6}\n" +
             golden_line("Length", "4") + golden_line("Length", "4"),
         space);
@@ -385,7 +379,7 @@ void canonical_spellings() {
     const auto space = golden_space();
     std::optional<std::string> reference;
     for (const char* token : {"5", "5.0", "5e0", "0.5e1", "50E-1", "5.00", "5E+0"}) {
-        const auto list = parse_candidate_list(golden_line("Level", token), space);
+        const auto list = det::parse_candidate_list(golden_line("Level", token), space);
         require(std::get<double>(list.at(0).values.at("Level")) == 5.0,
                 std::string("Level spelling ") + token + " did not decode to 5.0");
         if (!reference)
@@ -398,7 +392,7 @@ void canonical_spellings() {
     std::optional<std::string> zero;
     std::optional<std::string> positive_source;
     for (const char* token : {"0", "0.0", "-0", "-0.0", "0e5", "-0e0", "-0.0e-3"}) {
-        const auto list = parse_candidate_list(golden_line("Level", token), space);
+        const auto list = det::parse_candidate_list(golden_line("Level", token), space);
         const double level = std::get<double>(list.at(0).values.at("Level"));
         require(level == 0.0 && std::signbit(level) == (token[0] == '-'),
                 std::string("zero spelling ") + token + " lost or invented a sign bit");
@@ -416,33 +410,33 @@ void canonical_spellings() {
     // A real categorical choice accepts an integer spelling (importer fallback) and is stored
     // as the real; an integer choice does not accept a real spelling.
     const auto mixed = mixed_space();
-    const auto bucket = parse_candidate_list(
+    const auto bucket = det::parse_candidate_list(
         render(with(mixed_tokens(), "Bucket", "1")) + "\n", mixed);
     require(std::holds_alternative<double>(bucket.at(0).values.at("Bucket")) &&
                 std::get<double>(bucket.at(0).values.at("Bucket")) == 1.0,
             "integer spelling of a real choice was not stored as the real");
-    const auto bucket_real = parse_candidate_list(
+    const auto bucket_real = det::parse_candidate_list(
         render(with(mixed_tokens(), "Bucket", "1.0")) + "\n", mixed);
     require(bucket.list_sha256() == bucket_real.list_sha256(),
             "1 and 1.0 on a real categorical choice must hash alike");
     expect_refusal("real spelling of an int choice", "hpo_study_spec_invalid", "search_space",
                    [&] {
-                       (void)parse_candidate_list(
+                       (void)det::parse_candidate_list(
                            render(with(mixed_tokens(), "Pick", "1.0")) + "\n", mixed);
                    }, "Pick");
 
     // UTF-8: raw bytes and JSON escapes denote the same strings.
     const auto names = name_space();
-    const auto raw = parse_candidate_list("{\"Name\":\"caf\xc3\xa9\"}\n", names);
-    const auto escaped = parse_candidate_list("{\"Name\":\"caf\\u00e9\"}\n", names);
+    const auto raw = det::parse_candidate_list("{\"Name\":\"caf\xc3\xa9\"}\n", names);
+    const auto escaped = det::parse_candidate_list("{\"Name\":\"caf\\u00e9\"}\n", names);
     require(raw.list_sha256() == escaped.list_sha256() &&
                 raw.source_sha256() != escaped.source_sha256(),
             "UTF-8 and \\u escapes must give one canonical list and two source digests");
     require(std::get<std::string>(raw.at(0).values.at("Name")) == "caf\xc3\xa9",
             "UTF-8 string decoded wrongly");
-    const auto astral_raw = parse_candidate_list("{\"Name\":\"\xf0\x9f\x98\x80\"}\n", names);
+    const auto astral_raw = det::parse_candidate_list("{\"Name\":\"\xf0\x9f\x98\x80\"}\n", names);
     const auto astral_escaped =
-        parse_candidate_list("{\"Name\":\"\\ud83d\\ude00\"}\n", names);
+        det::parse_candidate_list("{\"Name\":\"\\ud83d\\ude00\"}\n", names);
     require(astral_raw.list_sha256() == astral_escaped.list_sha256(),
             "a surrogate-pair escape must equal the raw four-byte sequence");
 }
@@ -452,7 +446,7 @@ void invalid_vectors() {
     const auto refuse = [&](const std::string& label, const std::string& text,
                             const std::string& mention) {
         expect_refusal(label, "hpo_study_spec_invalid", "search_space",
-                       [&] { (void)parse_candidate_list(text, space); }, mention);
+                       [&] { (void)det::parse_candidate_list(text, space); }, mention);
     };
     refuse("missing key", render(without(golden_tokens(), "Fast")) + "\n", "line 1");
     refuse("missing key names the dimension", render(without(golden_tokens(), "Fast")) + "\n",
@@ -495,7 +489,7 @@ void invalid_vectors() {
 
     // A fixed-input-only key is refused even when every dimension is present and valid.
     expect_refusal("empty list", "hpo_study_spec_invalid", "sampler",
-                   [&] { (void)parse_candidate_list("", space); }, "empty");
+                   [&] { (void)det::parse_candidate_list("", space); }, "empty");
 }
 
 void json_and_utf8() {
@@ -504,7 +498,7 @@ void json_and_utf8() {
     const auto refuse = [&](const std::string& label, const std::string& text,
                             const std::string& mention) {
         expect_refusal(label, "hpo_input_file_invalid", "",
-                       [&] { (void)parse_candidate_list(text, space); }, mention);
+                       [&] { (void)det::parse_candidate_list(text, space); }, mention);
     };
     refuse("blank line in the middle", good + "\n\n" + good + "\n", "line 2");
     refuse("blank line at the end", good + "\n\n", "line 2");
@@ -549,175 +543,83 @@ void json_and_utf8() {
     refuse("invalid UTF-8 in a key", "{\"\xff\":1}\n", "not valid UTF-8");
     refuse("invalid UTF-8 between tokens", good + "\xa0\n", "not valid UTF-8");
     // CRLF line ends are JSON whitespace and are accepted (see golden_variant).
-    const auto crlf = parse_candidate_list(good + "\r\n" + good + "\r\n", space);
+    const auto crlf = det::parse_candidate_list(good + "\r\n" + good + "\r\n", space);
     require(crlf.size() == 2, "CRLF lines must be accepted as JSON whitespace");
 }
 
-void lengths() {
+void limits() {
+    // Occurrence count: exactly 50,000 passes, 50,001 is refused, with and without final LF.
     const auto tiny = tiny_space();
-    // A list has any length; the last line may lack its LF.
     {
-        auto text = tiny_lines(60000);
-        const auto list = parse_candidate_list(text, tiny);
-        require(list.size() == 60000, "a long list lost occurrences");
-        require(list.at(59999).id == 59999, "the last occurrence has the wrong id");
+        auto text = tiny_lines(det::candidate_list_max_occurrences);
+        const auto list = det::parse_candidate_list(text, tiny);
+        require(list.size() == 50000, "50,000 occurrences must be admitted");
+        require(list.at(49999).id == 49999, "the last occurrence has the wrong id");
         text.pop_back();
-        require(parse_candidate_list(text, tiny).size() == 60000,
+        require(det::parse_candidate_list(text, tiny).size() == 50000,
                 "a missing final LF changed the count");
-        expect_refusal("bad last line of a long list", "hpo_input_file_invalid", "",
-                       [&] { (void)parse_candidate_list(text + "\nx", tiny); }, "line 60001");
+        expect_refusal("50,001 occurrences", "hpo_study_spec_invalid", "sampler",
+                       [&] { (void)det::parse_candidate_list(tiny_lines(50001), tiny); },
+                       "50000");
     }
-    // Line length: exactly 65,536 bytes passes, one more is refused, also without an LF.
+    // Line length: exactly 65,536 bytes passes, one more is refused.
     {
         const std::string head = "{\"Mode\":\"fast\"}";
         const std::string exact = head + std::string(65536 - head.size(), ' ') + "\n";
-        require(parse_candidate_list(exact, tiny).size() == 1,
+        require(det::parse_candidate_list(exact, tiny).size() == 1,
                 "a 65,536-byte line must be admitted");
         const std::string over = head + std::string(65537 - head.size(), ' ') + "\n";
-        const auto refuse = [&](const std::string& label, const std::string& text,
-                                const std::string& mention) {
-            expect_refusal(label, "hpo_input_file_invalid", "",
-                           [&] { (void)parse_candidate_list(text, tiny); }, mention);
-        };
-        refuse("65,537-byte line", over, "line 1 exceeds 65536 bytes");
-        refuse("over-long second line", head + "\n" + over, "line 2 exceeds 65536 bytes");
-        refuse("over-long line without an LF", exact + std::string(65537, ' '),
-               "line 2 exceeds 65536 bytes");
-        refuse("a line without an end", std::string(1 << 20, ' '), "line 1 exceeds 65536 bytes");
+        expect_refusal("65,537-byte line", "hpo_input_file_invalid", "",
+                       [&] { (void)det::parse_candidate_list(over, tiny); }, "line 1");
+        expect_refusal("over-long second line", "hpo_input_file_invalid", "",
+                       [&] { (void)det::parse_candidate_list(head + "\n" + over, tiny); },
+                       "line 2");
     }
-    // Lines of all lengths, so that they begin and end at every place of the reader's buffer: the
-    // digests are those of the whole text and of the vectors one behind the other.
+    // File size: exactly 32 MiB passes, one byte more is refused (memory and file routes).
     {
-        const auto space = golden_space();
-        std::string text;
-        std::string vectors = std::string(det::candidate_list_format) + "\n";
-        std::vector<pfh::Candidate> expected;
-        for (std::size_t line = 0; text.size() < 40'000'000; ++line) {
-            const auto length = 2 + 2 * (line % 20);
-            const auto wide = (line * line * 7919) % 60000;
-            text += "{\"Length\":" + std::to_string(length) + "," + std::string(wide, ' ') +
-                    "\"Level\":0." + std::to_string(line % 9 + 1) +
-                    ",\"Fast\":true,\"Mode\":\"slow\"}\n";
-            pfh::Candidate candidate;
-            candidate.id = line;
-            candidate.values = {{"Length", static_cast<std::int64_t>(length)},
-                                {"Level", static_cast<double>(line % 9 + 1) / 10},
-                                {"Fast", true}, {"Mode", std::string("slow")}};
-            vectors += det::candidate_key(candidate) + "\n";
-            expected.push_back(std::move(candidate));
-        }
-        const auto list = parse_candidate_list(text, space);
-        require(list.size() == expected.size(), "lines were split or joined");
-        require(list.source_sha256() == det::sha256(text), "the source digest missed bytes");
-        require(list.list_sha256() == det::sha256(vectors), "the list digest missed a vector");
-        det::CandidateListCursor cursor(list.list, space);
-        for (const auto& candidate : expected) {
-            const auto next = cursor.next();
-            require(next && next->id == candidate.id && next->values == candidate.values,
-                    "the cursor gave another vector than the admission");
-        }
-        require(!cursor.next(), "the cursor went on behind the end");
+        const auto blobs = blob_space();
+        const std::uint64_t limit = det::candidate_list_max_file_bytes;
+        auto exact = blob_text(limit);
+        const auto expected_lines =
+            static_cast<std::uint64_t>(std::count(exact.begin(), exact.end(), '\n'));
+        const auto path = scratch / "exact.jsonl";
+        write_file(path, exact);
+        const auto from_file = det::load_candidate_list(path, blobs);
+        require(from_file.size() == expected_lines, "the 32 MiB file lost occurrences");
+        require(det::parse_candidate_list(std::move(exact), blobs).list_sha256() ==
+                    from_file.list_sha256(),
+                "memory and file admission disagree");
+        auto over = blob_text(limit + 1);
+        const auto over_path = scratch / "over.jsonl";
+        write_file(over_path, over);
+        expect_refusal("32 MiB + 1 from a file", "hpo_input_file_invalid", "",
+                       [&] { (void)det::load_candidate_list(over_path, blobs); }, "bytes");
+        expect_refusal("32 MiB + 1 from memory", "hpo_input_file_invalid", "",
+                       [&] { (void)det::parse_candidate_list(std::move(over), blobs); },
+                       "bytes");
     }
-}
-
-// A list is read once: what happens to its file after the admission changes nothing, whether its
-// bytes wait in memory or, above 32 MiB, in a work file.
-void own_file_may_change() {
-    const auto space = golden_space();
-    const auto golden = parse_candidate_list(golden_text, space);
-    const auto path = scratch / "changing.jsonl";
-    std::string wide;  // the three golden lines, 150,000 bytes long
-    for (const char byte : golden_text)
-        wide += byte == '\n' ? std::string(50000 - 50, ' ') + '\n' : std::string(1, byte);
-    for (const std::uint64_t times : {1, 300}) {
-        std::string text;
-        for (std::uint64_t time = 0; time < times; ++time)
-            text += wide;
-        write_file(path, text);
-        const auto list = det::load_candidate_list(path, space);
-        require(list.size() == 3 * times && list.source_sha256() == det::sha256(text),
-                "a wide list was admitted wrongly");
-        write_file(path, "no list\n");
-        det::CandidateListCursor cursor(list, space);
-        for (std::uint64_t position = 0; position < list.size(); ++position) {
-            const auto next = cursor.next();
-            require(next && next->id == position && next->values == golden.at(position % 3).values,
-                    "a change of the list's file reached the search");
-        }
-        require(!cursor.next(), "the cursor went on behind the end");
-
-        det::CandidateListCursor later(list, space);
-        later.skip_to(list.size() - 2);
-        const auto next = later.next();
-        require(next && next->id == list.size() - 2 && next->values == golden.at(1).values,
-                "the cursor went on to another position");
+    // Callers may tighten the limits; they can never raise them.
+    {
+        const det::CandidateListLimits tight{3, 100, 40};
+        const std::string line = "{\"Mode\":\"fast\"}\n";
+        require(det::parse_candidate_list(line + line + line, tiny, {}, tight).size() == 3,
+                "tight occurrence limit rejected a list at the limit");
+        expect_refusal("tight occurrences", "hpo_study_spec_invalid", "sampler",
+                       [&] { (void)det::parse_candidate_list(line + line + line + line, tiny, {},
+                                                             tight); }, "3 occurrences");
+        expect_refusal("tight line", "hpo_input_file_invalid", "", [&] {
+            (void)det::parse_candidate_list("{\"Mode\":\"fast\"}" + std::string(30, ' ') + "\n",
+                                            tiny, {}, tight); }, "line 1");
+        expect_refusal("tight file", "hpo_input_file_invalid", "", [&] {
+            (void)det::parse_candidate_list(std::string(101, ' '), tiny, {}, tight); }, "bytes");
+        for (const det::CandidateListLimits& bad :
+             {det::CandidateListLimits{0, 100, 40}, det::CandidateListLimits{3, 0, 40},
+              det::CandidateListLimits{3, 100, 0}, det::CandidateListLimits{50001, 100, 40},
+              det::CandidateListLimits{3, 32ULL * 1024 * 1024 + 1, 40},
+              det::CandidateListLimits{3, 100, 65537}})
+            expect_refusal("limits above the maxima", "hpo_invariant", "",
+                           [&] { (void)det::parse_candidate_list(line, tiny, {}, bad); });
     }
-}
-
-// A list above 32 MiB waits in a work file beside the result or in TMPDIR. Where none can be made or
-// filled, it stays in memory, unless it is longer than 256 MiB.
-void work_file() {
-    const auto tiny = tiny_space();
-    const auto small = scratch / "small.jsonl";
-    const auto large = scratch / "large.jsonl";
-    std::string wide;  // 600 lines of 60,000 bytes
-    for (int line = 0; line < 600; ++line)
-        wide += "{\"Mode\":\"fast\"}" + std::string(60000 - 16, ' ') + '\n';
-    write_file(small, tiny_lines(1));
-    write_file(large, wide);
-    const auto missing = (scratch / "missing").string();
-    const char* before = std::getenv("TMPDIR");
-    const std::string saved = before ? before : "";
-    require(::setenv("TMPDIR", missing.c_str(), 1) == 0, "cannot set TMPDIR");
-    require(det::load_candidate_list(small, tiny).size() == 1, "a small list wants a directory");
-    const auto result = scratch / "result.json";
-    // `expected` is what the file's size was at the start; it can have grown since.
-    const auto keep = [&](std::uint64_t expected, const fs::path& output) {
-        std::string_view rest = wide;
-        const auto read = [&](char* data, std::size_t size) {
-            const auto count = rest.copy(data, size);
-            rest.remove_prefix(count);
-            return count;
-        };
-        return det::KeptBytes(read, expected, output, ".pineforge-hpo-test-XXXXXX", "a text");
-    };
-    const auto kept_everywhere = [&](const std::string& label) {
-        for (const auto& output : {fs::path(), result}) {
-            require(det::load_candidate_list(large, tiny, {}, output).size() == 600,
-                    label + ": a list of 36 MB was read wrongly");
-            for (const std::uint64_t expected : {std::uint64_t{10}, std::uint64_t{wide.size()}}) {
-                const auto kept = keep(expected, output);
-                require(kept.view() == wide && kept.sha256() == det::sha256(wide),
-                        label + ": a long text lost bytes on its way");
-            }
-        }
-    };
-    // The one diagnostic that names a directory: it is the user's to mend.
-    const auto refused = [&](const fs::path& output, const std::string& wanted) {
-        try {
-            (void)keep((std::uint64_t{256} << 20) + 1, output);
-        } catch (const pfh::HpoError& error) {
-            require(error.code() == "hpo_output_io_failed" && error.what() == wanted,
-                    "a work file's failure is told as " + error.code() + ": " + error.what());
-            return;
-        }
-        fail("a text above 256 MiB stayed in memory");
-    };
-    kept_everywhere("no directory in TMPDIR");
-    refused({}, "cannot create a text in " + missing + ": No such file or directory");
-    // A disk that is full after 20 MiB: within a text, or when what is in memory moves over.
-    struct rlimit limit {};
-    require(::getrlimit(RLIMIT_FSIZE, &limit) == 0, "cannot read the limit of a file's size");
-    auto full = limit;
-    full.rlim_cur = 20 * 1024 * 1024;
-    auto* const handler = std::signal(SIGXFSZ, SIG_IGN);
-    require(::setrlimit(RLIMIT_FSIZE, &full) == 0, "cannot limit a file's size");
-    kept_everywhere("a full disk");
-    refused(result, "cannot write a text in " + scratch.string() + ": File too large");
-    require(::setrlimit(RLIMIT_FSIZE, &limit) == 0, "cannot restore the limit of a file's size");
-    std::signal(SIGXFSZ, handler);
-    require((before ?::setenv("TMPDIR", saved.c_str(), 1) : ::unsetenv("TMPDIR")) == 0,
-            "cannot restore TMPDIR");
 }
 
 void paths_and_file_types() {
@@ -780,19 +682,19 @@ void fixed_inputs() {
     const std::map<std::string, std::string> overlap{{"Length", "5"}};
     // A configuration conflict is reported before any byte of the list is looked at.
     expect_refusal("fixed input equals a dimension", "hpo_study_spec_invalid", "input",
-                   [&] { (void)parse_candidate_list(golden_text, space, overlap); },
+                   [&] { (void)det::parse_candidate_list(golden_text, space, overlap); },
                    "Length");
     expect_refusal("conflict wins over a bad list", "hpo_study_spec_invalid", "input",
-                   [&] { (void)parse_candidate_list("not json\n", space, overlap); });
+                   [&] { (void)det::parse_candidate_list("not json\n", space, overlap); });
     expect_refusal("conflict wins over a missing file", "hpo_study_spec_invalid", "input",
                    [&] { (void)det::load_candidate_list(scratch / "missing.jsonl", space,
                                                         overlap); });
     // A fixed input with another name is fine, and naming it in the list is an unknown key.
     const std::map<std::string, std::string> other{{"BatchPrefixTest", "1"}};
-    require(parse_candidate_list(golden_text, space, other).size() == 3,
+    require(det::parse_candidate_list(golden_text, space, other).size() == 3,
             "a non-overlapping fixed input must be accepted");
     expect_refusal("list names a fixed input", "hpo_study_spec_invalid", "search_space",
-                   [&] { (void)parse_candidate_list(
+                   [&] { (void)det::parse_candidate_list(
                              render(with(golden_tokens(), "BatchPrefixTest", "1")) + "\n", space,
                              other); }, "not a search dimension");
 }
@@ -815,8 +717,8 @@ std::optional<pfh::Candidate> importer_candidate(const pfh::SearchSpace& space,
     write_file(path, det::dump_json(record) + "\n");
     try {
         const auto history = det::load_json_warm_history(path, space, recorded);
-        require(history.size() == 1, "the importer must read exactly one row");
-        return history.trials->observation(space, 0).candidate;
+        require(history.observations.size() == 1, "the importer must read exactly one row");
+        return history.observations.front().candidate;
     } catch (const det::WarmStartError&) {
         return std::nullopt;
     }
@@ -826,7 +728,7 @@ std::optional<pfh::Candidate> importer_candidate(const pfh::SearchSpace& space,
 std::optional<pfh::Candidate> list_candidate(const pfh::SearchSpace& space,
                                              const std::string& line) {
     try {
-        return parse_candidate_list(line + "\n", space).at(0);
+        return det::parse_candidate_list(line + "\n", space).at(0);
     } catch (const pfh::HpoError& error) {
         require(error.code() == "hpo_study_spec_invalid" &&
                     std::get<std::string>(error.args().at("reason").value()) == "search_space",
@@ -915,7 +817,7 @@ void importer_parity() {
 
     // A finite space canonicalizes through candidate_at: the stored value is the lattice value.
     const auto finite = finite_space();
-    const auto list = parse_candidate_list(render(finite_tokens()) + "\n", finite);
+    const auto list = det::parse_candidate_list(render(finite_tokens()) + "\n", finite);
     const auto lattice_value =
         finite.candidate_at(finite.candidate_ordinal(list.at(0)), 0);
     require(list.at(0).values == lattice_value.values,
@@ -947,10 +849,10 @@ void signed_zero_parity_and_propagation() {
     const auto line = [](const char* x, const char* z) {
         return "{\"X\":" + std::string(x) + ",\"Z\":" + z + "}\n";
     };
-    const auto positive = parse_candidate_list(line("0.0", "0.0"), space);
-    const auto negative = parse_candidate_list(line("-0.0", "-0.0"), space);
-    const auto mixed_sign = parse_candidate_list(line("-0.0", "0.0"), space);
-    const auto real_of = [](const TextList& list, const char* name) {
+    const auto positive = det::parse_candidate_list(line("0.0", "0.0"), space);
+    const auto negative = det::parse_candidate_list(line("-0.0", "-0.0"), space);
+    const auto mixed_sign = det::parse_candidate_list(line("-0.0", "0.0"), space);
+    const auto real_of = [](const det::CandidateList& list, const char* name) {
         return std::get<double>(list.at(0).values.at(name));
     };
     require(!std::signbit(real_of(positive, "X")) && !std::signbit(real_of(positive, "Z")),
@@ -976,7 +878,7 @@ void signed_zero_parity_and_propagation() {
             "the source digest must distinguish the original bytes");
 
     // Propagation: cursor occurrences and the strategy-ABI text carry the sign.
-    det::CandidateListCursor cursor(negative.list, space);
+    det::CandidateListCursor cursor(negative);
     const auto next = cursor.next();
     require(next.has_value() && same_candidate_bits(*next, negative.at(0)),
             "the cursor changed the bits of an occurrence");
@@ -994,7 +896,7 @@ void signed_zero_parity_and_propagation() {
     // stepped real keeps its exact lattice value and only a categorical zero is snapped to the
     // declared +0.0. X is already +0.0 here; the spelled -0.0 of Z is the one that is snapped.
     const auto lattice = zero_lattice_space();
-    const auto snapped = parse_candidate_list(line("0.0", "-0.0"), lattice);
+    const auto snapped = det::parse_candidate_list(line("0.0", "-0.0"), lattice);
     const auto lattice_imported = importer_candidate(lattice, "{\"X\":0.0,\"Z\":-0.0}");
     require(lattice_imported.has_value() &&
                 same_candidate_bits(*lattice_imported, snapped.at(0)),
@@ -1007,7 +909,7 @@ void signed_zero_parity_and_propagation() {
     // refusal for a non-canonical point; the core text is pinned on the ordinal call that the
     // very same vector (mixed_sign: X = -0.0, Z = +0.0) reaches.
     expect_refusal("lattice list line with X=-0.0", "hpo_study_spec_invalid", "search_space",
-                   [&] { (void)parse_candidate_list(line("-0.0", "0.0"), lattice); },
+                   [&] { (void)det::parse_candidate_list(line("-0.0", "0.0"), lattice); },
                    "is not a canonical point of the finite search space");
     expect_refusal("lattice ordinal of X=-0.0", "hpo_study_spec_invalid", "search_space",
                    [&] { (void)lattice.candidate_ordinal(mixed_sign.at(0)); },
@@ -1090,12 +992,14 @@ void coverage() {
                    [&] { twice.record(2, true); });
     require(twice.evaluated() == 1 && twice.scored() == 1, "a refused record changed the counts");
     expect_refusal("empty tracker", "hpo_invariant", "", [&] { det::CandidateCoverage(0); });
+    expect_refusal("oversized tracker", "hpo_invariant", "",
+                   [&] { det::CandidateCoverage(50001); });
 
-    // A long list, whose last word is not full.
-    det::CandidateCoverage large(10000001);
-    large.record(10000000, true);
-    require(large.missing_ranges() == std::vector<det::CandidateCoverage::Range>{{0, 9999999}},
-            "a long tracker misses everything but its last position");
+    // The largest tracker is bounded and handles the final partial word.
+    det::CandidateCoverage large(50000);
+    large.record(49999, true);
+    require(large.missing_ranges() == std::vector<det::CandidateCoverage::Range>{{0, 49998}},
+            "the largest tracker misses everything but its last position");
     // A prefix, a suffix and a middle gap are all reported.
     det::CandidateCoverage gaps(10);
     for (const std::uint64_t position : {3ULL, 4ULL, 5ULL})
@@ -1104,13 +1008,13 @@ void coverage() {
             "prefix and suffix gaps are wrong");
 
     // The metadata block, one line, with the golden digests.
-    const auto list = parse_candidate_list(golden_text, golden_space());
+    const auto list = det::parse_candidate_list(golden_text, golden_space());
     det::CandidateCoverage partial(3);
     partial.record(0, true);
     partial.record(2, false);
     const std::string head = "{\"format\":\"pineforge_candidates_v1\",\"source_sha256\":\"" +
         golden_source + "\",\"list_sha256\":\"" + golden_list + "\",\"count\":3,";
-    require(det::candidate_list_json(list.list, partial) ==
+    require(det::candidate_list_json(list, partial) ==
                 head + "\"evaluated\":2,\"scored\":1,\"complete\":false,"
                        "\"unevaluated_ranges\":[[1,1]]}",
             "partial metadata block differs");
@@ -1118,11 +1022,11 @@ void coverage() {
     all.record(1, false);
     all.record(0, false);
     all.record(2, false);
-    require(det::candidate_list_json(list.list, all) ==
+    require(det::candidate_list_json(list, all) ==
                 head + "\"evaluated\":3,\"scored\":0,\"complete\":true,\"unevaluated_ranges\":[]}",
             "a complete block with zero scored rows differs");
     expect_refusal("coverage of another size", "hpo_invariant", "",
-                   [&] { (void)det::candidate_list_json(list.list, one); });
+                   [&] { (void)det::candidate_list_json(list, one); });
 }
 
 }  // namespace
@@ -1141,16 +1045,14 @@ int main() {
         canonical_spellings();
         invalid_vectors();
         json_and_utf8();
-        lengths();
-        own_file_may_change();
-        work_file();
+        limits();
         paths_and_file_types();
         fixed_inputs();
         importer_parity();
         signed_zero_parity_and_propagation();
         settings_and_budget();
         coverage();
-        std::cout << "candidate list admission, digests, lengths, file types, importer parity and "
+        std::cout << "candidate list admission, digests, limits, file types, importer parity and "
                      "coverage passed\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

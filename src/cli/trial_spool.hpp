@@ -1,17 +1,20 @@
 #pragma once
 
-#include "work_file.hpp"
+#include <pineforge/hpo/error.hpp>
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
-#include <functional>
 #include <limits>
 #include <ostream>
 #include <stdexcept>
 #include <string>
 #include <sys/stat.h>
+#include <unistd.h>
+#include <utility>
 
 namespace pineforge::hpo::detail {
 
@@ -21,11 +24,9 @@ namespace pineforge::hpo::detail {
 class TrialSpool final {
 public:
     TrialSpool(const std::filesystem::path& output, std::uint64_t first_trial_id)
-        : directory_(work_directory(output)),
-          data_(open_work_file(directory_, ".pineforge-hpo-trials-data-XXXXXX",
-                               "terminal trial spool")),
-          index_(open_work_file(directory_, ".pineforge-hpo-trials-index-XXXXXX",
-                                "terminal trial spool")),
+        : directory_(select_directory(output)),
+          data_(open(directory_, ".pineforge-hpo-trials-data-XXXXXX")),
+          index_(open(directory_, ".pineforge-hpo-trials-index-XXXXXX")),
           first_trial_id_(first_trial_id) {}
 
     void append(std::uint64_t trial_id, const std::string& line) {
@@ -40,13 +41,15 @@ public:
         const auto slot_offset = rel * kSlotBytes;
         if (slot_offset < index_bytes_) {
             Slot previous{};
-            read_exact(index_, reinterpret_cast<char*>(previous.data()), kSlotBytes, slot_offset);
+            read_exact(index_.get(), reinterpret_cast<char*>(previous.data()), kSlotBytes,
+                       slot_offset);
             if (previous[0] != 0 || previous[1] != 0)
                 fail("duplicate terminal trial spool ID");
         }
-        write_exact(data_, line.data(), line.size(), bytes_);
+        write_exact(data_.get(), line.data(), line.size(), bytes_);
         const Slot slot{bytes_, static_cast<std::uint64_t>(line.size())};
-        write_exact(index_, reinterpret_cast<const char*>(slot.data()), kSlotBytes, slot_offset);
+        write_exact(index_.get(), reinterpret_cast<const char*>(slot.data()), kSlotBytes,
+                    slot_offset);
         max_rel_ = std::max(max_rel_, rel);
         index_bytes_ = std::max(index_bytes_, slot_offset + kSlotBytes);
         bytes_ += line.size();
@@ -55,7 +58,7 @@ public:
 
     void seal(std::uint64_t terminal_trials) {
         if (failed_)
-            throw WorkFileError(first_failure_);
+            io_failure(first_failure_);
         if (rows_ != terminal_trials || data_.get() < 0 || index_.get() < 0)
             fail("terminal trial spool is incomplete");
         if (!sealed_) {
@@ -97,12 +100,38 @@ private:
     using Slot = std::array<std::uint64_t, 2>;
     static_assert(sizeof(Slot) == kSlotBytes, "trial spool slots must be exactly 16 bytes");
 
+    class File final {
+    public:
+        explicit File(int descriptor) : descriptor_(descriptor) {}
+        File(File&& other) noexcept : descriptor_(std::exchange(other.descriptor_, -1)) {}
+        File(const File&) = delete;
+        File& operator=(const File&) = delete;
+        ~File() {
+            if (descriptor_ >= 0)
+                ::close(descriptor_);
+        }
+
+        int get() const { return descriptor_; }
+        void close() noexcept {
+            const auto descriptor = std::exchange(descriptor_, -1);
+            if (descriptor >= 0)
+                ::close(descriptor);
+        }
+
+    private:
+        int descriptor_;
+    };
+
+    [[noreturn]] static void io_failure(const char* message) {
+        throw TypedHpoError<std::runtime_error>("hpo_output_io_failed", {}, message);
+    }
+
     [[noreturn]] void fail(const char* message) const {
         if (!failed_) {
             failed_ = true;
             first_failure_ = message;
         }
-        throw WorkFileError(first_failure_);
+        io_failure(first_failure_);
     }
 
     void check_size(int descriptor, std::uint64_t bytes) const {
@@ -112,16 +141,33 @@ private:
             fail("cannot finalize terminal trial spool size");
     }
 
-    void write_exact(const OpenFile& file, const char* data, std::size_t size,
+    void write_exact(int descriptor, const char* data, std::size_t size,
                      std::uint64_t offset) {
-        if (!file.write(data, size, offset))
-            fail("failed writing terminal trial spool");
+        while (size != 0) {
+            const auto chunk = std::min(size, kBufferBytes);
+            const auto count = ::pwrite(descriptor, data, chunk, static_cast<off_t>(offset));
+            if (count < 0 && errno == EINTR)
+                continue;
+            if (count <= 0)
+                fail("failed writing terminal trial spool");
+            data += count;
+            size -= static_cast<std::size_t>(count);
+            offset += static_cast<std::uint64_t>(count);
+        }
     }
 
-    void read_exact(const OpenFile& file, char* data, std::size_t size,
-                    std::uint64_t offset) const {
-        if (!file.read(data, size, offset))
-            fail("failed reading terminal trial spool");
+    void read_exact(int descriptor, char* data, std::size_t size, std::uint64_t offset) const {
+        while (size != 0) {
+            const auto chunk = std::min(size, kBufferBytes);
+            const auto count = ::pread(descriptor, data, chunk, static_cast<off_t>(offset));
+            if (count < 0 && errno == EINTR)
+                continue;
+            if (count <= 0)
+                fail("failed reading terminal trial spool");
+            data += count;
+            size -= static_cast<std::size_t>(count);
+            offset += static_cast<std::uint64_t>(count);
+        }
     }
 
     // A null destination is the seal-time read check, before any result header is written.
@@ -131,7 +177,8 @@ private:
         std::uint64_t copied_rows = 0;
         for (std::uint64_t rel = 0; rows_ != 0 && rel <= max_rel_; ++rel) {
             Slot slot{};
-            read_exact(index_, reinterpret_cast<char*>(slot.data()), kSlotBytes, rel * kSlotBytes);
+            read_exact(index_.get(), reinterpret_cast<char*>(slot.data()), kSlotBytes,
+                       rel * kSlotBytes);
             if (slot[1] == 0) {
                 if (slot[0] != 0)
                     fail("invalid empty terminal trial spool slot");
@@ -147,7 +194,7 @@ private:
             while (remaining != 0) {
                 const auto count = static_cast<std::size_t>(
                     std::min<std::uint64_t>(remaining, buffer.size()));
-                read_exact(data_, buffer.data(), count, offset);
+                read_exact(data_.get(), buffer.data(), count, offset);
                 const bool last = remaining == count;
                 if (last && buffer[count - 1] != '\n')
                     fail("terminal trial spool row is incomplete");
@@ -167,9 +214,35 @@ private:
             fail("terminal trial spool changed or is incomplete");
     }
 
+    static std::filesystem::path select_directory(const std::filesystem::path& output) {
+        if (!output.empty()) {
+            auto directory = output.parent_path();
+            if (directory.empty())
+                directory = ".";
+            struct stat status {};
+            if (::stat(directory.c_str(), &status) == 0 && S_ISDIR(status.st_mode) &&
+                ::access(directory.c_str(), W_OK) == 0)
+                return directory;
+        }
+        const auto* temporary_directory = std::getenv("TMPDIR");
+        // A non-empty TMPDIR is an explicit choice. Refuse a missing/unwritable directory
+        // instead of hiding that misconfiguration by retrying elsewhere.
+        return temporary_directory && *temporary_directory ? temporary_directory : "/tmp";
+    }
+
+    static File open(const std::filesystem::path& directory, const char* filename) {
+        auto pattern = (directory / filename).string();
+        File file(::mkstemp(pattern.data()));
+        if (file.get() < 0)
+            io_failure("cannot create terminal trial spool");
+        if (::unlink(pattern.c_str()) != 0)
+            io_failure("cannot unlink terminal trial spool");
+        return file;
+    }
+
     const std::filesystem::path directory_;
-    OpenFile data_;
-    OpenFile index_;
+    File data_;
+    File index_;
     const std::uint64_t first_trial_id_;
     std::uint64_t max_rel_ = 0;
     std::uint64_t bytes_ = 0;
@@ -181,33 +254,22 @@ private:
     bool sealed_ = false;
 };
 
-// A result in the order in which it is written. Both lists of trials can be long: the study's own
-// come from the spool, those of a parent one by one. The rest remains small for the ordinary
-// batches/random path; full rolling replay logs retain their separate, existing storage contract.
+// Metadata remains small for the ordinary batches/random path. Full rolling replay logs and
+// explicitly imported warm history retain their separate, existing storage contracts.
 struct ResultDocument {
     std::string before_trials;
+    std::string after_trials;
     const TrialSpool* trials = nullptr;
-    std::string before_parents;
-    std::uint64_t parents = 0;
-    std::function<std::string(std::uint64_t)> parent_row;
-    std::string end;
 
     std::uint64_t size() const {
-        auto total = before_trials.size() + (trials ? trials->array_bytes() : 0) +
-                     before_parents.size() + end.size();
-        for (std::uint64_t row = 0; row < parents; ++row)
-            total += (row != 0) + parent_row(row).size();
-        return total;
+        return before_trials.size() + after_trials.size() + (trials ? trials->array_bytes() : 0);
     }
 
     void write(std::ostream& output) const {
         output << before_trials;
         if (trials)
             trials->copy_array(output);
-        output << before_parents;
-        for (std::uint64_t row = 0; row < parents; ++row)
-            output << (row ? "," : "") << parent_row(row);
-        output << end;
+        output << after_trials;
     }
 };
 

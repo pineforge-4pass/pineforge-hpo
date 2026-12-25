@@ -2,14 +2,15 @@
 
 ## Unreleased
 
-- A list of candidates may have any length. Before, it could have 50,000 lines and 32 MiB.
-- `--warm-start` takes a JSON parent of any length: a complete result, its `trials` array or a
-  trials file. Before, one above 256 MiB was refused with exit 4. A search now keeps a few words a
-  trial of its parent in memory, where it kept every row.
-- A list or a JSON parent is read at the start alone, so it may change after that. Its text, when
-  above 32 MiB, waits in a file without a name until the search has ended. `pineforge-hpo run` puts
-  that file into `TMPDIR`, or into `/tmp` when `TMPDIR` is not set; the native runner and the jailed
-  profile put it beside `--output`. Where there is no room for it, up to 256 MiB stay in memory.
+## 2.0.3 (2026-12-26)
+
+- Engine and codegen move to v2.0.3, and nothing else changes: the optimizer and the engine have the
+  program of 2.0.2. Codegen mends two kinds of requests that gave a wrong value; its release notes
+  show them. If a script of yours has such a request, begin a new study, for finished trials keep
+  their old numbers. Every other study gives the trials of 2.0.2 and goes on with `--warm-start`.
+  The first search with the new engine builds its strategy library again.
+  Pins: `external/pineforge-engine` (`0c53b3e71b9ec10ba30a0e4154a9cff1a6c38d25`)
+  and `external/pineforge-codegen-oss` (`6a257131043104ca75e3dcee93ce1a2e14d7cb77`).
 
 ## 2.0.2 (2026-12-25)
 

@@ -40,7 +40,8 @@ void run(const std::filesystem::path& directory) {
     const auto path = directory / "warm.bin";
     write(path, single);
     const auto history = detail::load_warm_history(path, space, recorded);
-    require(history.binary, "binary parent was read as JSON");
+    require(history.binary && history.records.empty() && history.observations.empty(),
+            "binary loader retained JSON or candidate maps");
     require(history.size() == 3 && history.tried_count() == 3, "wrong binary counts");
     require(history.completed == 2 && history.feasible == 1, "wrong state interpretation");
     require(history.next_id == 9007199254740994ULL, "uint64 IDs were narrowed");
@@ -53,18 +54,11 @@ void run(const std::filesystem::path& directory) {
     const auto json_path = directory / "warm.json";
     write(json_path, detail::dump_json(document));
     const auto legacy = detail::load_warm_history(json_path, space, recorded);
-    require(!legacy.binary, "JSON parent was read as binary");
-    std::vector<pfh::WarmStartObservation> observations;
-    for (std::uint64_t row = 0; row < legacy.size(); ++row) {
-        observations.push_back(legacy.trials->observation(space, row));
-        require(detail::dump_json(legacy.trials->record(row)) ==
-                    detail::dump_json(trials.items.at(row)), "JSON parent lost a part of a row");
-    }
     pfh::TpeSampler full_state(space, 73, pfh::ObjectiveDirection::Maximize);
-    full_state.warm_start(observations);
+    full_state.warm_start(legacy.observations);
     pfh::TpeSampler partial_state(space, 73, pfh::ObjectiveDirection::Maximize);
     partial_state.warm_start(std::vector<pfh::WarmStartObservation>(
-        observations.begin(), observations.begin() + 1));
+        legacy.observations.begin(), legacy.observations.begin() + 1));
     const auto state_block = [](const std::string& state) {
         std::ostringstream output;
         output.write(reinterpret_cast<const char*>(detail::warm_state_magic.data()), 8);
@@ -80,19 +74,18 @@ void run(const std::filesystem::path& directory) {
     require(state_history.sampler_state == full_checkpoint,
             "out-of-order checkpoint selection used a stale state");
     pfh::TpeSampler restored(space, 73, pfh::ObjectiveDirection::Maximize);
-    require(restored.warm_start(state_history.trials, state_history.sampler_state),
+    require(restored.warm_start(state_history.binary, state_history.sampler_state),
             "binary checkpoint was not restored");
     write(state_path, single + state_block(full_checkpoint) + state_block(full_checkpoint));
     require(detail::load_warm_history(state_path, space, recorded).sampler_state == full_checkpoint,
             "identical duplicate checkpoints were rejected");
     for (std::uint64_t row = 0; row < history.size(); ++row) {
-        const auto actual = history.trials->observation(space, row);
-        const auto& expected = observations[row];
+        const auto actual = history.binary->observation(space, row);
+        const auto& expected = legacy.observations[row];
         require(actual.candidate.id == expected.candidate.id &&
                 actual.candidate.values == expected.candidate.values &&
                 actual.objective == expected.objective, "column decoder differs from JSON");
-        require(history.contains(actual.candidate) && legacy.contains(actual.candidate),
-                "tried index lost a row");
+        require(history.contains(actual.candidate), "tried index lost a row");
     }
     const auto encoded = directory / "encoded.bin";
     detail::encode_warm_history(encoded, space, recorded, legacy, 0);
@@ -103,24 +96,22 @@ void run(const std::filesystem::path& directory) {
     write(multi_path, multiple);
     const auto multi = detail::load_warm_history(multi_path, space, recorded);
     {
-        pfh::TpeSampler memory(space, 73, pfh::ObjectiveDirection::Maximize, 24);
-        require(!memory.warm_start(observations), "unexpected replay of a list");
         pfh::TpeSampler json(space, 73, pfh::ObjectiveDirection::Maximize, 24);
         pfh::TpeSampler binary(space, 73, pfh::ObjectiveDirection::Maximize, 24);
         pfh::TpeSampler blocks(space, 73, pfh::ObjectiveDirection::Maximize, 24);
-        require(!json.warm_start(legacy.trials), "unexpected JSON replay");
-        require(!binary.warm_start(history.trials), "unexpected binary replay");
-        require(!blocks.warm_start(multi.trials), "unexpected multi-block replay");
+        require(!json.warm_start(legacy.observations), "unexpected JSON replay");
+        require(!binary.warm_start(history.binary), "unexpected binary replay");
+        require(!blocks.warm_start(multi.binary), "unexpected multi-block replay");
         for (std::uint64_t index = 0; index < 24; ++index) {
-            const auto expected = memory.ask();
-            require(expected.has_value(), "the reference sampler ended early");
-            memory.tell(expected->id, static_cast<double>(index));
-            for (auto* sampler : {&json, &binary, &blocks}) {
-                const auto actual = sampler->ask();
-                require(actual && expected->id == actual->id && expected->values == actual->values,
-                        "JSON/binary/multi-block TPE suggestions differ");
-                sampler->tell(actual->id, static_cast<double>(index));
-            }
+            const auto expected = json.ask();
+            const auto actual = binary.ask();
+            const auto chunk = blocks.ask();
+            require(expected && actual && chunk && expected->id == actual->id &&
+                    expected->values == actual->values && expected->values == chunk->values,
+                    "JSON/binary/multi-block TPE suggestions differ");
+            json.tell(expected->id, static_cast<double>(index));
+            binary.tell(actual->id, static_cast<double>(index));
+            blocks.tell(chunk->id, static_cast<double>(index));
         }
     }
     require(chunked.next_id == history.next_id, "chunked IDs differ");
@@ -138,13 +129,8 @@ void run(const std::filesystem::path& directory) {
     const auto signed_binary = detail::load_warm_history(signed_path, space, recorded);
     require(signed_binary.tried_count() == 4 && signed_binary.size() == 4,
             "signed-zero vectors were merged");
-    require(signed_legacy.tried_count() == 3 && signed_legacy.size() == 4,
-            "JSON history told the two zeros apart");
-    for (std::uint64_t row = 0; row < signed_legacy.size(); ++row) {
-        const auto candidate = signed_legacy.trials->observation(space, row).candidate;
-        require(signed_binary.contains(candidate) && signed_legacy.contains(candidate),
-                "signed-zero lookup differs");
-    }
+    for (const auto& observation : signed_legacy.observations)
+        require(signed_binary.contains(observation.candidate), "signed-zero lookup differs");
     std::vector<std::string> invalid;
     for (std::size_t size = 0; size < single.size(); ++size)
         invalid.push_back(single.substr(0, size));

@@ -51,10 +51,10 @@ SPEC = importlib.util.spec_from_file_location(
 DIFF = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(DIFF)
 
-RELEASE_VERSION = "2.0.2"
+RELEASE_VERSION = "2.0.3"
 RELEASE_GITLINKS = {
-    "external/pineforge-engine": "99e74e6d9817e548975174a387fae9cc9068efe8",
-    "external/pineforge-codegen-oss": "09e93490ff424fb059eeed53724720be3703d130",
+    "external/pineforge-engine": "0c53b3e71b9ec10ba30a0e4154a9cff1a6c38d25",
+    "external/pineforge-codegen-oss": "6a257131043104ca75e3dcee93ce1a2e14d7cb77",
 }
 
 
