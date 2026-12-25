@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## 2.1.0 (2026-12-26)
+
+- Engine and codegen move to v2.1.0. Each trial is a backtest of the engine, and some files and
+  scripts give another result than with 2.0.2: the release notes of engine and codegen name the
+  cases. In every other case a study gives the trials of 2.0.2.
+- A study that 2.0 began goes on with `--warm-start`. Its finished trials keep their old numbers, so
+  begin a new study if one of those cases is yours. The first search with the new engine builds its
+  strategy library again.
+  Pins: `external/pineforge-engine` (`ab36697a60fdac5d7ec94a2cd79d249695d15f96`)
+  and `external/pineforge-codegen-oss` (`64c2b8984dd70b74f759f5eeed9d0042fe95797d`).
 - A list of candidates may have any length. Before, it could have 50,000 lines and 32 MiB.
 - `--warm-start` takes a JSON parent of any length: a complete result, its `trials` array or a
   trials file. Before, one above 256 MiB was refused with exit 4. A search now keeps a few words a
