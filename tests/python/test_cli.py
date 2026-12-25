@@ -8,9 +8,12 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import struct
+import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -32,6 +35,48 @@ from pineforge_hpo.cli import (
     main,
 )
 from pineforge_hpo.study_spec import StudySpec, StudySpecError, load_study_spec
+
+# Stands in for the native runner: it does what RUNNER_DOES says, prints the options it
+# was given and the stop signals it heard, and exits with `end`. The signals to the
+# command come from here too, once the handlers stand. When the command is gone, it
+# waits for no signal any longer.
+_RUNNER = f"""#!{sys.executable}
+import json, os, signal, sys, time
+from signal import SIGINT, SIGTERM
+
+command = int(os.environ["COMMAND_PID"])
+heard = []
+end = 0
+for number in (SIGINT, SIGTERM):
+    signal.signal(number, lambda number, _: heard.append(number))
+
+def send(number):
+    if os.getppid() == command:
+        os.kill(command, number)
+
+def hear(count):
+    while len(heard) < count and os.getppid() == command:
+        time.sleep(0.01)
+
+options = sys.argv[1:]
+os.write(int(options[options.index("--progress-fd") + 1]), b"started\\n")
+exec(os.environ["RUNNER_DOES"])
+print(json.dumps({{"options": options, "heard": heard}}))
+print("a message", file=sys.stderr)
+sys.exit(end)
+"""
+
+# A program that was started in the background may have been told to ignore SIGINT, so
+# this one says what it does with it.
+_COMMAND_LINE = """
+import os, signal
+from pineforge_hpo import cli
+
+os.environ["COMMAND_PID"] = str(os.getpid())
+signal.signal(signal.SIGINT, signal.{sigint})
+cli._ONE_STOP_SECONDS = {one_stop_seconds}
+raise SystemExit(cli.main())
+"""
 
 
 class CliTests(unittest.TestCase):
@@ -2227,6 +2272,95 @@ class CliTests(unittest.TestCase):
         self.assertEqual(document["strategy_id"], "test")
         self.assertEqual(document["dataset_id"], "bars")
         self.assertEqual(document["artifact"]["artifact_key"], artifact.artifact_key)
+
+    def _run_in_a_process(
+        self,
+        does: str,
+        *,
+        sigint: str = "default_int_handler",
+        one_stop_seconds: str = "float('inf')",
+    ) -> tuple[int, str, str]:
+        """Run the command with a stand-in for the native runner, both as programs."""
+        self._write_study()
+        self._precompiled_run_artifact()
+        self.native.write_text(_RUNNER, encoding="utf-8")
+        command_line = _COMMAND_LINE.format(
+            sigint=sigint, one_stop_seconds=one_stop_seconds
+        )
+        reader, writer = os.pipe()
+        with os.fdopen(reader, "rb") as progress:
+            try:
+                completed = subprocess.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        command_line,
+                        *self._run_arguments(
+                            "--output", str(self.root / "result.json")
+                        ),
+                        "--progress-fd",
+                        str(writer),
+                    ],
+                    env={**os.environ, "RUNNER_DOES": does},
+                    capture_output=True,
+                    text=True,
+                    pass_fds=(writer,),
+                )
+            finally:
+                os.close(writer)
+            # The stand-in holds the other end, so this waits until it is gone, too.
+            self.assertEqual(progress.read(), b"started\n", completed.stderr)
+        return completed.returncode, completed.stdout, completed.stderr
+
+    def test_stop_signal_ends_the_search_and_keeps_its_result(self) -> None:
+        for number in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(signal=number.name):
+                # The second one comes at once, like that of `timeout`: one stop.
+                code, stdout, stderr = self._run_in_a_process(
+                    f"send({number.name}); hear(1); send({number.name}); end = 2"
+                )
+                self.assertEqual(code, 2, stderr)
+                self.assertEqual(json.loads(stdout)["heard"], [number])
+                written = (self.root / "result.json").read_text(encoding="utf-8")
+                self.assertEqual(written, stdout)
+
+    def test_second_stop_signal_kills_a_runner_that_does_not_end(self) -> None:
+        code, stdout, stderr = self._run_in_a_process(
+            "send(SIGTERM); hear(1); send(SIGTERM); hear(2)", one_stop_seconds="0"
+        )
+        self.assertEqual(code, 1, stderr)
+        self.assertEqual(
+            json.loads(stdout)["failure"]["code"], "hpo_unclassified_error"
+        )
+        self.assertIn("native runner failed with exit -9", stderr)
+
+    def test_ignored_stop_signal_stays_ignored(self) -> None:
+        code, stdout, stderr = self._run_in_a_process(
+            "send(SIGINT); send(SIGTERM); hear(1)", sigint="SIG_IGN"
+        )
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(json.loads(stdout)["heard"], [signal.SIGTERM])
+
+    def test_signal_handlers_are_replaced_only_while_the_runner_runs(self) -> None:
+        from pineforge_hpo.cli import _native_process
+
+        def handlers() -> list[object]:
+            return [signal.getsignal(name) for name in (signal.SIGINT, signal.SIGTERM)]
+
+        def start() -> None:
+            with _native_process([sys.executable, "-c", ""]):
+                meanwhile.append(handlers())
+
+        before = handlers()
+        meanwhile: list[list[object]] = []
+        start()
+        self.assertNotEqual(meanwhile.pop(), before)
+        self.assertEqual(handlers(), before)
+        # Outside of the main thread Python takes no handlers, but the runner must run.
+        thread = threading.Thread(target=start)
+        thread.start()
+        thread.join()
+        self.assertEqual(meanwhile, [before])
 
     @mock.patch("pineforge_hpo.cli._run_native")
     @mock.patch("pineforge_hpo.cli.ArtifactBuilder")
