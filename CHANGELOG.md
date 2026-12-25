@@ -2,10 +2,25 @@
 
 ## Unreleased
 
+## 2.0.1 (2026-12-25)
+
+- Engine and codegen stay at v2.0.0, and strategy libraries that 2.0.0 built are used as they are.
+  Pins: `external/pineforge-engine` (`442bd7608f2921b8138213ea15e5c9d03843e359`)
+  and `external/pineforge-codegen-oss` (`a58dc62326cd85cdced83403c2f937473701af70`).
+- The engine has not changed, so a study that 2.0.0 began can go on with this version, except for
+  one kind: `--warm-start` refuses a Sobol study with a real setting, or an integer one with `log`,
+  with exit 4. Finish it with 2.0.0 or begin it again; the same study gives the same trials.
 - A search over a real range with a `step` runs every value of the range, also where the range
   begins many steps away from zero, such as price levels from 90 to 110 in steps of 0.01. Before,
-  the check of a value refused some of them: `grid` left those combinations out, and the other
-  samplers ended with exit 1 and no result.
+  the check of a value refused some of them: `grid` left those combinations out, and with another
+  sampler the search usually ended with exit 1 and no result (#170). Run such a `grid` search
+  again: going on from its result does not add the combinations that it left out.
+- Ctrl-C on `pineforge-hpo run` now waits for the running trials and gives the result of the
+  finished ones, with `stop_reason: "cancelled"`. A second Ctrl-C, at least one second later, ends
+  the search at once, without a result. SIGTERM does the same. Before, Ctrl-C lost the result, and
+  after SIGTERM the native runner went on alone.
+- A Ctrl-C or SIGTERM that was ignored when the search started stays ignored, as Ctrl-C is for the
+  background jobs of a script. Before, it ended the search.
 
 ## 2.0.0 (2026-12-25)
 
