@@ -55,7 +55,7 @@ def main():
     )
     builder = ArtifactBuilder(engine_root=args.engine_root, cache_dir=output / "cache")
     valid = builder.build(SOURCE)
-    silent = builder.build(SOURCE + "if bar_index >= 3\n    runtime.error()\n")
+    silent = builder.build(SOURCE + 'if bar_index >= 3\n    runtime.error("")\n')
     library = ctypes.CDLL(str(valid.plugin_path))
     abi = _plugin_abi_version(library)
     require(abi is not None, "compiled plugin lacks pf_abi_version")
