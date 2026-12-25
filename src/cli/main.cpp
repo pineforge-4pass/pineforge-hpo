@@ -4073,10 +4073,14 @@ int main(int argc, char** argv) {
         action.sa_handler = pfh_request_stop;
         action.sa_flags = SA_RESTART;
         sigemptyset(&action.sa_mask);
-        if (::sigaction(SIGTERM, &action, nullptr) != 0 ||
-            ::sigaction(SIGINT, &action, nullptr) != 0)
-            throw pfh::TypedHpoError<std::runtime_error>(
-                "hpo_invariant", {}, "cannot install cooperative stop handlers");
+        for (const int number : {SIGTERM, SIGINT}) {
+            // What was ignored at the start stays so, as Ctrl-C is for a script's background jobs.
+            struct sigaction inherited {};
+            if (::sigaction(number, nullptr, &inherited) != 0 ||
+                (inherited.sa_handler != SIG_IGN && ::sigaction(number, &action, nullptr) != 0))
+                throw pfh::TypedHpoError<std::runtime_error>(
+                    "hpo_invariant", {}, "cannot install cooperative stop handlers");
+        }
         action.sa_handler = SIG_IGN;
         if (::sigaction(SIGPIPE, &action, nullptr) != 0)
             throw pfh::TypedHpoError<std::runtime_error>(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import codecs
+import contextlib
 import ctypes
 import hashlib
 import json
@@ -13,9 +14,12 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from typing import TYPE_CHECKING, Any, BinaryIO, Callable, Iterator, Mapping, Sequence
 
 if TYPE_CHECKING:
@@ -1709,6 +1713,53 @@ class _ResultJson:
             output.write(json.dumps(self.scalar(), allow_nan=False).encode("ascii"))
 
 
+# One stop can come as two signals: `timeout` sends its signal to the command and then
+# to the whole process group. Within this time a second signal belongs to the first.
+_ONE_STOP_SECONDS = 1.0
+
+
+@contextlib.contextmanager
+def _native_process(
+    command: Sequence[str], **options: Any
+) -> Iterator[subprocess.Popen]:
+    """Start the native runner, and pass Ctrl-C and SIGTERM on to it while it runs.
+
+    After the first signal the runner starts nothing new and still prints its result. A
+    second one kills it, for a trial that never returns. A signal that this program was
+    told to ignore stays ignored. Outside of the main thread, where Python takes no
+    signal handlers, nothing is passed on.
+    """
+    process: subprocess.Popen | None = None
+    stop: tuple[int, float] | None = None  # the first signal, and when it came
+    previous: dict[int, Any] = {}
+
+    def pass_on(number: int, _frame: object) -> None:
+        nonlocal stop
+        now = time.monotonic()
+        if stop is None:
+            stop = (number, now)
+            if process is not None:
+                process.send_signal(number)
+        elif process is not None and now - stop[1] >= _ONE_STOP_SECONDS:
+            process.kill()
+
+    try:
+        if threading.current_thread() is threading.main_thread():
+            # SIGINT is the last one to come back, because its usual handler raises.
+            for number in (signal.SIGTERM, signal.SIGINT):
+                # None is a handler that Python doesn't know and couldn't put back.
+                if signal.getsignal(number) not in (signal.SIG_IGN, None):
+                    previous[number] = signal.signal(number, pass_on)
+        with subprocess.Popen(command, **options) as process:
+            if stop is not None:
+                # It came while the runner was being started.
+                process.send_signal(stop[0])
+            yield process
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+
+
 def _run_native(
     command: Sequence[str],
     stdout: BinaryIO,
@@ -1721,7 +1772,7 @@ def _run_native(
     # the requested prefix. Do not use communicate(), which accumulates pipe contents.
     captured = bytearray()
     truncated = False
-    with subprocess.Popen(
+    with _native_process(
         command,
         stdout=stdout,
         stderr=subprocess.PIPE,
