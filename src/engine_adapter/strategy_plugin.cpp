@@ -3,10 +3,12 @@
 
 #include "../core/json.hpp"
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <iomanip>
 #include <limits>
 #include <locale>
@@ -48,7 +50,7 @@ Function load_required_symbol(void* library, const std::filesystem::path& path, 
 }
 
 template <typename Function>
-Function load_optional_symbol(void* library, const char* name) noexcept {
+Function load_optional_symbol(void* library, const char* name) {
     ::dlerror();
     void* const symbol = ::dlsym(library, name);
     const char* const error = ::dlerror();
@@ -66,6 +68,28 @@ void reject_embedded_null(const std::string& value, const char* label) {
             "hpo_study_spec_invalid", {{"reason", "input"}},
             std::string(label) + " contains an embedded NUL byte");
     }
+}
+
+// A number as the engine's report writes it (Python's repr): the fewest digits that read back as
+// the same number, with an exponent only below 1e-4 and from 1e16 on.
+std::string report_number(double value) {
+    std::string text;
+    int digits = 1;
+    for (;; ++digits) {
+        std::ostringstream out;
+        out.imbue(std::locale::classic());
+        out << std::scientific << std::setprecision(digits - 1) << value;
+        text = out.str();
+        if (digits == 17 || std::strtod(text.c_str(), nullptr) == value)
+            break;
+    }
+    const int exponent = std::atoi(text.c_str() + text.find('e') + 1);
+    if (exponent < -4 || exponent >= 16)
+        return text;
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    out << std::fixed << std::setprecision(std::max(digits - 1 - exponent, 1)) << value;
+    return out.str();
 }
 
 void check_settings(const StrategyPlugin& plugin,
@@ -194,6 +218,17 @@ StrategyPlugin::StrategyPlugin(std::filesystem::path path) : path_(std::move(pat
     }
 
     try {
+        pf_abi_version_ =
+            load_required_symbol<AbiVersionFn>(library_handle_, path_, "pf_abi_version");
+        abi_version_value_ = pf_abi_version_();
+        if (abi_version_value_ != PF_ABI_VERSION) {
+            throw TypedHpoError<std::runtime_error>(
+                "hpo_plugin_invalid", {{"reason", "abi"}},
+                "strategy plugin '" + path_.string() + "' has PineForge ABI version " +
+                    std::to_string(abi_version_value_) + ", expected " +
+                    std::to_string(PF_ABI_VERSION));
+        }
+
         strategy_create_ =
             load_required_symbol<StrategyCreateFn>(library_handle_, path_, "strategy_create");
         strategy_free_ =
@@ -214,19 +249,48 @@ StrategyPlugin::StrategyPlugin(std::filesystem::path path) : path_(std::move(pat
             library_handle_, "strategy_set_syminfo_timezone");
         strategy_set_syminfo_session_ = load_optional_symbol<StrategySetSymbolStringFn>(
             library_handle_, "strategy_set_syminfo_session");
+        strategy_set_syminfo_string_ = load_optional_symbol<StrategySetSymbolMemberFn>(
+            library_handle_, "strategy_set_syminfo_string");
+        strategy_add_syminfo_session_correction_ =
+            load_optional_symbol<StrategyAddSessionCorrectionFn>(
+                library_handle_, "strategy_add_syminfo_session_correction");
+        strategy_add_syminfo_session_holiday_ = load_optional_symbol<StrategyAddSessionHolidayFn>(
+            library_handle_, "strategy_add_syminfo_session_holiday");
+        strategy_set_currency_rate_series_ = load_optional_symbol<StrategySetCurrencyRatesFn>(
+            library_handle_, "strategy_set_currency_rate_series");
         strategy_set_syminfo_tick_table_ = load_optional_symbol<StrategySetTickTableFn>(
             library_handle_, "strategy_set_syminfo_tick_table");
         strategy_set_symbol_facts_ = load_optional_symbol<StrategySetSymbolFactsFn>(
             library_handle_, "strategy_set_symbol_facts");
         strategy_set_symbol_feed_ = load_optional_symbol<StrategySetSymbolFeedFn>(
-            library_handle_, "strategy_set_symbol_feed");
+            library_handle_, "strategy_set_symbol_feed_borrowed_v1");
+        if (strategy_set_symbol_feed_ == nullptr) {
+            strategy_set_symbol_feed_ = load_optional_symbol<StrategySetSymbolFeedFn>(
+                library_handle_, "strategy_set_symbol_feed");
+        }
+        strategy_set_native_security_feed_ = load_optional_symbol<StrategySetChartFeedFn>(
+            library_handle_, "strategy_set_native_security_feed");
+        strategy_set_trade_start_time_ = load_optional_symbol<StrategySetTradeStartFn>(
+            library_handle_, "strategy_set_trade_start_time");
+        strategy_set_aux_security_feed_ = load_optional_symbol<StrategySetAuxFeedFn>(
+            library_handle_, "strategy_set_aux_security_feed_borrowed_v1");
+        if (strategy_set_aux_security_feed_ == nullptr) {
+            strategy_set_aux_security_feed_ = load_optional_symbol<StrategySetAuxFeedFn>(
+                library_handle_, "strategy_set_aux_security_feed");
+        }
         strategy_set_scratch_tables_v1_ = load_optional_symbol<StrategySetScratchTablesFn>(
             library_handle_, "strategy_set_scratch_tables_v1");
         strategy_require_report_scratch_arena_v1_ =
             load_optional_symbol<StrategyRequireScratchArenaFn>(
                 library_handle_, "strategy_require_report_scratch_arena_v1");
+        strategy_set_cache_policy_v1_ = load_optional_symbol<StrategySetCachePolicyFn>(
+            library_handle_, "strategy_set_cache_policy_v1");
+        strategy_memory_plan_v1_ = load_optional_symbol<StrategyMemoryPlanFn>(
+            library_handle_, "strategy_memory_plan_v1");
         run_backtest_full_ =
             load_required_symbol<RunBacktestFullFn>(library_handle_, path_, "run_backtest_full");
+        strategy_declares_bar_magnifier_ = load_optional_symbol<StrategyDeclarationFn>(
+            library_handle_, "strategy_declares_bar_magnifier");
         strategy_get_last_error_ = load_required_symbol<StrategyGetLastErrorFn>(
             library_handle_, path_, "strategy_get_last_error");
         strategy_get_last_error_code_ = load_optional_symbol<StrategyGetLastErrorFn>(
@@ -259,17 +323,6 @@ StrategyPlugin::StrategyPlugin(std::filesystem::path path) : path_(std::move(pat
         strategy_get_effective_settings_ = load_optional_symbol<EffectiveSettingsFn>(
             library_handle_, "strategy_get_effective_settings");
         report_free_ = load_required_symbol<ReportFreeFn>(library_handle_, path_, "report_free");
-        pf_abi_version_ =
-            load_required_symbol<AbiVersionFn>(library_handle_, path_, "pf_abi_version");
-
-        abi_version_value_ = pf_abi_version_();
-        if (abi_version_value_ != PF_ABI_VERSION) {
-            throw TypedHpoError<std::runtime_error>(
-                "hpo_plugin_invalid", {{"reason", "abi"}},
-                "strategy plugin '" + path_.string() + "' has PineForge ABI version " +
-                    std::to_string(abi_version_value_) + ", expected " +
-                    std::to_string(PF_ABI_VERSION));
-        }
     } catch (...) {
         close();
         throw;
@@ -300,12 +353,22 @@ StrategyPlugin::StrategyPlugin(StrategyPlugin&& other) noexcept
       strategy_set_syminfo_metadata_(other.strategy_set_syminfo_metadata_),
       strategy_set_syminfo_timezone_(other.strategy_set_syminfo_timezone_),
       strategy_set_syminfo_session_(other.strategy_set_syminfo_session_),
+      strategy_set_syminfo_string_(other.strategy_set_syminfo_string_),
+      strategy_add_syminfo_session_correction_(other.strategy_add_syminfo_session_correction_),
+      strategy_add_syminfo_session_holiday_(other.strategy_add_syminfo_session_holiday_),
+      strategy_set_currency_rate_series_(other.strategy_set_currency_rate_series_),
       strategy_set_syminfo_tick_table_(other.strategy_set_syminfo_tick_table_),
       strategy_set_symbol_facts_(other.strategy_set_symbol_facts_),
       strategy_set_symbol_feed_(other.strategy_set_symbol_feed_),
+      strategy_set_native_security_feed_(other.strategy_set_native_security_feed_),
+      strategy_set_trade_start_time_(other.strategy_set_trade_start_time_),
+      strategy_set_aux_security_feed_(other.strategy_set_aux_security_feed_),
       strategy_set_scratch_tables_v1_(other.strategy_set_scratch_tables_v1_),
       strategy_require_report_scratch_arena_v1_(other.strategy_require_report_scratch_arena_v1_),
+      strategy_set_cache_policy_v1_(other.strategy_set_cache_policy_v1_),
+      strategy_memory_plan_v1_(other.strategy_memory_plan_v1_),
       run_backtest_full_(other.run_backtest_full_),
+      strategy_declares_bar_magnifier_(other.strategy_declares_bar_magnifier_),
       strategy_get_last_error_(other.strategy_get_last_error_),
       strategy_get_last_error_code_(other.strategy_get_last_error_code_),
       strategy_get_last_error_args_(other.strategy_get_last_error_args_),
@@ -336,12 +399,22 @@ StrategyPlugin::StrategyPlugin(StrategyPlugin&& other) noexcept
     other.strategy_set_syminfo_metadata_ = nullptr;
     other.strategy_set_syminfo_timezone_ = nullptr;
     other.strategy_set_syminfo_session_ = nullptr;
+    other.strategy_set_syminfo_string_ = nullptr;
+    other.strategy_add_syminfo_session_correction_ = nullptr;
+    other.strategy_add_syminfo_session_holiday_ = nullptr;
+    other.strategy_set_currency_rate_series_ = nullptr;
     other.strategy_set_syminfo_tick_table_ = nullptr;
     other.strategy_set_symbol_facts_ = nullptr;
     other.strategy_set_symbol_feed_ = nullptr;
+    other.strategy_set_native_security_feed_ = nullptr;
+    other.strategy_set_trade_start_time_ = nullptr;
+    other.strategy_set_aux_security_feed_ = nullptr;
     other.strategy_set_scratch_tables_v1_ = nullptr;
     other.strategy_require_report_scratch_arena_v1_ = nullptr;
+    other.strategy_set_cache_policy_v1_ = nullptr;
+    other.strategy_memory_plan_v1_ = nullptr;
     other.run_backtest_full_ = nullptr;
+    other.strategy_declares_bar_magnifier_ = nullptr;
     other.strategy_get_last_error_ = nullptr;
     other.strategy_get_last_error_code_ = nullptr;
     other.strategy_get_last_error_args_ = nullptr;
@@ -380,12 +453,22 @@ StrategyPlugin& StrategyPlugin::operator=(StrategyPlugin&& other) noexcept {
     strategy_set_syminfo_metadata_ = other.strategy_set_syminfo_metadata_;
     strategy_set_syminfo_timezone_ = other.strategy_set_syminfo_timezone_;
     strategy_set_syminfo_session_ = other.strategy_set_syminfo_session_;
+    strategy_set_syminfo_string_ = other.strategy_set_syminfo_string_;
+    strategy_add_syminfo_session_correction_ = other.strategy_add_syminfo_session_correction_;
+    strategy_add_syminfo_session_holiday_ = other.strategy_add_syminfo_session_holiday_;
+    strategy_set_currency_rate_series_ = other.strategy_set_currency_rate_series_;
     strategy_set_syminfo_tick_table_ = other.strategy_set_syminfo_tick_table_;
     strategy_set_symbol_facts_ = other.strategy_set_symbol_facts_;
     strategy_set_symbol_feed_ = other.strategy_set_symbol_feed_;
+    strategy_set_native_security_feed_ = other.strategy_set_native_security_feed_;
+    strategy_set_trade_start_time_ = other.strategy_set_trade_start_time_;
+    strategy_set_aux_security_feed_ = other.strategy_set_aux_security_feed_;
     strategy_set_scratch_tables_v1_ = other.strategy_set_scratch_tables_v1_;
     strategy_require_report_scratch_arena_v1_ = other.strategy_require_report_scratch_arena_v1_;
+    strategy_set_cache_policy_v1_ = other.strategy_set_cache_policy_v1_;
+    strategy_memory_plan_v1_ = other.strategy_memory_plan_v1_;
     run_backtest_full_ = other.run_backtest_full_;
+    strategy_declares_bar_magnifier_ = other.strategy_declares_bar_magnifier_;
     strategy_get_last_error_ = other.strategy_get_last_error_;
     strategy_get_last_error_code_ = other.strategy_get_last_error_code_;
     strategy_get_last_error_args_ = other.strategy_get_last_error_args_;
@@ -417,12 +500,22 @@ StrategyPlugin& StrategyPlugin::operator=(StrategyPlugin&& other) noexcept {
     other.strategy_set_syminfo_metadata_ = nullptr;
     other.strategy_set_syminfo_timezone_ = nullptr;
     other.strategy_set_syminfo_session_ = nullptr;
+    other.strategy_set_syminfo_string_ = nullptr;
+    other.strategy_add_syminfo_session_correction_ = nullptr;
+    other.strategy_add_syminfo_session_holiday_ = nullptr;
+    other.strategy_set_currency_rate_series_ = nullptr;
     other.strategy_set_syminfo_tick_table_ = nullptr;
     other.strategy_set_symbol_facts_ = nullptr;
     other.strategy_set_symbol_feed_ = nullptr;
+    other.strategy_set_native_security_feed_ = nullptr;
+    other.strategy_set_trade_start_time_ = nullptr;
+    other.strategy_set_aux_security_feed_ = nullptr;
     other.strategy_set_scratch_tables_v1_ = nullptr;
     other.strategy_require_report_scratch_arena_v1_ = nullptr;
+    other.strategy_set_cache_policy_v1_ = nullptr;
+    other.strategy_memory_plan_v1_ = nullptr;
     other.run_backtest_full_ = nullptr;
+    other.strategy_declares_bar_magnifier_ = nullptr;
     other.strategy_get_last_error_ = nullptr;
     other.strategy_get_last_error_code_ = nullptr;
     other.strategy_get_last_error_args_ = nullptr;
@@ -531,7 +624,7 @@ void StrategyPlugin::set_symbol_info(pf_strategy_t strategy, const SymbolInfo& i
     if (strategy == nullptr)
         throw TypedHpoError<std::invalid_argument>(
             "hpo_invariant", {}, "cannot set symbol info on a null strategy handle");
-    for (const auto& value : {info.mintick, info.pointvalue, info.mincontract}) {
+    for (const auto& value : {info.mintick, info.pointvalue, info.qty_step, info.mincontract}) {
         if (value && (!std::isfinite(*value) || *value <= 0.0))
             throw TypedHpoError<std::invalid_argument>(
                 "hpo_study_spec_invalid", {{"reason", "backtest"}},
@@ -572,24 +665,59 @@ void StrategyPlugin::set_symbol_info(pf_strategy_t strategy, const SymbolInfo& i
     }
     reject_embedded_null(info.timezone, "symbol timezone");
     reject_embedded_null(info.session, "symbol session");
-    if (info.mincontract && !strategy_set_syminfo_metadata_) {
-        throw TypedHpoError<std::runtime_error>(
-            "hpo_plugin_invalid", {{"reason", "setter_missing"}},
-            "strategy plugin does not support requested symbol info: syminfo.mincontract "
-            "needs strategy_set_syminfo_metadata (lot-size grid key qty_step)");
+    for (const auto& [key, value] : info.strings) {
+        reject_embedded_null(key, "symbol text member");
+        reject_embedded_null(value, "symbol text member value");
     }
-    if (info.series_origin_ms && !strategy_set_syminfo_metadata_) {
-        throw TypedHpoError<std::runtime_error>(
-            "hpo_plugin_invalid", {{"reason", "setter_missing"}},
-            "strategy plugin does not support requested symbol info: syminfo.series_origin_ms "
-            "needs strategy_set_syminfo_metadata");
+    for (const auto& entry : info.metadata)
+        reject_embedded_null(entry.first, "symbol metadata key");
+    for (const auto& field : info.other_fields) {
+        reject_embedded_null(field.field, "symbol field");
+        if (const auto* text = std::get_if<std::string>(&field.value))
+            reject_embedded_null(*text, "symbol field value");
     }
-    if (!calendar.empty() && !strategy_set_syminfo_metadata_) {
-        throw TypedHpoError<std::runtime_error>(
-            "hpo_plugin_invalid", {{"reason", "setter_missing"}},
-            "strategy plugin does not support requested symbol info: "
-            "syminfo.symbol_calendar_days needs strategy_set_syminfo_metadata");
+    for (const auto& entry : info.session_corrections)
+        reject_embedded_null(entry.second, "session correction");
+    for (const auto& pair : info.currency_rates) {
+        reject_embedded_null(pair.from, "currency code");
+        reject_embedded_null(pair.to, "currency code");
+        // The engine reads both arrays by one count.
+        if (pair.times.size() != pair.rates.size())
+            throw TypedHpoError<std::invalid_argument>(
+                "hpo_study_spec_invalid", {{"reason", "study"}},
+                "syminfo.currency_rates needs one rate for each time");
     }
+    const auto require_setter = [](bool available, const std::string& key, const char* setter) {
+        if (!available)
+            throw TypedHpoError<std::runtime_error>(
+                "hpo_plugin_invalid", {{"reason", "setter_missing"}},
+                "strategy plugin does not support requested symbol info: syminfo." + key +
+                    " needs " + setter);
+    };
+    const char* const metadata_setter = "strategy_set_syminfo_metadata";
+    if (info.qty_step)
+        require_setter(strategy_set_syminfo_metadata_, "qty_step", metadata_setter);
+    if (info.mincontract)
+        require_setter(strategy_set_syminfo_metadata_, "mincontract", metadata_setter);
+    if (info.series_origin_ms)
+        require_setter(strategy_set_syminfo_metadata_, "series_origin_ms", metadata_setter);
+    if (!calendar.empty())
+        require_setter(strategy_set_syminfo_metadata_, "symbol_calendar_days", metadata_setter);
+    if (!info.metadata.empty())
+        require_setter(strategy_set_syminfo_metadata_, info.metadata.front().first,
+                       metadata_setter);
+    if (!info.strings.empty())
+        require_setter(strategy_set_syminfo_string_, info.strings.front().first,
+                       "strategy_set_syminfo_string");
+    if (!info.session_corrections.empty())
+        require_setter(strategy_add_syminfo_session_correction_, "session_corrections",
+                       "strategy_add_syminfo_session_correction");
+    if (!info.session_holidays.empty())
+        require_setter(strategy_add_syminfo_session_holiday_, "session_holidays",
+                       "strategy_add_syminfo_session_holiday");
+    if (!info.currency_rates.empty())
+        require_setter(strategy_set_currency_rate_series_, "currency_rates",
+                       "strategy_set_currency_rate_series");
     if ((info.mintick && !strategy_set_syminfo_mintick_) ||
         (info.pointvalue && !strategy_set_syminfo_pointvalue_) ||
         (!info.timezone.empty() && !strategy_set_syminfo_timezone_) ||
@@ -603,10 +731,18 @@ void StrategyPlugin::set_symbol_info(pf_strategy_t strategy, const SymbolInfo& i
             "hpo_plugin_invalid", {{"reason", "setter_missing"}},
             "syminfo.variable_tick_size needs strategy_set_syminfo_tick_table");
     }
-    if (info.mincontract) {
-        strategy_set_syminfo_metadata_(strategy, "qty_step", *info.mincontract);
+    const auto check_accepted = [&](int status, const std::string& what) {
+        if (status == 0)
+            return;
+        const auto error = last_error(strategy);
+        throw EngineError(last_error_code(strategy), last_error_args(strategy),
+                          "the engine refused syminfo." + what + (error.empty() ? "" : ": " + error));
+    };
+    // The engine alone decides which of the two order sizes are cut to.
+    if (info.qty_step)
+        strategy_set_syminfo_metadata_(strategy, "qty_step", *info.qty_step);
+    if (info.mincontract)
         strategy_set_syminfo_metadata_(strategy, "mincontract", *info.mincontract);
-    }
     if (info.series_origin_ms) {
         strategy_set_syminfo_metadata_(strategy, "series_origin_ms",
                                       static_cast<double>(*info.series_origin_ms));
@@ -622,6 +758,25 @@ void StrategyPlugin::set_symbol_info(pf_strategy_t strategy, const SymbolInfo& i
                                           static_cast<double>(calendar[day].second));
         }
     }
+    // As the engine's report does, a plugin without the setter runs on without the field.
+    for (const auto& field : info.other_fields) {
+        if (const auto* text = std::get_if<std::string>(&field.value)) {
+            if (strategy_set_syminfo_string_)
+                strategy_set_syminfo_string_(strategy, field.field.c_str(), text->c_str());
+        } else if (strategy_set_syminfo_metadata_) {
+            strategy_set_syminfo_metadata_(strategy, field.field.c_str(),
+                                          std::get<double>(field.value));
+        }
+    }
+    for (const auto& [key, value] : info.strings) {
+        const int status = strategy_set_syminfo_string_(strategy, key.c_str(), value.c_str());
+        // A strategy that doesn't keep one of the other members, or doesn't know it, says so by
+        // the same status and runs on without it. These three decide when the script trades.
+        if (key == "session_kind" || key == "regular_hours" || key == "extended_hours")
+            check_accepted(status, key);
+    }
+    for (const auto& [key, value] : info.metadata)
+        strategy_set_syminfo_metadata_(strategy, key.c_str(), value);
     if (info.mintick)
         strategy_set_syminfo_mintick_(strategy, *info.mintick);
     if (info.pointvalue)
@@ -630,6 +785,17 @@ void StrategyPlugin::set_symbol_info(pf_strategy_t strategy, const SymbolInfo& i
         strategy_set_syminfo_timezone_(strategy, info.timezone.c_str());
     if (!info.session.empty())
         strategy_set_syminfo_session_(strategy, info.session.c_str());
+    for (const auto& [date, hours] : info.session_corrections)
+        check_accepted(strategy_add_syminfo_session_correction_(strategy, date, hours.c_str()),
+                       "session_corrections date " + std::to_string(date));
+    for (const auto date : info.session_holidays)
+        check_accepted(strategy_add_syminfo_session_holiday_(strategy, date),
+                       "session_holidays date " + std::to_string(date));
+    for (const auto& pair : info.currency_rates)
+        check_accepted(strategy_set_currency_rate_series_(
+                           strategy, pair.from.c_str(), pair.to.c_str(), pair.times.data(),
+                           pair.rates.data(), static_cast<std::int64_t>(pair.times.size())),
+                       "currency_rates from " + pair.from + " to " + pair.to);
     if (const auto& table = info.variable_tick_size) {
         const int status = strategy_set_syminfo_tick_table_(
             strategy, table->thresholds.data(), table->ticks.data(),
@@ -678,12 +844,79 @@ void StrategyPlugin::require_scratch_arena(pf_strategy_t strategy) const {
                           "the engine refused the scratch arena: " + last_error(strategy));
 }
 
+std::optional<RunMemoryPlan> StrategyPlugin::memory_plan(pf_strategy_t strategy,
+                                                         std::size_t bar_count,
+                                                         const std::string& input_timeframe,
+                                                         const std::string& script_timeframe,
+                                                         std::optional<bool> bar_magnifier,
+                                                         int magnifier_samples) const {
+    if (!strategy || !can_limit_memory())
+        return std::nullopt;
+    pf_memory_plan_input_v1 input{};
+    input.struct_size = sizeof(input);
+    input.version = 1;
+    input.chart_bars = static_cast<std::int64_t>(bar_count);
+    input.input_tf = input_timeframe.c_str();
+    input.script_tf = script_timeframe.c_str();
+    input.bar_magnifier = bar_magnifier.value_or(
+        strategy_declares_bar_magnifier_ && strategy_declares_bar_magnifier_() == 1);
+    input.magnifier_samples = magnifier_samples;
+    pf_memory_plan_v1 plan{};
+    plan.struct_size = sizeof(plan);
+    plan.version = 1;
+    if (strategy_memory_plan_v1_(strategy, &input, &plan) != 0)
+        return std::nullopt;
+    // The engine writes its largest number for a part without an end. Sums need smaller ones.
+    const auto counted = [](std::uint64_t bytes) {
+        return std::min(bytes, std::uint64_t{1} << 50U);
+    };
+    RunMemoryPlan result;
+    result.stores = counted(plan.store_bytes);
+    for (const auto bytes : {plan.fixed_bytes, plan.feed_bytes, plan.request_bytes})
+        result.outside += counted(bytes);
+    for (const auto bytes : {plan.position_bytes, plan.order_bytes, plan.script_bytes,
+                             plan.list_bytes})
+        result.most += counted(bytes);
+    return result;
+}
+
+std::uint64_t StrategyPlugin::set_memory_limit(pf_strategy_t strategy, std::uint64_t bytes) const {
+    if (!strategy_set_cache_policy_v1_)
+        throw TypedHpoError<std::runtime_error>(
+            "hpo_plugin_invalid", {{"reason", "setter_missing"}},
+            "strategy library has no strategy_set_cache_policy_v1; "
+            "the memory of a run can't be limited");
+    if (!strategy)
+        throw TypedHpoError<std::invalid_argument>(
+            "hpo_invariant", {}, "cannot limit the memory of a null strategy handle");
+    const auto accepted = [&](std::uint64_t total) {
+        const pf_cache_policy_entry_v1 all_stores{PF_CACHE_KIND_TOTAL_MEMORY, 0, total};
+        const pf_cache_policy_v1 policy{sizeof(policy), 1, 1, &all_stores, {0, 0}};
+        return strategy_set_cache_policy_v1_(strategy, &policy) == 0;
+    };
+    if (accepted(bytes))
+        return bytes;
+    const auto code = last_error_code(strategy);
+    const auto args = last_error_args(strategy);
+    const auto message = "the engine refused a memory limit of " + std::to_string(bytes) +
+                         " bytes: " + last_error(strategy);
+    // It names its smallest limit when it refuses a smaller one.
+    std::smatch smallest;
+    if (args && std::regex_search(*args, smallest,
+                                  std::regex(R"re("minimum_bytes":"([0-9]{1,18})")re"))) {
+        const auto least = std::stoull(smallest[1].str());
+        if (least > bytes && accepted(least))
+            return least;
+    }
+    throw EngineError(code, args, message);
+}
+
 void StrategyPlugin::run_backtest_full(pf_strategy_t strategy,
                                        const pf_bar_t* bars,
                                        int bar_count,
                                        const std::string& input_timeframe,
                                        const std::string& script_timeframe,
-                                       bool bar_magnifier,
+                                       std::optional<bool> bar_magnifier,
                                        int magnifier_samples,
                                        pf_magnifier_distribution_t magnifier_distribution,
                                        pf_report_t* report) const {
@@ -701,17 +934,65 @@ void StrategyPlugin::run_backtest_full(pf_strategy_t strategy,
     reject_embedded_null(input_timeframe, "input timeframe");
     reject_embedded_null(script_timeframe, "script timeframe");
 
+    // Only a script that declares the magnifier has this export. The engine's own -1 for "not
+    // given" is no substitute: a library from an older generator reads any number but 0 as on.
+    const bool magnify = bar_magnifier.value_or(
+        strategy_declares_bar_magnifier_ && strategy_declares_bar_magnifier_() == 1);
+
     // The engine consumes bars as immutable input. Its legacy public ABI has a
     // non-const pointer, so the const_cast is kept at this single boundary.
     run_backtest_full_(strategy, const_cast<pf_bar_t*>(bars), bar_count, input_timeframe.c_str(),
-                       script_timeframe.c_str(), bar_magnifier ? 1 : 0, magnifier_samples,
+                       script_timeframe.c_str(), magnify ? 1 : 0, magnifier_samples,
                        magnifier_distribution, report);
+}
+
+void StrategyPlugin::set_trade_start_time(pf_strategy_t strategy,
+                                          std::int64_t timestamp_ms) const {
+    if (strategy == nullptr)
+        throw TypedHpoError<std::invalid_argument>("hpo_invariant", {},
+                                                   "--trade-start-ms: null strategy handle");
+    if (strategy_set_trade_start_time_ == nullptr)
+        throw TypedHpoError<std::runtime_error>(
+            "hpo_plugin_invalid", {{"reason", "setter_missing"}},
+            "--trade-start-ms: strategy library has no strategy_set_trade_start_time");
+    strategy_set_trade_start_time_(strategy, timestamp_ms);
+}
+
+void StrategyPlugin::set_aux_security_feed(pf_strategy_t strategy, const pf_bar_t* bars,
+                                           std::size_t bar_count,
+                                           const std::string& input_timeframe) const {
+    if (strategy == nullptr)
+        throw TypedHpoError<std::invalid_argument>("hpo_invariant", {},
+                                                   "--aux-security-feed: null strategy handle");
+    if (bar_count > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+        throw TypedHpoError<std::invalid_argument>(
+            "hpo_dataset_invalid", {},
+            "--aux-security-feed exceeds the PineForge C ABI bar-count limit");
+    reject_embedded_null(input_timeframe, "--aux-security-input-tf");
+    if (strategy_set_aux_security_feed_ == nullptr)
+        throw TypedHpoError<std::runtime_error>(
+            "hpo_plugin_invalid", {{"reason", "setter_missing"}},
+            "--aux-security-feed: strategy library has no strategy_set_aux_security_feed");
+    if (strategy_set_aux_security_feed_(strategy, bars, static_cast<int>(bar_count),
+                                        input_timeframe.c_str()) != 0) {
+        const auto error = last_error(strategy);
+        throw EngineError(
+            last_error_code(strategy), last_error_args(strategy),
+            "--aux-security-feed: the engine refused the bars" + (error.empty() ? "" : ": " + error));
+    }
 }
 
 void StrategyPlugin::set_symbol_feeds(pf_strategy_t strategy, const SymbolFeeds& symbols) const {
     if (symbols.empty())
         return;
-    if (!strategy_set_symbol_facts_ || !strategy_set_symbol_feed_)
+    const auto own = [](const SymbolData& symbol) { return symbol.symbol.empty(); };
+    if (std::any_of(symbols.begin(), symbols.end(), own) && !strategy_set_native_security_feed_)
+        throw TypedHpoError<std::runtime_error>(
+            "hpo_plugin_invalid", {{"reason", "setter_missing"}},
+            "--symbol-feeds: strategy library has no strategy_set_native_security_feed; "
+            "the chart's own feeds cannot be installed");
+    if (!std::all_of(symbols.begin(), symbols.end(), own) &&
+        (!strategy_set_symbol_facts_ || !strategy_set_symbol_feed_))
         throw TypedHpoError<std::runtime_error>(
             "hpo_plugin_invalid", {{"reason", "setter_missing"}},
             "--symbol-feeds: strategy library has no " +
@@ -729,13 +1010,14 @@ void StrategyPlugin::set_symbol_feeds(pf_strategy_t strategy, const SymbolFeeds&
     };
     for (const auto& symbol : symbols) {
         reject_embedded_null(symbol.symbol, "symbol key");
+        if (own(symbol) && !symbol.facts.empty())
+            throw TypedHpoError<std::invalid_argument>(
+                "hpo_study_spec_invalid", {{"reason", "symbol_feeds"}},
+                "--symbol-feeds: the chart's own symbol takes its facts from the symbol info");
         for (const auto& fact : symbol.facts) {
             std::string value;
             if (const auto* number = std::get_if<double>(&fact.value)) {
-                std::ostringstream text;
-                text.imbue(std::locale::classic());
-                text << std::setprecision(17) << *number;
-                value = text.str();
+                value = report_number(*number);
             } else {
                 value = std::get<std::string>(fact.value);
             }
@@ -746,15 +1028,22 @@ void StrategyPlugin::set_symbol_feeds(pf_strategy_t strategy, const SymbolFeeds&
                 refused("the " + fact.field + " of " + symbol.symbol);
         }
         for (const auto& feed : symbol.feeds) {
+            const auto name = own(symbol) ? "the chart's own feed at " + feed.timeframe
+                                          : "the feed " + symbol.symbol + "@" + feed.timeframe;
             if (feed.bars.size() != feed.close_ms.size() ||
                 feed.bars.size() > static_cast<std::size_t>(INT32_MAX))
-                refused("the feed " + symbol.symbol + "@" + feed.timeframe +
-                        " (invalid bar/close count)");
+                refused(name + " (invalid bar/close count)");
             reject_embedded_null(feed.timeframe, "symbol timeframe");
-            if (strategy_set_symbol_feed_(strategy, symbol.symbol.c_str(), feed.timeframe.c_str(),
-                    feed.bars.data(), feed.close_ms.data(),
-                    static_cast<std::int32_t>(feed.bars.size())) != 0)
-                refused("the feed " + symbol.symbol + "@" + feed.timeframe);
+            const auto count = static_cast<std::int32_t>(feed.bars.size());
+            // The setter for the chart's own bars takes no closing times.
+            const int status = own(symbol)
+                ? strategy_set_native_security_feed_(strategy, feed.timeframe.c_str(),
+                                                     feed.bars.data(), count)
+                : strategy_set_symbol_feed_(strategy, symbol.symbol.c_str(),
+                                            feed.timeframe.c_str(), feed.bars.data(),
+                                            feed.close_ms.data(), count);
+            if (status != 0)
+                refused(name);
         }
     }
 }

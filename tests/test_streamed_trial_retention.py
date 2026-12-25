@@ -36,7 +36,12 @@ def slopes(samples: list[tuple[int, int]]) -> list[float]:
             for left, right in zip(samples, samples[1:])]
 
 
-def check_slopes(samples: list[tuple[int, int]]) -> None:
+def counter_step(processors: int) -> int:
+    """Linux adds a processor's new pages to a process's counter in steps of so many bytes."""
+    return max(32, 2 * processors) * mmap.PAGESIZE
+
+
+def check_slopes(samples: list[tuple[int, int]], step: int = 0) -> None:
     if tuple(count for count, _ in samples) != COUNTS:
         raise AssertionError(f"RSS acceptance requires all three trial counts: {samples!r}")
     if any(peak <= 0 for _, peak in samples):
@@ -45,10 +50,11 @@ def check_slopes(samples: list[tuple[int, int]]) -> None:
         delta = right[1] - left[1]
         trials = right[0] - left[0]
         # Compare integers so exactly the limit passes and a single extra byte fails.
-        if delta > limit * trials:
+        if delta > limit * trials + step:
             raise AssertionError(
                 f"{left[0]:,}->{right[0]:,} trials: measured {delta / trials:.9f} "
-                f"bytes/trial exceeds {limit}; peaks {left[1]} -> {right[1]} bytes"
+                f"bytes/trial exceeds {limit} and one counter step of {step} bytes; "
+                f"peaks {left[1]} -> {right[1]} bytes"
             )
 
 
@@ -112,7 +118,8 @@ def append_memory_summary(evidence: dict) -> None:
             trials = sample["trials"] - previous["trials"]
             limit = evidence["limits_bytes_per_trial"][index - 1]
             slope = f"{evidence['slopes_bytes_per_trial'][index - 1]:.9f}"
-            verdict = "PASS" if delta <= limit * trials else "FAIL"
+            allowed = limit * trials + evidence["counter_step_bytes"]
+            verdict = "PASS" if delta <= allowed else "FAIL"
         lines.append(
             f"| {sample['trials']} | {sample['peak_rss_bytes']} | {slope} | {limit} | {verdict} |\n")
     lines.append(f"\nRSS verdict: **{evidence['verdict']}**\n")
@@ -381,10 +388,22 @@ class StreamedTrialRetentionTests(unittest.TestCase):
                 check_slopes(over)
         with self.assertRaises(AssertionError):
             check_slopes(exact[:2])
+        # On a machine with many processors one step is more than the first limit allows.
+        step = counter_step(32)
+        self.assertGreater(step, exact[1][1] - base)
+        for extra in (0, 1):
+            peak = exact[1][1] + step + extra
+            stepped = [(COUNTS[0], base), (COUNTS[1], peak), (COUNTS[2], peak)]
+            if extra:
+                with self.assertRaises(AssertionError):
+                    check_slopes(stepped, step)
+            else:
+                check_slopes(stepped, step)
         write_json(ROOT / "slope-controls.result.json", {
             "verdict": "PASS",
             "checks": ["flat", "linear growth rejected", "exact limits",
-                       "one byte over each limit rejected", "missing 100000 row rejected"],
+                       "one byte over each limit rejected", "missing 100000 row rejected",
+                       "one counter step allowed, one byte more rejected"],
         })
 
     def test_01_crash_records_the_work_exit(self) -> None:
@@ -437,16 +456,18 @@ class StreamedTrialRetentionTests(unittest.TestCase):
         for index, (trials, peak) in enumerate(samples):
             slope = "-" if index == 0 else f"{values[index - 1]:.9f}"
             print(f"{trials}\t{peak}\t{slope}", flush=True)
+        step = counter_step(os.cpu_count())
         evidence = {
             "samples": [{"trials": trials, "peak_rss_bytes": peak} for trials, peak in samples],
             "slopes_bytes_per_trial": values,
             "limits_bytes_per_trial": list(SLOPE_LIMITS),
+            "counter_step_bytes": step,
             "retention_guard": retention_guard,
             "verdict": "FAIL",
         }
         write_json(ROOT / "memory.result.json", evidence)
         try:
-            check_slopes(samples)
+            check_slopes(samples, step)
             evidence["verdict"] = "PASS"
             write_json(ROOT / "memory.result.json", evidence)
         finally:

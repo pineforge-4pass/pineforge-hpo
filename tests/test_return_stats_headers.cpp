@@ -88,13 +88,17 @@ int main() {
                     "descriptor does not carry the source digest");
             require(!contains(descriptor, "capability=unbound"), "bound descriptor says unbound");
             require(contains(descriptor, "\ncompiler.sha256="), "no compiler custody line");
-            require(contains(descriptor, "\ncommand <src>/src/core/return_stats.cpp\n"),
-                    "no command block for the reducer source");
-            require(contains(descriptor, "\nsource <src>/src/core/return_stats.cpp sha256="),
-                    "reducer source not listed with its digest");
-            require(contains(descriptor,
-                             "\nheader <src>/include/pineforge/hpo/return_stats.hpp sha256="),
-                    "reducer header not listed with its digest");
+            for (const char* source : {"return_stats.cpp", "chart_months.cpp"}) {
+                const std::string path = std::string("<src>/src/core/") + source;
+                require(contains(descriptor, "\ncommand " + path + "\n"),
+                        "no command block for " + path);
+                require(contains(descriptor, "\nsource " + path + " sha256="),
+                        path + " not listed with its digest");
+            }
+            for (const char* header :
+                 {"include/pineforge/hpo/return_stats.hpp", "src/core/civil_calendar.hpp"})
+                require(contains(descriptor, std::string("\nheader <src>/") + header + " sha256="),
+                        std::string(header) + " not listed with its digest");
             // The per-source options of the real core reach the generated command.
             for (const char* flag : {"-ffp-contract=off", "-fno-fast-math", "-frounding-math",
                                      "-fno-builtin", "-fno-lto"})

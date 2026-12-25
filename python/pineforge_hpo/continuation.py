@@ -97,8 +97,6 @@ def recorded_space(study: StudySpec) -> dict[str, Any]:
         elif parameter.kind == "categorical":
             value["choices"] = list(parameter.choices)
         parameters[name] = value
-    if study.objective.kind != "expression":
-        raise ValueError("space identity requires an expression objective")
     return {
         "parameters": parameters,
         "objective": {
@@ -432,7 +430,9 @@ def load_warm_start(
                     "$.strategies[0].search_space",
                     issues,
                 )
-                objective = _parse_objective(embedded["objective"], issues)
+                objective = _parse_objective(
+                    embedded["objective"], issues, recorded=True
+                )
                 if issues:
                     raise ValueError("invalid legacy study_spec space or objective")
                 parent_space = recorded_space(
@@ -447,7 +447,7 @@ def load_warm_start(
                 if not parent_spec.is_absolute():
                     parent_spec = source.parent / parent_spec
                 parent_space = recorded_space(
-                    load_study_spec(parent_spec, continuation=True)
+                    load_study_spec(parent_spec, continuation=True, recorded=True)
                 )
         elif isinstance(document, list):
             trials = document

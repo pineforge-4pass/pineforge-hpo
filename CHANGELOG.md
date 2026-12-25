@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 2.0.0 (2026-12-25)
+
+- Targets engine v2.0.0 and codegen v2.0.0; engine ABI version moved from 7 to 10.
+  Modules built against the earlier ABI must be rebuilt.
+- Start a new study instead of continuing one that an earlier version began: engine 2.0.0 gives
+  some strategies other trades. `--warm-start` does not refuse the old study, but TPE would learn
+  from its scores, and grid and random would skip the combinations that it tried.
+- With `syminfo.variable_tick_size`, trades use the declared tick at every price, as in
+  engine 2.0.0; with 1.16.0 they followed the band.
+- The plugin loader checks for engine 2.0.0's ABI 10 before resolving public strategy
+  entries. It refuses libraries built for another ABI.
+  Pins: `external/pineforge-engine` (`442bd7608f2921b8138213ea15e5c9d03843e359`)
+  and `external/pineforge-codegen-oss` (`a58dc62326cd85cdced83403c2f937473701af70`).
 - `pineforge-hpo run` gains `--syminfo FILE`, forwarded unread to the native run, and
   `--session-calendar FILE`, an engine session calendar (`pineforge-symbol-calendar/v1`)
   whose trading days are sent as the engine's `symbol_calendar_days`,
@@ -9,11 +22,77 @@
   accepts `syminfo=` and `session_calendar=` (#157).
 - The native runner gains the same `--session-calendar FILE` and applies the days through
   `strategy_set_syminfo_metadata` after `series_origin_ms` and before `mintick`;
-  C++ consumers set `SymbolInfo::session_calendar`. Runs without `--session-calendar` are
-  unchanged, including `--syminfo` files that hold `symbol_calendar_` keys. Giving
-  `--session-calendar` beside such a file is refused before any trial (exit 1,
+  C++ consumers set `SymbolInfo::session_calendar`. Without `--session-calendar`,
+  `symbol_calendar_` keys of a `--syminfo` file are fields like any other. Giving
+  `--session-calendar` beside a file with such keys is refused before any trial (exit 1,
   `hpo_cli_usage`).
-- Selected windows accept stable engines from 1.6.2 on; the `transpile` extra allows codegen 2.x.
+- A trial trades the market that the report of its settings trades: `--syminfo` now applies every
+  member that the engine's own report reads, in the same order. New are `qty_step`, `country`,
+  `session_kind`, `regular_hours`, `extended_hours`, `tickerid`, `pro_name`,
+  `session_corrections`, `session_holidays`, `syminfo_metadata`, `_pineforge_runner_syminfo`,
+  `currency_rates` and every other text and number of the file, which the script reads by name;
+  before, they had no effect. A value of the wrong form is refused before any trial.
+- `mincontract` and `qty_step` both go to the engine, which cuts order quantities to `qty_step`
+  when both are given. Before, trials always used `mincontract` and `qty_step` was ignored, so a
+  market with two different numbers gave other quantities than the report. For C++ callers
+  `SymbolInfo` gains `qty_step`, `strings`, `metadata`, `session_corrections` and
+  `session_holidays`; `mincontract` alone works as before.
+- `--symbol-feeds`: an index may hold the chart's own bars of higher timeframes in `own_feeds`, and
+  a requested symbol also takes `country`, `regular_hours`, `extended_hours`, `pro_name`,
+  `pointvalue`, `session_corrections`, `session_holidays` and every other text and number of its
+  record and of its `syminfo_metadata` table. Results of an earlier version can't be continued
+  once the index holds one of these.
+- `--trade-start-ms`, `--aux-security-feed` and `--aux-security-input-tf` give a trial the settings of
+  the same names in the engine's own report; before, a trial could not take them. In a study file they
+  are the dataset's `trade_start_ms`, `aux_security_feed` and `aux_security_input_tf`. A result names
+  them in `applied_runtime`, and can only be continued with the same finer bars. For C++ callers
+  `BacktestConfiguration` gains `trade_start_ms`, `aux_security_feed` and
+  `aux_security_input_timeframe`.
+- A volume in a CSV file may be `nan`, as in the engine's own report and in binary bars. Before, such
+  a file was refused.
+- `returns.monthly.*` follow the chart timezone, as the engine's `metrics.equity.sharpe_monthly`
+  does. Before, any chart timezone other than UTC gave null values and status 7; that status now
+  means a timezone whose rules are not known. The rules come from the machine's time-zone database.
+  UTC values are unchanged. For C++ callers, `chart_months()` lists the months of a timezone and
+  `ReturnStatsRequest` gains `months`.
+- `execution.timeout_seconds` and `execution.fail_fast` work in a study; before, `run` refused
+  them. `timeout_seconds` is the wall limit of the whole study. `fail_fast` ends the study at its
+  first failed trial with `stop_reason: "trial_failed"` and exit 3; the native runner gains
+  `--fail-fast` for it.
+- Fixed: a study could name a winner although better settings had run out of memory. Such a trial
+  was a failed row, the exit code was 0 and nothing said so, and when a container's memory was used
+  up the whole study was lost. A trial that ends because memory or disk space ran out now runs once
+  more while no other trial runs. If it ends the same way again, the study exits 3 with its result,
+  which has `trials_out_of_room` and `out_of_room_trial_ids`. When the runs of all workers could need
+  more memory than is free, each gets an equal part and writes the rest to its files, with the same
+  results. `PINEFORGE_MEMORY_LIMIT_BYTES` sets the part of each run; before, it had no effect. Bars of
+  other symbols are read where they are and no longer copied for each run. A script's own lists stay
+  in memory: when the system ends the whole study for them, the message says what helps. For C++
+  callers `BacktestConfiguration` gains `memory_limit`, and `StrategyPlugin::set_symbol_feeds()`
+  needs its bars alive until `free_strategy()`.
+- The Python `run` prints and writes the result of a study that ended with exit 3, a trial timeout
+  or a failed trial, and returns 3. Before, it reported an error, and the result was lost.
+- `execution.isolation` no longer takes `processes`, and `objective.kind` no longer takes
+  `registered`; `objective.name` is gone with it. `run` never accepted them.
+- A build with Ninja in an existing build folder gives the runner the identity of its own sources.
+  Before, after a change of the return-statistics or Sobol sources alone, results named the build
+  before it until the next build.
+- The `transpile` extra allows codegen 2.x.
+- A selected window may start inside a chart bar, as in engine 2.0.0: that bar is the last
+  pre-roll bar (with a pre-roll of 0 it is not run) and the window's chart bars start with the
+  next one; each input row that is run counts by its own time. With 1.16.0 such a start was
+  refused (`boundary_unaligned`). The planner helper's load-time check is now
+  `selected-plan-utc-six-hours/v3`.
+- Without `--bar-magnifier`, trials follow the script's `use_bar_magnifier`, as in engine 2.0.0;
+  before, the magnifier was off. A given `true` or `false` still decides. For C++ callers,
+  `BacktestConfiguration::bar_magnifier` is now a `std::optional<bool>`, and empty means not given.
+- `objective.requires` and `objective.config` are refused in a study: they never had an effect.
+  Remove them.
+- `objective.nan_policy` and `objective.division_by_zero` no longer take `reject`, a second word for
+  `fail_trial`: write `fail_trial`. Results of studies that used any of these can still be continued.
+- C++: `TpeSampler::warm_start` loses its `replay_batch_size` argument, which had no effect since
+  0.7.0. Write `warm_start(history, sampler_state)`; a call with a batch size does not compile.
+- Python: `StrategyArtifact.library_path` is removed; use `plugin_path`.
 
 ## 1.16.0 (2026-12-10)
 

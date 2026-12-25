@@ -30,7 +30,10 @@ struct SelectedPlan {
 /// construction and both loaders already enforce strictly increasing timestamps; the owner
 /// must remain immutable, including mapped bytes. The request's T/E/F/N, timeframes and clock
 /// are passed unchanged. Empty cuts (including a possibly null pointer with count zero) reach
-/// the planner unchanged. Its retained rows are exactly the tail after trim_index.
+/// the planner unchanged. Its retained rows are exactly the tail after trim_index. T may lie
+/// inside a script bar: that bar is then the last pre-roll bar and the window's bars start with
+/// the next one. Input rows count by their own time against T. With no pre-roll kept, the cut
+/// bar lies before trim_index.
 ///
 /// Cutting and checking row endpoints take O(log n) time and constant auxiliary storage; the
 /// engine planner walks the bounded rows. No allocation scales with the tape. The returned

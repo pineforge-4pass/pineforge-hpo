@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from .error import HpoError
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from fractions import Fraction
 import json
 import math
@@ -70,19 +70,19 @@ class DatasetSpec:
     chart_timezone: str
     ohlcv_bin: Path | None = None
     verify_bin: str = "full"
+    trade_start_ms: int | None = None
+    aux_security_feed: Path | None = None
+    aux_security_input_tf: str | None = None
 
 
 @dataclass(frozen=True)
 class ObjectiveSpec:
-    """Objective direction, expression or registration, and constraints."""
+    """Objective direction, expression, and constraints."""
 
     kind: str
     direction: str
     expression: str | None = None
-    name: str | None = None
     constraints: tuple[str, ...] = ()
-    requires: tuple[str, ...] = ()
-    config: Mapping[str, Any] = field(default_factory=dict)
     nan_policy: str = "fail_trial"
     division_by_zero: str = "fail_trial"
 
@@ -191,11 +191,12 @@ def _is_int(value: Any) -> bool:
 
 
 def _is_number(value: Any) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-    )
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:  # an integer beyond every float
+        return False
 
 
 def _is_scalar(value: Any) -> bool:
@@ -500,6 +501,9 @@ def _parse_dataset(
             "input_tf",
             "script_tf",
             "chart_timezone",
+            "trade_start_ms",
+            "aux_security_feed",
+            "aux_security_input_tf",
         },
         path,
         issues,
@@ -537,6 +541,23 @@ def _parse_dataset(
     chart_timezone = _nonempty_string(
         raw.get("chart_timezone", "UTC"), f"{path}.chart_timezone", issues
     )
+    trade_start_ms = raw.get("trade_start_ms")
+    if trade_start_ms is not None and not (
+        _is_int(trade_start_ms) and -(1 << 63) <= trade_start_ms < 1 << 63
+    ):
+        issues.append(
+            ValidationIssue(
+                f"{path}.trade_start_ms", "must be an integer of Unix milliseconds"
+            )
+        )
+        trade_start_ms = None
+    has_finer = "aux_security_feed" in raw
+    if has_finer != ("aux_security_input_tf" in raw):
+        issues.append(
+            ValidationIssue(
+                path, "aux_security_feed and aux_security_input_tf must be set together"
+            )
+        )
     return DatasetSpec(
         id=dataset_id,
         ohlcv=(ohlcv or (base_dir / "<invalid>")) if has_csv else None,
@@ -545,28 +566,83 @@ def _parse_dataset(
         chart_timezone=chart_timezone,
         ohlcv_bin=ohlcv_bin,
         verify_bin=verify_bin,
+        trade_start_ms=trade_start_ms,
+        aux_security_feed=(
+            _resolve_path(
+                raw["aux_security_feed"], f"{path}.aux_security_feed", base_dir, issues
+            )
+            if has_finer
+            else None
+        ),
+        aux_security_input_tf=(
+            _nonempty_string(
+                raw.get("aux_security_input_tf"),
+                f"{path}.aux_security_input_tf",
+                issues,
+            )
+            if has_finer
+            else None
+        ),
     )
 
 
-def _parse_objective(value: Any, issues: list[ValidationIssue]) -> ObjectiveSpec:
+def _parse_objective_policy(
+    raw: Mapping[str, Any],
+    name: str,
+    other: str,
+    issues: list[ValidationIssue],
+    *,
+    recorded: bool,
+) -> str:
+    value = raw.get(name, "fail_trial")
+    if value == "reject":
+        # Before 2.0.0 a second word for fail_trial.
+        if not recorded:
+            issues.append(
+                ValidationIssue(
+                    f"$.objective.{name}", "write fail_trial instead of reject"
+                )
+            )
+        return "fail_trial"
+    if value not in ("fail_trial", other):
+        issues.append(
+            ValidationIssue(f"$.objective.{name}", f"must be fail_trial or {other}")
+        )
+    return str(value)
+
+
+def _parse_objective(
+    value: Any, issues: list[ValidationIssue], *, recorded: bool = False
+) -> ObjectiveSpec:
+    """Parse an objective; ``recorded`` reads the one of a study that has already run.
+
+    Such a study may still say what a new one may not, so that its result can be
+    continued: ``requires`` and ``config``, which never had an effect, and ``reject``
+    for ``fail_trial``.
+    """
     path = "$.objective"
     raw = _object(value, path, issues)
+    retired = {"requires", "config"}
     _check_unknown(
         raw,
         {
             "kind",
             "direction",
             "expression",
-            "name",
             "constraints",
-            "requires",
-            "config",
             "nan_policy",
             "division_by_zero",
+            *retired,
         },
         path,
         issues,
     )
+    if not recorded:
+        issues.extend(
+            ValidationIssue(f"{path}.{name}", "it never had an effect; remove it")
+            for name in raw
+            if name in retired
+        )
     kind = _nonempty_string(raw.get("kind"), f"{path}.kind", issues)
     direction = _nonempty_string(raw.get("direction"), f"{path}.direction", issues)
     if direction not in {"maximize", "minimize"}:
@@ -575,17 +651,12 @@ def _parse_objective(value: Any, issues: list[ValidationIssue]) -> ObjectiveSpec
         )
 
     expression: str | None = None
-    name: str | None = None
     if kind == "expression":
         expression = _nonempty_string(
             raw.get("expression"), f"{path}.expression", issues
         )
-    elif kind == "registered":
-        name = _nonempty_string(raw.get("name"), f"{path}.name", issues)
     elif kind:
-        issues.append(
-            ValidationIssue(f"{path}.kind", "must be expression or registered")
-        )
+        issues.append(ValidationIssue(f"{path}.kind", "must be expression"))
 
     constraints_raw = raw.get("constraints", [])
     constraints: list[str] = []
@@ -597,42 +668,17 @@ def _parse_objective(value: Any, issues: list[ValidationIssue]) -> ObjectiveSpec
             if item:
                 constraints.append(item)
 
-    requires_raw = raw.get("requires", [])
-    requires: list[str] = []
-    if not isinstance(requires_raw, list):
-        issues.append(ValidationIssue(f"{path}.requires", "must be an array"))
-    else:
-        for index, requirement in enumerate(requires_raw):
-            item = _nonempty_string(requirement, f"{path}.requires[{index}]", issues)
-            if item:
-                requires.append(item)
-
-    config = _object(raw.get("config", {}), f"{path}.config", issues)
-    nan_policy = raw.get("nan_policy", "fail_trial")
-    if nan_policy not in {"fail_trial", "reject", "propagate"}:
-        issues.append(
-            ValidationIssue(
-                f"{path}.nan_policy", "must be fail_trial, reject, or propagate"
-            )
-        )
-    division_by_zero = raw.get("division_by_zero", "fail_trial")
-    if division_by_zero not in {"fail_trial", "reject", "signed_infinity"}:
-        issues.append(
-            ValidationIssue(
-                f"{path}.division_by_zero",
-                "must be fail_trial, reject, or signed_infinity",
-            )
-        )
     return ObjectiveSpec(
         kind=kind,
         direction=direction,
         expression=expression,
-        name=name,
         constraints=tuple(constraints),
-        requires=tuple(requires),
-        config=config,
-        nan_policy=str(nan_policy),
-        division_by_zero=str(division_by_zero),
+        nan_policy=_parse_objective_policy(
+            raw, "nan_policy", "propagate", issues, recorded=recorded
+        ),
+        division_by_zero=_parse_objective_policy(
+            raw, "division_by_zero", "signed_infinity", issues, recorded=recorded
+        ),
     )
 
 
@@ -1037,17 +1083,17 @@ def _parse_execution(value: Any, issues: list[ValidationIssue]) -> ExecutionSpec
         issues.append(ValidationIssue(f"{path}.workers", "must be a positive integer"))
         workers = 1
     isolation = _nonempty_string(raw.get("isolation"), f"{path}.isolation", issues)
-    if isolation not in {"sequential", "threads", "processes"}:
+    if isolation not in {"sequential", "threads"}:
         issues.append(
-            ValidationIssue(
-                f"{path}.isolation", "must be sequential, threads, or processes"
-            )
+            ValidationIssue(f"{path}.isolation", "must be sequential or threads")
         )
     if isolation == "sequential" and workers != 1:
         issues.append(ValidationIssue(path, "sequential isolation requires workers=1"))
     timeout = raw.get("timeout_seconds")
     if timeout is not None and (not _is_number(timeout) or timeout <= 0):
-        issues.append(ValidationIssue(f"{path}.timeout_seconds", "must be positive"))
+        issues.append(
+            ValidationIssue(f"{path}.timeout_seconds", "must be a positive number")
+        )
         timeout = None
     fail_fast = raw.get("fail_fast", False)
     if not isinstance(fail_fast, bool):
@@ -1122,9 +1168,17 @@ def _parse_execution(value: Any, issues: list[ValidationIssue]) -> ExecutionSpec
 
 
 def load_study_spec(
-    path: str | Path, *, require_files: bool = False, continuation: bool = False
+    path: str | Path,
+    *,
+    require_files: bool = False,
+    continuation: bool = False,
+    recorded: bool = False,
 ) -> StudySpec:
-    """Load StudySpec v1 and resolve every filesystem path relative to its JSON file."""
+    """Load StudySpec v1 and resolve every filesystem path relative to its JSON file.
+
+    ``recorded`` reads the file of a study that has already run: objective words that
+    a new study may no longer use are accepted and have no effect.
+    """
 
     spec_path = Path(path).expanduser().resolve()
     try:
@@ -1221,7 +1275,7 @@ def load_study_spec(
             )
         )
 
-    objective = _parse_objective(root.get("objective"), issues)
+    objective = _parse_objective(root.get("objective"), issues, recorded=recorded)
     sampler = _parse_sampler(root.get("sampler"), spec_path.parent, issues)
     _validate_candidate_policy(strategy, sampler, issues, continuation=continuation)
     execution = _parse_execution(root.get("execution"), issues)
@@ -1281,17 +1335,15 @@ def load_study_spec(
                 )
             )
         for index, dataset in enumerate(datasets):
-            source = (
-                dataset.ohlcv_bin if dataset.ohlcv_bin is not None else dataset.ohlcv
-            )
-            source_key = "ohlcv_bin" if dataset.ohlcv_bin is not None else "ohlcv"
-            if source is not None and not source.is_file():
-                issues.append(
-                    ValidationIssue(
-                        f"$.datasets[{index}].{source_key}",
-                        f"file does not exist: {source}",
+            for source_key in ("ohlcv", "ohlcv_bin", "aux_security_feed"):
+                source = getattr(dataset, source_key)
+                if source is not None and not source.is_file():
+                    issues.append(
+                        ValidationIssue(
+                            f"$.datasets[{index}].{source_key}",
+                            f"file does not exist: {source}",
+                        )
                     )
-                )
 
     if issues:
         raise StudySpecError(issues)

@@ -313,14 +313,14 @@ inline std::string canonical_space(const Json& space) {
 
 inline std::string space_hash(const Json& space) { return sha256(canonical_space(space)); }
 
-inline double symbol_mintick(const Json& value) {
+inline double symbol_number(const Json& value, const std::string& name) {
     char* end = nullptr;
     const auto number = std::strtod(value.value.c_str(), &end);
     if (value.kind != Json::Kind::Number || end != value.value.c_str() + value.value.size() ||
         !(number > 0) || !std::isfinite(number))
         throw TypedHpoError<std::runtime_error>(
             "hpo_study_spec_invalid", {{"reason", "study"}},
-            "symbol feed mintick must be a positive finite number");
+            "symbol feed " + name + " must be a positive finite number");
     return number;
 }
 
@@ -345,9 +345,11 @@ inline std::string symbol_feeds_identity(const Json* record) {
                                                         symbol.first +
                                                         ": facts and feeds must be objects");
         auto& facts = symbol.second.members.find("facts")->second;
-        const auto mintick = facts.members.find("mintick");
-        if (mintick != facts.members.end())
-            mintick->second = Json::string(real_bits(symbol_mintick(mintick->second)));
+        for (const std::string name : {"mintick", "pointvalue"}) {
+            const auto number = facts.members.find(name);
+            if (number != facts.members.end())
+                number->second = Json::string(real_bits(symbol_number(number->second, name)));
+        }
     }
     return sha256(dump_json(normalized));
 }

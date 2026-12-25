@@ -203,7 +203,7 @@ Still required:
 - aligned sleeve return/equity series;
 - independent-curve account aggregator;
 - requested-field projection into `PortfolioObservation`;
-- registered custom-objective lookup and configuration;
+- custom C++ objectives in study files, with their configuration;
 - process-worker execution for cross-plugin safety;
 - portfolio constraints such as weights, concentration, turnover, and minimum
   market/strategy coverage;

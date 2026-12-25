@@ -7,6 +7,7 @@ import copy
 import hashlib
 import importlib.util
 import json
+import math
 from pathlib import Path
 import re
 import shutil
@@ -483,7 +484,284 @@ def main():
                     "--warm-start", str(warm), refused="symbol feeds differ from parent"
                 )
             feed.write_text(valid_csv)
+        # Every member that the engine's report installs for a requested symbol, and the chart's
+        # own daily bars beside it.
+        daily = directory / "daily.csv"
+        daily_csv = (
+            "timestamp,open,high,low,close,volume\n1699920000000,90,105,88,95,700\n"
+        )
+        daily.write_text(daily_csv)
+        everything = copy.deepcopy(document)
+        everything["symbols"]["BINANCE:ETHUSDT"]["syminfo"] = {
+            "session_holidays": [20291225, 20300101],
+            "session_corrections": [[20291224, "0845-1200"]],
+            "pointvalue": 2.5,
+            "mintick": 0.01,
+            "pro_name": "BINANCE:ETHUSDT",
+            "extended_hours": "0845-1345,1500-0500",
+            "regular_hours": "0845-1345",
+            "trading_hours": "regular",
+            "currency": "USDT",
+            "session": "0845-1345",
+            "country": "TW",
+            "timezone": "Asia/Taipei",
+            "type": "crypto",
+            "tickerid": "BINANCE:ETHUSDT",
+            "unrelated": 1,
+            "syminfo_metadata": {"sector": "Energy"},
+        }
+        facts = {
+            "unrelated": 1.0,
+            "sector": "Energy",
+            "canonical": "BINANCE:ETHUSDT",
+            "type": "crypto",
+            "timezone": "Asia/Taipei",
+            "country": "TW",
+            "session": "0845-1345",
+            "currency": "USDT",
+            "trading_hours": "regular",
+            "regular_hours": "0845-1345",
+            "extended_hours": "0845-1345,1500-0500",
+            "pro_name": "BINANCE:ETHUSDT",
+            "mintick": 0.01,
+            "pointvalue": 2.5,
+            "session_corrections": ["20291224=0845-1200"],
+            "session_holidays": ["20291225", "20300101"],
+        }
+        index.write_text(json.dumps(everything))
+        without_own = json.loads(run()[0].stdout)
+        everything["own_feeds"] = {"D": "daily.csv"}
+        index.write_text(json.dumps(everything))
+        whole_process, whole_trials = run()
+        whole = json.loads(whole_process.stdout)
+        whole_record = whole["applied_runtime"]["symbol_feeds"]
+        own_hash = hashlib.sha256(b"pineforge:symbol-feed:barc-close-le:v1\0")
+        own_hash.update(
+            struct.pack("<5dqq", 90, 105, 88, 95, 700, 1699920000000, 1700006400000)
+        )
+        own_record = {
+            "1D": {
+                "bars": 1,
+                "first_ts": 1699920000000,
+                "last_ts": 1699920000000,
+                "source_values_sha256": own_hash.hexdigest(),
+            }
+        }
+        require(
+            whole_record
+            == {
+                "canonicalization": record["canonicalization"],
+                "symbols": {
+                    "BINANCE:ETHUSDT": {
+                        "facts": facts,
+                        "feeds": record["symbols"]["BINANCE:ETHUSDT"]["feeds"],
+                    }
+                },
+                "own_feeds": own_record,
+            },
+            "the record lacks a fact or the chart's own feed",
+        )
+        # The fake adds ten times each close of the chart's own feeds.
+        require(
+            [trial["net_profit"] for trial in whole["trials"]]
+            == [trial["net_profit"] + 950 for trial in without_own["trials"]],
+            "a trial ran without the chart's own feed",
+        )
+        if oracle:
+            runtime = {}
+            oracle._record_feeds(runtime, oracle.load_symbol_feeds(index))
+            known = runtime["symbol_feeds"]["symbols"]["BINANCE:ETHUSDT"]["facts"]
+            require(
+                {field for _, field in oracle._SYMBOL_FACT_KEYS} <= facts.keys(),
+                "the report installs a fact of a requested symbol that is unknown here",
+            )
+            require(
+                known == {name: facts[name] for name in known}
+                and len(known) >= 12
+                and runtime["own_feeds"] == own_record,
+                "the report records other facts or another own feed",
+            )
+        whole_parent = directory / "whole-parent.json"
+        whole_parent.write_bytes(whole_process.stdout)
+        whole_python = directory / "whole-python.bin"
+        whole_python.write_bytes(encode_warm_block(study, whole["trials"]))
+        whole_native = directory / "whole-native.bin"
+        whole_encoded = subprocess.run(
+            [
+                str(args.native),
+                "warm-encode",
+                "--spec",
+                str(spec_path),
+                "--input",
+                str(whole_parent),
+                "--output",
+                str(whole_native),
+            ],
+            capture_output=True,
+        )
+        require(whole_encoded.returncode == 0, whole_encoded.stderr.decode())
+        whole_parents = (whole_parent, whole_trials, whole_python, whole_native)
+        for warm in whole_parents:
+            run("--warm-start", str(warm))
+        for change in (
+            "point value", "early close", "holiday", "own values", "own removed", "own added",
+        ):
+            changed = copy.deepcopy(everything)
+            syminfo = changed["symbols"]["BINANCE:ETHUSDT"]["syminfo"]
+            if change == "point value":
+                syminfo["pointvalue"] = 5
+            elif change == "early close":
+                syminfo["session_corrections"] = [[20291224, "0845-1230"]]
+            elif change == "holiday":
+                syminfo["session_holidays"] = [20291225]
+            elif change == "own values":
+                daily.write_text(daily_csv.replace(",95,", ",96,"))
+            elif change == "own removed":
+                del changed["own_feeds"]
+            else:
+                changed["own_feeds"]["240"] = "daily.csv"
+            index.write_text(json.dumps(changed))
+            for warm in whole_parents:
+                run(
+                    "--warm-start", str(warm), refused="symbol feeds differ from parent"
+                )
+            daily.write_text(daily_csv)
+        # The chart's own feed alone: no other symbol is named, so the script's bars may be built
+        # from finer chart bars.
+        index.write_text('{"symbols": {}, "own_feeds": {"1D": "daily.csv"}}')
+        alone_process, alone_trials = run("--symbol-feeds", str(index), feeds=False)
+        alone = json.loads(alone_process.stdout)
+        require(
+            alone["applied_runtime"]["symbol_feeds"]
+            == {
+                "canonicalization": record["canonicalization"],
+                "symbols": {},
+                "own_feeds": own_record,
+            }
+            and [trial["net_profit"] for trial in alone["trials"]]
+            == [trial["net_profit"] + 950 for trial in json.loads(plain.stdout)["trials"]],
+            "the chart's own feed alone was not installed or not recorded",
+        )
+        alone_parent = directory / "alone-parent.json"
+        alone_parent.write_bytes(alone_process.stdout)
+        alone_binary = directory / "alone.bin"
+        alone_binary.write_bytes(encode_warm_block(study, alone["trials"]))
+        alone_parents = (alone_parent, alone_trials, alone_binary)
+        for warm in alone_parents:
+            run("--symbol-feeds", str(index), "--warm-start", str(warm), feeds=False)
+        index.write_text('{"symbols": {}}')
+        for warm in alone_parents:
+            run(
+                "--symbol-feeds", str(index), "--warm-start", str(warm), feeds=False,
+                refused="symbol feeds differ from parent",
+            )
+        # Finer bars of the chart's symbol are part of the same record; a trade start is named.
         index.write_text(json.dumps(document))
+        finer = directory / "finer.csv"
+        finer_csv = (
+            "timestamp,open,high,low,close,volume\n"
+            "1700000000000,3,4,2,3,nan\n1700000015000,4,5,3,4,7\n"
+        )
+        finer.write_text(finer_csv)
+        finer_bars = ("--aux-security-feed", str(finer), "--aux-security-input-tf", "15S")
+        settings = (*finer_bars, "--trade-start-ms", "7000")
+        finer_hash = hashlib.sha256(b"pineforge:ohlcv:barc-le:v1\0")
+        for row in ((3, 4, 2, 3, math.nan, 1700000000000), (4, 5, 3, 4, 7, 1700000015000)):
+            finer_hash.update(struct.pack("<5dq", *row))
+        finer_record = {
+            "bars": 2,
+            "first_ts": 1700000000000,
+            "last_ts": 1700000015000,
+            "input_tf": "15S",
+            "source_values_sha256": finer_hash.hexdigest(),
+        }
+        finer_process, finer_trials = run(*settings)
+        finer_result = json.loads(finer_process.stdout)
+        require(
+            finer_result["applied_runtime"]
+            == {
+                "symbol_feeds": {**record, "aux_security_feed": finer_record},
+                "trade_start_ms": 7000,
+            },
+            "the finer bars or the trade start are not recorded as given",
+        )
+        # The fake adds the start as a number, and 100 times each close of the finer bars.
+        require(
+            [trial["net_profit"] for trial in finer_result["trials"]]
+            == [trial["net_profit"] + 7700 for trial in parent["trials"]],
+            "a trial ran without the trade start or the finer bars",
+        )
+        lone_process, lone_trials = run(*finer_bars, feeds=False)
+        lone = json.loads(lone_process.stdout)
+        require(
+            lone["applied_runtime"]
+            == {
+                "symbol_feeds": {
+                    "canonicalization": record["canonicalization"],
+                    "symbols": {},
+                    "aux_security_feed": finer_record,
+                }
+            },
+            "finer bars without an index are not recorded",
+        )
+        for name, result, trials, with_index in (
+            ("finer", finer_process.stdout, finer_trials, True),
+            ("lone", lone_process.stdout, lone_trials, False),
+        ):
+            finer_spec = copy.deepcopy(spec)
+            finer_spec["datasets"][0].update(
+                aux_security_feed=finer.name, aux_security_input_tf="15S"
+            )
+            if not with_index:
+                del finer_spec["symbol_feeds"]
+            finer_path = directory / f"{name}-work.json"
+            finer_path.write_text(json.dumps(finer_spec))
+            finer_parent = directory / f"{name}-parent.json"
+            finer_parent.write_bytes(result)
+            finer_python = directory / f"{name}-python.bin"
+            finer_python.write_bytes(
+                encode_warm_block(load_study_spec(finer_path), json.loads(result)["trials"])
+            )
+            finer_native = directory / f"{name}-native.bin"
+            finer_encoded = subprocess.run(
+                [
+                    str(args.native),
+                    "warm-encode",
+                    "--spec",
+                    str(finer_path),
+                    "--input",
+                    str(finer_parent),
+                    "--output",
+                    str(finer_native),
+                ],
+                capture_output=True,
+            )
+            require(finer_encoded.returncode == 0, finer_encoded.stderr.decode())
+            for warm in (finer_parent, trials, finer_python, finer_native):
+                start = ("--warm-start", str(warm))
+                run(*finer_bars, *start, feeds=with_index)
+                run(*start, feeds=with_index, refused="symbol feeds differ from parent")
+                finer.write_text(finer_csv.replace(",3,nan", ",3.5,nan"))
+                run(
+                    *finer_bars, *start, feeds=with_index,
+                    refused="symbol feeds differ from parent",
+                )
+                finer.write_text(finer_csv)
+        for warm in (parent_path, parent_trials, binary):
+            run(
+                *finer_bars, "--warm-start", str(warm),
+                refused="symbol feeds differ from parent",
+            )
+        together = "--aux-security-feed and --aux-security-input-tf must be set together"
+        missing = str(directory / "missing.csv")
+        for given, text in (
+            (finer_bars[:2], together),
+            (finer_bars[2:], together),
+            (("--trade-start-ms", "soon"), "--trade-start-ms requires an integer"),
+            ((*finer_bars[:3], "REFUSE"), "the engine refused the bars: deliberate"),
+            (("--aux-security-feed", missing, *finer_bars[2:]), missing),
+        ):
+            run(*given, refused=text)
         subnormal = copy.deepcopy(document)
         subnormal["symbols"]["BINANCE:ETHUSDT"]["syminfo"]["mintick"] = 5e-324
         index.write_text(json.dumps(subnormal))
@@ -582,19 +860,51 @@ def main():
                 {"symbols": {"BINANCE:ETHUSDT": {"syminfo": {"currency": 3}}}},
                 "currency",
             ),
+            (
+                {"symbols": {"BINANCE:ETHUSDT": {"syminfo": {"pointvalue": 0}}}},
+                "BINANCE:ETHUSDT: syminfo.pointvalue must be a positive finite number",
+            ),
+            (
+                {"symbols": {"BINANCE:ETHUSDT": {"syminfo": {"session_holidays": [1]}}}},
+                "BINANCE:ETHUSDT: syminfo.session_holidays must name each day",
+            ),
+            (
+                {
+                    "symbols": {
+                        "BINANCE:ETHUSDT": {"syminfo": {"session_corrections": [[20291224]]}}
+                    }
+                },
+                "BINANCE:ETHUSDT: syminfo.session_corrections must hold",
+            ),
+            ({"symbols": {}, "own_feeds": []}, "own_feeds: feeds must be an object"),
+            ({"symbols": {}, "own_feeds": {"4h": "daily.csv"}}, "own_feeds@4h"),
+            (
+                {"symbols": {}, "own_feeds": {"D": "missing", "1D": "missing"}},
+                "own_feeds: two feeds at timeframe 1D",
+            ),
+            ({"symbols": {}, "own_feeds": {"1D": "missing"}}, "own_feeds@1D"),
+            ({"own_feeds": {"1D": "daily.csv"}}, "the index must be"),
             ({"symbols": {"REFUSE": {"syminfo": {"currency": "USDT"}}}}, "REFUSE"),
             (
                 {"symbols": {"REFUSE_FEED": {"feeds": {"1": "eth.csv"}}}},
                 "REFUSE_FEED@1",
             ),
+            (
+                {"symbols": {}, "own_feeds": {"7": "daily.csv"}},
+                "the engine refused the chart's own feed at 7",
+            ),
         ]
         for bad, diagnostic in bad_indices:
             index.write_text(json.dumps(bad))
             run(refused=diagnostic)
-            if oracle and not any(key.startswith("REFUSE") for key in bad["symbols"]):
+            if (
+                oracle
+                and not any(key.startswith("REFUSE") for key in bad.get("symbols", {}))
+                and "7" not in bad.get("own_feeds", {})
+            ):
                 try:
                     oracle.load_symbol_feeds(index)
-                except oracle.SymbolFeedsError:
+                except (oracle.SymbolFeedsError, oracle.SyminfoError):
                     pass
                 else:
                     raise AssertionError("native and release index validation differ")

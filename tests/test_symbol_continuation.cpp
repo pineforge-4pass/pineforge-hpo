@@ -705,13 +705,13 @@ void tpe_contracts(const Path& directory, const Fixture& fixture,
         const auto pristine = sampler.sampler_state();
         rejected([&] {
             cli::restore_context_tpe_history(
-                sampler, *imported, prepared.space, other, 2, imported->sampler_state);
+                sampler, *imported, prepared.space, other, imported->sampler_state);
         }, "missing or differing data_context_sha256");
         require(sampler.completed() == 0 && sampler.generated() == 0 &&
                     sampler.retained_observations() == 0 && sampler.sampler_state() == pristine,
                 "data mismatch trained or restored the real TPE sampler");
         require(cli::restore_context_tpe_history(
-                    sampler, *imported, prepared.space, context, 2, imported->sampler_state),
+                    sampler, *imported, prepared.space, context, imported->sampler_state),
                 "checkpoint bytes used by the mismatch test were not otherwise restorable");
         require(sampler.completed() == history.completed,
                 "matching restore did not import completed observations");

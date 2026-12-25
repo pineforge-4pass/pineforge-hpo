@@ -253,10 +253,12 @@ class RunStreamingTests(unittest.TestCase):
                 cli._parser().parse_args(["run", str(self.study.spec_path), *arguments])
             )
 
-    def _run_payload(self, payload: bytes, *arguments: str, returncode: int = 0) -> int:
+    def _run_payload(
+        self, payload: bytes, *arguments: str, returncode: int = 0, stderr: str = ""
+    ) -> int:
         def complete(command, stdout, inherited_fds, *, chunk_bytes, diagnostic_bytes):
             stdout.write(payload)
-            return subprocess.CompletedProcess(command, returncode, stderr="")
+            return subprocess.CompletedProcess(command, returncode, stderr=stderr)
 
         with mock.patch.object(cli, "_run_native", side_effect=complete):
             return self._run(["native"], *arguments)
@@ -694,6 +696,125 @@ class RunStreamingTests(unittest.TestCase):
                 self.assertIn(
                     f"native runner failed with exit {code}:", str(caught.exception)
                 )
+                self.assertEqual(self.output.getvalue(), "")
+                self._assert_clean()
+
+    def test_search_that_the_system_ended_says_what_helps(self) -> None:
+        ended = (
+            "the system ended the search, most often because memory ran out. Use fewer "
+            "workers; with --trials-file the finished trials are kept."
+        )
+        for signal, said, detail in (
+            (9, "", ended),
+            (9, "bad plugin", "bad plugin"),
+            (15, "", "no diagnostics"),
+        ):
+            with self.subTest(signal=signal, said=said):
+                self.output = io.StringIO()
+                self.errors = io.StringIO()
+                self.prepare.return_value = (
+                    ["sh", "-c", f"printf '{said}' >&2; kill -{signal} $$"],
+                    self.artifact,
+                )
+                with (
+                    contextlib.redirect_stdout(self.output),
+                    contextlib.redirect_stderr(self.errors),
+                ):
+                    returned = cli.main(["run", str(self.study.spec_path)])
+                self.assertEqual(returned, 1)
+                self.assertEqual(
+                    self.errors.getvalue(),
+                    "pineforge-hpo: native runner failed with exit "
+                    f"-{signal}: {detail}\n",
+                )
+                self._assert_clean()
+
+    def test_study_that_a_trial_ended_publishes_its_result_with_exit_three(
+        self,
+    ) -> None:
+        for stop_reason in ("trial_failed", "trial_timeout"):
+            with self.subTest(stop_reason=stop_reason):
+                self.output = io.StringIO()
+                self.errors = io.StringIO()
+                document = {
+                    "ok": False,
+                    "stop_reason": stop_reason,
+                    "trials": [{"trial_id": 0, "failure": {"code": "engine_rejected"}}],
+                }
+                destination = self.root / f"{stop_reason}.json"
+                self.assertEqual(
+                    self._run_payload(
+                        json.dumps(document).encode("utf-8"),
+                        "--output",
+                        str(destination),
+                        returncode=3,
+                    ),
+                    3,
+                )
+                published = json.loads(destination.read_text(encoding="utf-8"))
+                self.assertEqual(json.loads(self.output.getvalue()), published)
+                self.assertEqual(published["artifact"], self.artifact)
+                self.assertEqual({name: published[name] for name in document}, document)
+                self._assert_clean()
+
+    def test_lines_of_the_native_runner_follow_a_published_result(self) -> None:
+        document = {
+            "ok": True,
+            "stop_reason": "trial_budget_reached",
+            "trials": [],
+            "trials_out_of_room": 1,
+            "out_of_room_trial_ids": [2],
+        }
+        line = "pineforge-hpo-native: 1 of 8 trials ended because memory ran out\n"
+        self.assertEqual(
+            self._run_payload(
+                json.dumps(document).encode("utf-8"),
+                returncode=3,
+                stderr="a warning of the strategy library\n" + line,
+            ),
+            3,
+        )
+        published = json.loads(self.output.getvalue())
+        self.assertEqual({name: published[name] for name in document}, document)
+        self.assertEqual(self.errors.getvalue(), line)
+        self._assert_clean()
+
+    def test_exit_three_without_a_study_result_stays_an_error(self) -> None:
+        result = '"ok":true,"stop_reason":"trial_timeout","trials":[]'
+        destination = self.root / "refused.json"
+        for payload, code in (
+            (
+                "{" + result + ',"failure":{"origin":"hpo",'
+                '"code":"hpo_output_io_failed","args":{}}}',
+                "hpo_output_io_failed",
+            ),
+            ('{"ok":true,"trials":[]}', "hpo_unclassified_error"),
+            ("{" + result, "hpo_unclassified_error"),
+            ("{" + result + "} trailing", "hpo_unclassified_error"),
+            ("[]", "hpo_unclassified_error"),
+            ("", "hpo_unclassified_error"),
+        ):
+            with self.subTest(payload=payload):
+                with self.assertRaises(cli.CliError) as caught:
+                    self._run_payload(
+                        payload.encode("utf-8"),
+                        "--output",
+                        str(destination),
+                        returncode=3,
+                    )
+                self.assertEqual(caught.exception.code, code)
+                self.assertIn(
+                    "native runner failed with exit 3:", str(caught.exception)
+                )
+                self.assertEqual(self.output.getvalue(), "")
+                self.assertFalse(destination.exists())
+                self._assert_clean()
+        for code in (1, 17):
+            with self.subTest(returncode=code):
+                with self.assertRaises(cli.CliError):
+                    self._run_payload(
+                        ("{" + result + "}").encode("utf-8"), returncode=code
+                    )
                 self.assertEqual(self.output.getvalue(), "")
                 self._assert_clean()
 

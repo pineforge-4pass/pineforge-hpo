@@ -99,17 +99,21 @@ void validate_request(const pf_bar_t* bars, std::size_t count, std::int64_t star
         invariant("invalid retained input pointer/count");
     if (start_ms >= end_ms || start_ms < -json_safe || end_ms > json_safe)
         invariant("invalid planned selected bounds");
-    if (expected.fed_input_bars != count ||
+    // The planned counts can be smaller than the number of rows handed over, never larger. The
+    // planner of engine 2.0.0 counts every retained row; the run's own counts are compared later.
+    if (expected.fed_input_bars == 0 || expected.fed_input_bars > count ||
         expected.preroll_input_bars > expected.fed_input_bars ||
         expected.window_input_bars != expected.fed_input_bars - expected.preroll_input_bars ||
         expected.preroll_script_bars > expected.fed_script_bars ||
         expected.window_script_bars != expected.fed_script_bars - expected.preroll_script_bars ||
-        expected.fed_script_bars > count ||
+        expected.fed_script_bars > expected.fed_input_bars ||
         // Defensive: the clauses above already bound window_script_bars by count (<= INT_MAX),
         // so no request can isolate this one in a test.
         expected.window_script_bars >=
             static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
         invariant("inconsistent planned selected counts");
+    if (configuration.trade_start_ms)
+        invariant("a selected window sets its own trade start");
     if (configuration.magnifier_samples <= 0)
         invariant("magnifier_samples must be positive");
     switch (configuration.magnifier_distribution) {
@@ -173,6 +177,7 @@ SelectedEvaluationResult SelectedEvaluation::evaluate(
     const std::optional<std::string>& expected_manifest_version) {
     plugin.require_selected_window(expected_manifest_version);
     validate_request(bars, count, start_ms, end_ms, expected, configuration);
+    const auto months = detail::run_months(configuration, bars, count);
 
     BoundaryContext context;
     detail::TrialResources resources(plugin, plugin.create_strategy());
@@ -219,7 +224,8 @@ SelectedEvaluationResult SelectedEvaluation::evaluate(
     result.observation = observation;
     result.boundary = context.boundary;
     result.effective_settings = std::move(settings);
-    result.report = detail::copy_report(resources.report, capture, capture.pbo_blocks != 0);
+    result.report =
+        detail::copy_report(resources.report, capture, months, capture.pbo_blocks != 0);
     cleanup.finish();
     return result;
 }

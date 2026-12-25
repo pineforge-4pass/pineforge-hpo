@@ -126,10 +126,11 @@ The native executor creates a validation handle on the main thread before
 starting workers or a batch (one extra create and free per study, only with the
 variable present). The engine would otherwise attach the arena lazily, from the
 first report on whichever worker thread gets there first, and the first attach is
-not thread-safe. With the arena variable present it installs the
-all-zero version-1 bounded-memory tables descriptor, then calls
-`strategy_require_report_scratch_arena_v1`. No trial settings or execution are
-applied to this validation handle. A failure propagates with its engine code
+not thread-safe. With the arena variable present, the ABI 10 adapter calls
+`strategy_set_scratch_tables_v1` to install the all-zero version-1 bounded-memory
+tables descriptor, then calls `strategy_require_report_scratch_arena_v1`.
+No trial settings or execution are applied to this validation handle.
+A failure propagates with its engine code
 and arguments, exits 1, and publishes no result file.
 
 Every fresh trial handle, including prefix trials and selected-window
@@ -151,8 +152,8 @@ preflight makes the first attachment before worker threads exist. Per-handle
 admission reuses that attachment and only reads the singleton: no production
 engine code detaches the arena, so that read cannot race a write. HPO keeps no
 attachment flag of its own.
-When `PF_SCRATCH_ARENA_FD` is absent, HPO creates no extra validation handle and
-calls neither new export, including when using older plugins without them.
+When `PF_SCRATCH_ARENA_FD` is absent, HPO creates no validation handle for the
+arena and calls neither new export, including when using older plugins without them.
 
 ## Sizing for the jailer
 
@@ -176,7 +177,9 @@ The engine's arena-bound design uses pre-start strategy/data facts and explicitl
 distinguishes a certified finite bound from an unknown or unbounded term. HPO
 does not supply those facts or a new universal bytes-per-trial formula. The
 jailer owns the memory entitlement and arena size for the admitted strategy,
-input and worker concurrency.
+input and worker concurrency. Without the arena variable, runs that could need
+more memory than is free share it; with the variable HPO leaves that to the
+jailer. `PINEFORGE_MEMORY_LIMIT_BYTES` limits the stores of each run here too.
 
 ## Refusals
 
@@ -185,11 +188,11 @@ input and worker concurrency.
 | `report_sink_failed` | `reason: arena_backing` for invalid/missing arena configuration or unsuitable backing. Native startup refuses before execution. |
 | `strategy_library_incompatible` | `reason: setter_missing` for an absent tables setter, or `reason: symbol_missing` for absent arena admission. Startup refuses before execution. |
 | `scratch_capacity_exceeded` | The engine's `resource` identifies an exhausted bounded table. It remains an engine-error trial and cannot rank. |
-| `report_sink_failed` | `reason: arena_exhausted` with the engine's capacity diagnostics when the shared arena or a store's arena allowance is exhausted during a trial. It remains an engine-error trial and cannot rank. |
+| `report_sink_failed` | `reason: arena_exhausted` with the engine's capacity diagnostics when the shared arena or a store's arena allowance is exhausted during a trial. With more than one worker the trial runs once more while no other trial runs, with the whole arena. If it ends again it remains an engine-error trial and cannot rank. The result then counts and names it in `trials_out_of_room` and `out_of_room_trial_ids`, and the study exits 3. |
 
-Engine codes and argument JSON are preserved. Per-trial failures keep the
-existing study exit/publication policy; they do not become startup refusals or
-trigger disk fallback.
+Engine codes and argument JSON are preserved. Other per-trial failures keep the
+existing study exit policy, and every result is published. They do not become startup
+refusals or trigger disk fallback.
 
 ## HPO scratch that is not covered
 

@@ -141,14 +141,18 @@ int main(int argc, char** argv) {
                 parent.warm_start(source);
                 const auto state = parent.sampler_state();
                 const auto begin = Clock::now();
-                if (!sampler.warm_start(source, 8, state))
+                if (!sampler.warm_start(source, state))
                     throw std::runtime_error("checkpoint not restored");
                 import_seconds = std::chrono::duration<double>(Clock::now() - begin).count();
 #else
                 throw std::runtime_error("baseline has no checkpoint API");
 #endif
             } else {
+#if defined(PFH_NOREPLAY_BASELINE)
                 sampler.warm_start(source, mode == "legacy" ? 8 : 0);
+#else
+                sampler.warm_start(source);
+#endif
                 import_seconds = std::chrono::duration<double>(Clock::now() - started).count();
             }
         }

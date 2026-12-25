@@ -214,6 +214,44 @@ Raw second_plan() {
     return result;
 }
 
+pfh::PlanRequest cut_start_request() {
+    auto result = request();
+    result.start_ms = minute(31);
+    return result;
+}
+
+Raw cut_start_plan() {
+    // F=10, T=31, E=45. T lies inside the bar 30-34, which is then the last pre-roll bar.
+    // Script bars: 10,15,20,25,30 before T and 35,40 after it: seven. N=2 keeps 25,30.
+    // Trim 15 rows; feed 20. A row counts by its own time: 25..30 pre-roll, 31..44 window.
+    Raw result{};
+    result.struct_size = 248;
+    result.version = 1;
+    result.bound = -1;
+    result.supplied_input_bars = 35;
+    result.supplied_script_bars = 7;
+    result.available_script_bars = 5;
+    result.used_script_bars = 2;
+    result.trimmed_script_bars = 3;
+    result.trim_index = 15;
+    result.fed_input_bars = 20;
+    result.fed_script_bars = 4;
+    result.preroll_input_bars = 6;
+    result.window_input_bars = 14;
+    result.window_script_bars = 2;
+    result.trim_start_ms = minute(25);
+    result.preroll_first_bar_ms = minute(25);
+    result.preroll_last_bar_ms = minute(30);
+    result.supplied_first_data_ms = minute(10);
+    result.supplied_last_data_ms = minute(44);
+    result.fed_first_data_ms = minute(25);
+    result.fed_last_data_ms = minute(44);
+    result.window_first_data_ms = minute(31);
+    result.window_last_data_ms = minute(44);
+    result.present_mask = 255;
+    return result;
+}
+
 void compare_raw(const Raw& actual, const Raw& expected) {
     // Field-by-field comparison: neither padding nor a subset can hide a changed result.
 #define PFH_EXPECT_FIELD(field) \
@@ -314,6 +352,18 @@ void invalid_plan(const char* name, const char* diagnostic, Mutation mutation) {
     });
 }
 
+template <typename Mutation>
+void invalid_cut_start_plan(const char* name, const char* diagnostic, Mutation mutation) {
+    row(name, [&] {
+        auto raw = cut_start_plan();
+        mutation(raw);
+        const auto owner = std::make_shared<const pfh::Dataset>(bars());
+        const pfh::DatasetView bounded(owner, 10, 35);
+        expect_invariant(diagnostic,
+                         [&] { Access::validate({raw}, bounded, cut_start_request()); });
+    });
+}
+
 void unit_rows() {
     row("unit-hand-built-valid-plan", [] {
         // Proves the seam accepts a valid independently built plan; false pass: always throw.
@@ -321,6 +371,25 @@ void unit_rows() {
         const pfh::DatasetView bounded(owner, 10, 35);
         Access::validate({first_plan()}, bounded, request());
         Access::check_status({first_plan()}, request());
+    });
+    row("unit-hand-built-cut-start-plan", [] {
+        // The pre-roll ends inside the script bar that T cuts; false pass: demand that it ends
+        // at a script bar's opening.
+        const auto owner = std::make_shared<const pfh::Dataset>(bars());
+        const pfh::DatasetView bounded(owner, 10, 35);
+        Access::validate({cut_start_plan()}, bounded, cut_start_request());
+    });
+    invalid_cut_start_plan("unit-cut-start-window-loses-a-row",
+                           "window_first_data_ms differs from the first", [](Raw& raw) {
+        // Thirteen window rows begin at 32, but the window's first timestamp is that of row 31.
+        raw.fed_input_bars = 19;
+        raw.window_input_bars = 13;
+    });
+    invalid_cut_start_plan("unit-cut-start-preroll-past-T",
+                           "preroll_input_bars includes rows at or after T", [](Raw& raw) {
+        // Seven rows from 25 on end at 31, which is T itself.
+        raw.window_input_bars = 13;
+        raw.preroll_input_bars = 7;
     });
     // Each equality row preserves every other equality and timestamp rule. Removing its
     // named check must accept the mutation, not fail incidentally on another count.
@@ -331,9 +400,9 @@ void unit_rows() {
         raw.trim_index = 11;
         raw.fed_first_data_ms = minute(21);
     });
-    invalid_plan("unit-retained-tail", "fed_input_bars differs from supplied_input_bars",
+    invalid_plan("unit-retained-tail", "fed_input_bars exceeds supplied_input_bars",
                  [](Raw& raw, pfh::PlanRequest&) {
-        // Keep fed = pre + window; only the supplied/trim/fed equality breaks.
+        // Keep fed = pre + window; only the bound by supplied - trim breaks.
         raw.fed_input_bars = 26;
         raw.preroll_input_bars = 11;
     });
@@ -367,11 +436,33 @@ void unit_rows() {
         // A valid Boolean with the wrong meaning must fail even after Boolean admission.
         raw.shortfall = 1;
     });
-    invalid_plan("unit-window-row-count", "window_input_bars differs from the number",
+    invalid_plan("unit-window-row-count", "window_input_bars exceeds the number",
                  [](Raw& raw, pfh::PlanRequest&) {
         // Preserve fed = pre + window; only the independently searched window count breaks.
+        raw.window_input_bars = 16;
+        raw.preroll_input_bars = 9;
+    });
+    invalid_plan("unit-preroll-row-count", "preroll_input_bars includes rows at or after T",
+                 [](Raw& raw, pfh::PlanRequest&) {
+        // Preserve fed = pre + window; the pre-roll would take the window's first row.
         raw.window_input_bars = 14;
         raw.preroll_input_bars = 11;
+    });
+    invalid_plan("unit-trim-without-preroll", "trim_index differs from the first window row",
+                 [](Raw& raw, pfh::PlanRequest& wanted) {
+        // N=0 keeps no pre-roll, but this offset leaves one earlier row before the window.
+        wanted.preroll_bars = 0;
+        raw.used_script_bars = 0;
+        raw.trimmed_script_bars = 4;
+        raw.trim_index = 19;
+        raw.fed_input_bars = 15;
+        raw.fed_script_bars = 3;
+        raw.preroll_input_bars = 0;
+        raw.trim_start_ms = minute(30);
+        raw.preroll_first_bar_ms = 0;
+        raw.preroll_last_bar_ms = 0;
+        raw.fed_first_data_ms = minute(29);
+        raw.present_mask = 252;
     });
     invalid_plan("unit-trim-open", "trim_start_ms differs from the first kept",
                  [](Raw& raw, pfh::PlanRequest&) {
@@ -555,14 +646,18 @@ void lane3_equalities(const pfh::SelectedPlan& plan) {
     // Written independently of SelectedEvaluation's validator: these are consumer constraints,
     // not predictions learned from the planner. A wrong field mapping must fail this check too.
     const auto& counts = plan.expected;
-    require(counts.fed_input_bars == plan.retained.size(), "lane3: fed input != retained size");
+    require(counts.fed_input_bars == plan.retained.size(), "a retained row is not counted");
+    if (counts.window_input_bars != 0)
+        require(plan.retained.data()[counts.preroll_input_bars].timestamp ==
+                    plan.plan.raw.window_first_data_ms,
+                "the window does not start behind the pre-roll");
     require(counts.preroll_input_bars <= counts.fed_input_bars, "lane3: oversized pre input");
     require(counts.window_input_bars == counts.fed_input_bars - counts.preroll_input_bars,
             "lane3: input partition differs");
     require(counts.preroll_script_bars <= counts.fed_script_bars, "lane3: oversized pre script");
     require(counts.window_script_bars == counts.fed_script_bars - counts.preroll_script_bars,
             "lane3: script partition differs");
-    require(counts.fed_script_bars <= plan.retained.size(), "lane3: more groups than input rows");
+    require(counts.fed_script_bars <= counts.fed_input_bars, "more groups than fed input rows");
 }
 
 void real_rows(const pfh::WindowPlanHelper& helper) {
@@ -781,6 +876,67 @@ void real_rows(const pfh::WindowPlanHelper& helper) {
                     plan.retained.data() == epoch_owner->data() && plan.retained.size() == 20,
                 "zero-valued first timestamp changed the retained range");
     });
+    row("real-start-inside-a-bar", [&] {
+        // Engine 2.0.0 accepts T=31 inside the bar 30-34; up to 1.16.0 this was a refusal. That
+        // bar is the last pre-roll bar, so all twenty rows from 25 on are handed over and counted.
+        // False pass: leave the cut bar out and count the rows 31..34 nowhere.
+        plans.push_back(pfh::plan_selected_window(helper, tape, cut_start_request()));
+        const auto& plan = plans.back();
+        compare_raw(plan.plan.raw, cut_start_plan());
+        compare_counts(plan.expected, {20, 4, 6, 2, 14, 2});
+        require(plan.supplied_first_index == 10 && plan.retained.begin == 25 &&
+                    plan.retained.size() == 20 && plan.retained.data() == tape.data() + 25,
+                "the cut bar changed the retained tail");
+    });
+    row("real-start-inside-a-bar-without-preroll", [&] {
+        // N=0: no pre-roll bar is kept, so the tail starts behind the cut bar and rows 31..34 are
+        // trimmed although they lie after T. False pass: start at the first row at or after T.
+        auto wanted = cut_start_request();
+        wanted.preroll_bars = 0;
+        auto expected = cut_start_plan();
+        expected.used_script_bars = 0;
+        expected.trimmed_script_bars = 5;
+        expected.trim_index = 25;
+        expected.fed_input_bars = 10;
+        expected.fed_script_bars = 2;
+        expected.preroll_input_bars = 0;
+        expected.window_input_bars = 10;
+        expected.trim_start_ms = minute(31);
+        expected.preroll_first_bar_ms = 0;
+        expected.preroll_last_bar_ms = 0;
+        expected.fed_first_data_ms = minute(35);
+        expected.window_first_data_ms = minute(35);
+        expected.present_mask = 252;  // Only the six input-data endpoint bits.
+        plans.push_back(pfh::plan_selected_window(helper, tape, wanted));
+        const auto& plan = plans.back();
+        compare_raw(plan.plan.raw, expected);
+        compare_counts(plan.expected, {10, 2, 0, 0, 10, 2});
+        require(plan.retained.data() == tape.data() + 35 && plan.retained.size() == 10,
+                "zero pre-roll kept rows of the cut bar");
+    });
+    row("real-start-inside-the-last-bar", [&] {
+        // Rows 10..33 end inside the bar that T=31 cuts. It is the last pre-roll bar and no later
+        // row seals it, so it is completed once at T. Rows 31..33 are window rows and there is no
+        // window bar. False pass: report no window rows because there is no window bar.
+        auto expected = cut_start_plan();
+        expected.supplied_input_bars = 24;
+        expected.supplied_script_bars = 5;
+        expected.fed_input_bars = 9;
+        expected.fed_script_bars = 2;
+        expected.window_input_bars = 3;
+        expected.window_script_bars = 0;
+        expected.supplied_last_data_ms = minute(33);
+        expected.fed_last_data_ms = minute(33);
+        expected.window_last_data_ms = minute(33);
+        expected.complete_pending_preroll_at_horizon = 1;
+        plans.push_back(pfh::plan_selected_window(helper, pfh::DatasetView(owner, 10, 24),
+                                                  cut_start_request()));
+        const auto& plan = plans.back();
+        compare_raw(plan.plan.raw, expected);
+        compare_counts(plan.expected, {9, 2, 6, 2, 3, 0});
+        require(plan.retained.data() == tape.data() + 25 && plan.retained.size() == 9,
+                "an empty window changed the retained tail");
+    });
     row("real-owner-lifetime", [&] {
         // Proves the result alone keeps its owner alive; false pass: return a borrowed pointer.
         std::weak_ptr<const pfh::Dataset> weak;
@@ -802,41 +958,56 @@ void real_rows(const pfh::WindowPlanHelper& helper) {
         // Proves all golden/empty/shortfall plans meet independent consumer equalities.
         // False pass: counts agree with a hand vector but disagree with retained size or
         // a planning call edits OHLCV to make grouping work.
-        require(plans.size() == 11, "a golden planning row was omitted");
+        require(plans.size() == 14, "a golden planning row was omitted");
         for (const auto& plan : plans)
             lane3_equalities(plan);
         require(std::memcmp(tape.data(), before.data(), before.size() * sizeof(pf_bar_t)) == 0,
                 "planning modified the shared OHLCV tape");
     });
-    row("real-boundary-T-unaligned", [&] {
-        // T=31 lies between opens 30 and 35; false pass: snap T or omit its offending value.
-        auto wanted = request();
-        wanted.start_ms = minute(31);
-        expect_refusal("boundary_unaligned", "start_ms",
-                       {"value_ms=" + std::to_string(minute(31)), "bound=0 (T)",
-                        "previous_boundary_ms=" + std::to_string(minute(30)),
-                        "next_boundary_ms=" + std::to_string(minute(35))},
-                       [&] { (void)pfh::plan_selected_window(helper, tape, wanted); });
-    });
     row("real-boundary-E-unaligned", [&] {
-        // E=44 lies between opens 40 and 45; false pass: truncate/snap E to admit the request.
+        // E=44 lies between opens 40 and 45. The planner takes it and names both openings. The
+        // cut ends before E, so the bar from 40 holds four rows, is not sealed and is not run.
+        // False pass: truncate or snap E to an opening.
         auto wanted = request();
         wanted.end_ms = minute(44);
-        expect_refusal("boundary_unaligned", "end_ms",
-                       {"value_ms=" + std::to_string(minute(44)), "bound=1 (E)",
-                        "previous_boundary_ms=" + std::to_string(minute(40)),
-                        "next_boundary_ms=" + std::to_string(minute(45))},
-                       [&] { (void)pfh::plan_selected_window(helper, tape, wanted); });
+        const auto plan = pfh::plan_selected_window(helper, tape, wanted);
+        auto expected = first_plan();
+        expected.bound = 1;
+        expected.value_ms = minute(44);
+        expected.previous_boundary_ms = minute(40);
+        expected.next_boundary_ms = minute(45);
+        expected.supplied_input_bars = 34;
+        expected.supplied_script_bars = 6;
+        expected.fed_input_bars = 24;
+        expected.fed_script_bars = 4;
+        expected.window_input_bars = 14;
+        expected.window_script_bars = 2;
+        expected.supplied_last_data_ms = minute(43);
+        expected.fed_last_data_ms = minute(43);
+        expected.window_last_data_ms = minute(43);
+        compare_raw(plan.plan.raw, expected);
+        compare_counts(plan.expected, {24, 4, 10, 2, 14, 2});
+        require(plan.retained.begin == 20 && plan.retained.size() == 24, "the cut passed E");
+        lane3_equalities(plan);
     });
     row("real-boundary-F-unaligned", [&] {
-        // F=11 lies between opens 10 and 15; false pass: snap F to the first supplied group.
+        // F=11 lies between opens 10 and 15. The planner takes it and names both openings. The
+        // bar from 10 has four rows from F on and still counts as one before T. False pass: snap F.
         auto wanted = request();
         wanted.fed_start_ms = minute(11);
-        expect_refusal("boundary_unaligned", "fed_start_ms",
-                       {"value_ms=" + std::to_string(minute(11)), "bound=2 (F)",
-                        "previous_boundary_ms=" + std::to_string(minute(10)),
-                        "next_boundary_ms=" + std::to_string(minute(15))},
-                       [&] { (void)pfh::plan_selected_window(helper, tape, wanted); });
+        const auto plan = pfh::plan_selected_window(helper, tape, wanted);
+        auto expected = first_plan();
+        expected.bound = 2;
+        expected.value_ms = minute(11);
+        expected.previous_boundary_ms = minute(10);
+        expected.next_boundary_ms = minute(15);
+        expected.supplied_input_bars = 34;
+        expected.trim_index = 9;
+        expected.supplied_first_data_ms = minute(11);
+        compare_raw(plan.plan.raw, expected);
+        compare_counts(plan.expected, {25, 5, 10, 2, 15, 3});
+        require(plan.retained.begin == 20 && plan.retained.size() == 25, "the pre-roll moved");
+        lane3_equalities(plan);
     });
     row("real-request-end-before-start", [&] {
         // E=29 < T=30 is rejected at request admission. False pass: adjust E or classify it

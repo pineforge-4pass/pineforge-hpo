@@ -2190,7 +2190,7 @@ void TpeSampler::abandon(std::uint64_t candidate_id) {
 }
 
 bool TpeSampler::warm_start(const std::vector<WarmStartObservation>& observations,
-                            std::uint64_t replay_batch_size, const std::string& sampler_state) {
+                            const std::string& sampler_state) {
     class VectorSource final : public WarmStartSource {
     public:
         VectorSource(const SearchSpace& space, std::vector<WarmStartObservation> values)
@@ -2218,12 +2218,11 @@ bool TpeSampler::warm_start(const std::vector<WarmStartObservation>& observation
         std::vector<WarmStartObservation> values_;
         std::vector<std::string> names_;
     };
-    return warm_start(std::make_shared<VectorSource>(space_, observations), replay_batch_size,
-                      sampler_state);
+    return warm_start(std::make_shared<VectorSource>(space_, observations), sampler_state);
 }
 
 bool TpeSampler::warm_start(std::shared_ptr<const WarmStartSource> source,
-                           std::uint64_t replay_batch_size, const std::string& sampler_state) {
+                            const std::string& sampler_state) {
     std::unique_ptr<Impl> previous;
     std::lock_guard<std::mutex> lock(impl_->mutex_);
     if (impl_->generated_ != 0 || impl_->completed_ != 0 || impl_->next_id_ != 0 ||
@@ -2252,7 +2251,6 @@ bool TpeSampler::warm_start(std::shared_ptr<const WarmStartSource> source,
     const auto policy = candidate_policy_ == CandidatePolicy::Exhaustive
         ? CandidatePolicy::WithoutReplacement : candidate_policy_;
     TpeSampler restored(space_, seed_, direction_, 0, config_, policy);
-    (void)replay_batch_size;
     restored.impl_ = std::make_unique<Impl>(space_, continuation_seed(seed_, source->size()),
                                            impl_->finite_cardinality_);
     restored.impl_->source_ = source;

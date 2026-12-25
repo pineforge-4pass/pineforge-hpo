@@ -132,16 +132,75 @@ class WarmBinaryTests(unittest.TestCase):
 
     def test_empty_symbol_feeds_preserve_header_bytes(self):
         plain = encode_warm_block(self.study, self.trials)
-        empty = replace(self.study, symbol_feeds={"symbols": {}})
-        self.assertEqual(encode_warm_block(empty, self.trials), plain)
         empty_record = {
             "canonicalization": "pf-symbol-feed-barc-close-le-v1",
             "symbols": {},
         }
-        self.assertEqual(
-            encode_warm_block(empty, self.trials, symbol_feeds_record=empty_record),
-            plain,
+        for index in ({"symbols": {}}, {"symbols": {}, "own_feeds": {}}):
+            with self.subTest(index=index):
+                empty = replace(self.study, symbol_feeds=index)
+                self.assertEqual(encode_warm_block(empty, self.trials), plain)
+                self.assertEqual(
+                    encode_warm_block(
+                        empty, self.trials, symbol_feeds_record=empty_record
+                    ),
+                    plain,
+                )
+
+    def test_own_feeds_alone_are_named_in_the_header(self):
+        record = {
+            "canonicalization": "pf-symbol-feed-barc-close-le-v1",
+            "own_feeds": {
+                "1D": {
+                    "bars": 1,
+                    "first_ts": 1699920000000,
+                    "last_ts": 1699920000000,
+                    "source_values_sha256": "a" * 64,
+                }
+            },
+            "symbols": {},
+        }
+        study = replace(
+            self.study,
+            symbol_feeds={"symbols": {}, "own_feeds": {"1D": "daily.csv"}},
         )
+        encoded_record = json.dumps(
+            record, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode()
+        block = encode_warm_block(study, self.trials, symbol_feeds_record=record)
+        header = HEADER.unpack_from(block)
+        self.assertEqual(header[2], 1)
+        self.assertEqual(block[104 : header[3]], encoded_record)
+        with self.assertRaisesRegex(WarmStartError, "record is required"):
+            encode_warm_block(study, self.trials)
+
+    def test_finer_bars_alone_are_named_in_the_header(self):
+        record = {
+            "aux_security_feed": {
+                "bars": 1,
+                "first_ts": 1699920000000,
+                "input_tf": "1",
+                "last_ts": 1699920000000,
+                "source_values_sha256": "a" * 64,
+            },
+            "canonicalization": "pf-symbol-feed-barc-close-le-v1",
+            "symbols": {},
+        }
+        finer = replace(
+            self.study.datasets[0],
+            aux_security_feed=Path("finer.csv"),
+            aux_security_input_tf="1",
+        )
+        study = replace(self.study, datasets=(finer,))
+        encoded_record = json.dumps(
+            record, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode()
+        block = encode_warm_block(study, self.trials, symbol_feeds_record=record)
+        header = HEADER.unpack_from(block)
+        self.assertEqual(header[2], 1)
+        self.assertEqual(block[104 : header[3]], encoded_record)
+        with self.assertRaisesRegex(WarmStartError, "record is required"):
+            encode_warm_block(study, self.trials)
 
     def test_other_checkpoint_versions_and_corruption(self):
         payload = "future opaque checkpoint\n"

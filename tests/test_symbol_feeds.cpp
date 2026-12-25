@@ -247,6 +247,21 @@ int main(int argc, char** argv) {
                  R"({"symbols":{"E":{"feeds":[]}}})",
                  R"({"symbols":{"E":{"feed":{}}}})",
                  R"({"symbols":{"E\u0000":{"feeds":{}}}})",
+                 R"({"symbols":{"E":{"syminfo":{"pointvalue":0}}}})",
+                 R"({"symbols":{"E":{"syminfo":{"pointvalue":"2"}}}})",
+                 R"({"symbols":{"E":{"syminfo":{"country":["TW"]}}}})",
+                 R"({"symbols":{"E":{"syminfo":{"session_holidays":20291225}}}})",
+                 R"({"symbols":{"E":{"syminfo":{"session_holidays":[20291225.5]}}}})",
+                 R"({"symbols":{"E":{"syminfo":{"session_holidays":[1225]}}}})",
+                 R"({"symbols":{"E":{"syminfo":{"session_corrections":[[20291224]]}}}})",
+                 R"({"symbols":{"E":{"syminfo":{"session_corrections":[[20291224,845]]}}}})",
+                 R"({"symbols":{"E":{"syminfo":{"session_corrections":[["1224","0845-1200"]]}}}})",
+                 R"({"symbols":{},"own_feeds":[]})",
+                 R"({"symbols":{},"own_feeds":{"4h":"missing.csv"}})",
+                 R"({"symbols":{},"own_feeds":{"D":"missing.csv","1D":"missing.csv"}})",
+                 R"({"symbols":{},"own_feeds":{"1D":"missing.csv"}})",
+                 R"({"symbols":{},"own_feeds":{"1D":5}})",
+                 R"({"own_feeds":{}})",
                  R"({"symbols":[]})"}) {
             refused = false;
             try {
@@ -270,8 +285,96 @@ int main(int argc, char** argv) {
             refused = true;
         }
         require(refused, "mandatory numeric cells accepted control separators");
-        require(detail::load_symbol_feeds(detail::parse_json(R"({"symbols":{}})"), directory)
-                    .empty(), "empty index is not a no-op");
+        for (const auto* nothing : {R"({"symbols":{}})", R"({"symbols":{},"own_feeds":{}})"})
+            require(detail::load_symbol_feeds(detail::parse_json(nothing), directory).empty(),
+                    std::string("empty index is not a no-op: ") + nothing);
+
+        // Every member that the engine's report installs for a requested symbol, in the report's
+        // order whatever the file's order is, and the chart's own bars last, without a symbol.
+        const auto text = [](const pfh::SymbolFact& fact) {
+            return fact.field + '=' +
+                   (std::holds_alternative<double>(fact.value)
+                        ? detail::dump_json(detail::scalar_json(std::get<double>(fact.value)))
+                        : std::get<std::string>(fact.value));
+        };
+        const auto everything = detail::parse_json(R"({
+            "own_feeds": {"D": "empty.csv", "240": "empty.csv"},
+            "symbols": {"E": {"syminfo": {
+                "session_holidays": [20291225, 20300101],
+                "session_corrections": [[20291224, "0845-1200"], [20291231, ""]],
+                "pointvalue": 2.5, "mintick": 0.25, "pro_name": "TEST:E1!",
+                "extended_hours": "0845-1345,1500-0500", "regular_hours": "0845-1345",
+                "trading_hours": "regular", "currency": "TWD", "session": "0845-1345",
+                "country": "TW", "timezone": "Asia/Taipei", "type": "futures",
+                "tickerid": "TEST:E", "unrelated": 1, "flag": true, "nothing": null,
+                "blank": "", "rows": [1],
+                "syminfo_metadata": {"employees": 1500, "pointvalue": 9, "sector": "Energy"}},
+                "feeds": {"1": "empty.csv"}}}})");
+        const auto complete = detail::load_symbol_feeds(everything, directory);
+        require(complete.size() == 2 && complete[0].symbol == "E" && complete[1].symbol.empty() &&
+                    complete[1].facts.empty() && complete[1].feeds.size() == 2 &&
+                    complete[1].feeds[0].timeframe == "1D" && complete[1].feeds[1].timeframe == "240",
+                "the chart's own feeds did not follow the requested symbols");
+        // The fields with a rule, the days, then every other text and number of the record and of
+        // its syminfo_metadata table. A document built without the file's order has map order.
+        const std::vector<std::string> expected_facts = {
+            "canonical=TEST:E", "type=futures", "timezone=Asia/Taipei", "country=TW",
+            "session=0845-1345", "currency=TWD", "regular_hours=0845-1345",
+            "extended_hours=0845-1345,1500-0500", "pro_name=TEST:E1!", "mintick=0.25",
+            "pointvalue=2.5", "session_corrections=20291224=0845-1200",
+            "session_corrections=20291231=", "session_holidays=20291225",
+            "session_holidays=20300101", "trading_hours=regular", "unrelated=1.0",
+            "employees=1500.0", "sector=Energy"};
+        std::vector<std::string> loaded_facts;
+        for (const auto& fact : complete[0].facts)
+            loaded_facts.push_back(text(fact));
+        require(loaded_facts == expected_facts, "a requested symbol's facts differ");
+        const auto complete_record = detail::symbol_feeds_record(complete);
+        const auto& recorded = detail::field(
+            detail::field(detail::field(complete_record, "symbols"), "E"), "facts");
+        require(detail::field(complete_record, "symbols").members.size() == 1 &&
+                    detail::dump_json(detail::field(recorded, "session_corrections")) ==
+                        R"(["20291224=0845-1200","20291231="])" &&
+                    detail::dump_json(detail::field(recorded, "session_holidays")) ==
+                        R"(["20291225","20300101"])" &&
+                    detail::field(recorded, "pointvalue").real() == 2.5,
+                "the record does not hold every day and number of a requested symbol");
+        require(detail::field(complete_record, "own_feeds").members.size() == 2 &&
+                    detail::field(detail::field(complete_record, "own_feeds"), "1D").find("bars"),
+                "the record does not hold the chart's own feeds");
+        const auto complete_identity = detail::symbol_feeds_identity(&complete_record);
+        auto without_own = everything;
+        without_own.members.erase("own_feeds");
+        const auto without_own_record =
+            detail::symbol_feeds_record(detail::load_symbol_feeds(without_own, directory));
+        require(without_own_record.find("own_feeds") == nullptr &&
+                    detail::symbol_feeds_identity(&without_own_record) != complete_identity,
+                "the chart's own feeds are not part of the identity");
+        require_index_limit_refusal(
+            [&] {
+                auto document = make_feed_index(expected_max_feeds);
+                document.members.emplace("own_feeds", detail::parse_json(R"({"1D":"empty.csv"})"));
+                return document;
+            }(),
+            "--symbol-feeds: more than 256 feeds (own_feeds)",
+            "the chart's own feeds were not counted among the feeds");
+        // Session hours may list many early closes; other text keeps the short limit.
+        const auto long_text = [&](const std::string& name, std::size_t length) {
+            auto document = detail::parse_json(R"({"symbols":{"E":{"syminfo":{}}}})");
+            document.members["symbols"].members["E"].members["syminfo"].members[name] =
+                detail::Json::string(std::string(length, '1'));
+            try {
+                detail::load_symbol_feeds(document, directory);
+                return true;
+            } catch (const std::invalid_argument&) {
+                return false;
+            }
+        };
+        require(long_text("regular_hours", 65536) && long_text("extended_hours", 65536) &&
+                    long_text("session", 65536) && !long_text("session", 65537) &&
+                    !long_text("regular_hours", 65537) && long_text("country", 256) &&
+                    !long_text("country", 257),
+                "the length limits of a requested symbol's text differ");
         const auto tiny = detail::load_symbol_feeds(detail::parse_json(
             R"({"symbols":{"E":{"syminfo":{"mintick":5e-324}}}})"), directory);
         require(std::get<double>(tiny.front().facts.front().value) ==

@@ -163,6 +163,80 @@ def wall_timeout_contract(native: Path, plugin: Path, csv: Path, directory: Path
                 f"invalid wall grace was not rejected: {invalid}")
 
 
+# Every member of a market that the engine's own report hands to a strategy: a value, and what the
+# fake then sees. A member the report learns must be added here, and to the optimizer: a trial and
+# the report of its settings trade the same market.
+SYMBOL_MEMBERS = {
+    "qty_step": (0.5, "qty_step "),
+    "mincontract": (0.5, "mincontract "),
+    "series_origin_ms": (1700000000000, "series_origin_ms "),
+    "country": ("TW", "country=TW "),
+    "session_kind": ("extended", "session_kind=extended "),
+    "regular_hours": ("0845-1345:23456", "regular_hours=0845-1345:23456 "),
+    "extended_hours": ("0845-1345:23456", "extended_hours=0845-1345:23456 "),
+    "tickerid": ("TEST:DEMO", "tickerid=TEST:DEMO "),
+    "pro_name": ("TEST:DEMO1!", "pro_name=TEST:DEMO1! "),
+    "_pineforge_runner_syminfo": ({"type": "futures", "strings": {"currency": "TWD"}},
+                                  "type=futures currency=TWD "),
+    "syminfo_metadata": ({"employees": 7}, "employees "),
+    "mintick": (0.25, "mintick "),
+    "pointvalue": (2, "pointvalue "),
+    "timezone": ("UTC", "timezone "),
+    "session": ("24x7", "session "),
+    "session_corrections": ([[20291224, "0845-1200"]], "correction 20291224 0845-1200 "),
+    "session_holidays": ([20291225], "holiday 20291225 "),
+    "variable_tick_size": ("0.25 10 0.5", "tick_table 0.25 10 0.5"),
+    "currency_rates": ([{"from": "EUR", "to": "JPY", "times": [1700000000000, 1700086400000],
+                         "rates": [160.25, 161]}, {"from": "GBP", "to": "USD", "times": [],
+                                                   "rates": []}],
+                       "rates EUR JPY 1700000000000=160.25 1700086400000=161 rates GBP USD "),
+    # Every other text and number is a field of the market, handed over under its name.
+    "description": ("ACME Corp", "description=ACME Corp "),
+    "trading_hours": ("regular", "trading_hours=regular "),
+    "employees": (1500, "employees "),
+}
+
+# Facts of a record that set nothing, with the price step beside them.
+NOTHING_MORE = {"mintick": 0.25, "flag": True, "gone": None, "empty": "", "list": [1],
+                "object": {"a": 1}, "name\u0000": "x", "text": "a\u0000b"}
+
+# What is no list of rates, by the report's reading of it. A value that the file leaves out, null
+# or an empty list hands nothing over.
+NOT_CURRENCY_RATES = (
+    "{}", '"EURJPY"', "true", "[[]]", '[{"from": "EUR", "to": "JPY"}]',
+    '[{"from": 1, "to": "JPY", "times": [], "rates": []}]',
+    '[{"from": "EUR", "to": "JPY", "times": [1], "rates": []}]',
+    '[{"from": "EUR", "to": "JPY", "times": [1.0], "rates": [1]}]',
+    '[{"from": "EUR", "to": "JPY", "times": [true], "rates": [1]}]',
+    '[{"from": "EUR", "to": "JPY", "times": [9223372036854775808], "rates": [1]}]',
+    '[{"from": "EUR", "to": "JPY", "times": [1], "rates": ["1"]}]',
+    '[{"from": "EUR", "to": "JPY", "times": [1], "rates": [true]}]',
+    '[{"from": "EUR", "to": "JPY", "times": [1], "rates": [1e999]}]',
+    '[{"from": "E\\u0000R", "to": "JPY", "times": [], "rates": []}]')
+
+
+def report_symbol_members(source: str) -> set[str]:
+    """The members that the report's runner reads from a syminfo object, by its own source."""
+    functions = {node.name: node for node in ast.parse(source).body
+                 if isinstance(node, ast.FunctionDef)}
+    found = []
+    for name in ("apply_syminfo", "_session_rows"):
+        for node in ast.walk(functions[name]):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "get" and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == "si"):
+                found.append(node.args[0])
+            elif (isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name)
+                    and node.value.id == "si"):
+                found.append(node.slice)
+            elif isinstance(node, ast.For) and isinstance(node.iter, ast.Tuple):
+                # for key in ("a", "b") and for key, setter in (("a", ...), ("b", ...))
+                found.extend(row.elts[0] if isinstance(row, ast.Tuple) else row
+                             for row in node.iter.elts)
+    return {node.value for node in found
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)}
+
+
 def main() -> int:
     native, plugin = (Path(value).resolve() for value in sys.argv[1:3])
     case = sys.argv[3]
@@ -176,33 +250,57 @@ def main() -> int:
         if case == "syminfo":
             engine = Path(os.environ.get("PINEFORGE_ENGINE_ROOT",
                                          root / "external/pineforge-engine"))
-            harness = ast.parse((engine / "docker/run_json.py").read_text())
-            function = next(node for node in harness.body if isinstance(node, ast.FunctionDef)
-                            and node.name == "apply_syminfo")
-            setters = []
-            for node in ast.walk(function):
-                name = (node.attr if isinstance(node, ast.Attribute) else
-                        node.value if isinstance(node, ast.Constant) else None)
-                if (isinstance(name, str) and name.startswith("strategy_set_syminfo_")
-                        and name != "strategy_set_syminfo_metadata"):
-                    setters.append(name)
-            # ast.walk is breadth-first: these are the setter mentions in walk order, not call order.
-            require(setters == ["strategy_set_syminfo_mintick", "strategy_set_syminfo_pointvalue",
-                                "strategy_set_syminfo_timezone", "strategy_set_syminfo_session",
-                                "strategy_set_syminfo_type", "strategy_set_syminfo_tick_table",
-                                "strategy_set_syminfo_type", "strategy_set_syminfo_string",
-                                "strategy_set_syminfo_string", "strategy_set_syminfo_type",
-                                "strategy_set_syminfo_string"],
-                    "pinned harness changed its syminfo setter mentions")
+            members = report_symbol_members((engine / "docker/run_json.py").read_text())
+            require(len(members) >= 16, f"the report's syminfo reader was not understood: {members}")
+            require(members <= SYMBOL_MEMBERS.keys(),
+                    "the report applies syminfo members that the optimizer does not: "
+                    f"{sorted(members - SYMBOL_MEMBERS.keys())}")
+            symbol_file = directory / "syminfo.json"
+            for member, (value, calls) in SYMBOL_MEMBERS.items():
+                symbol_file.write_text(json.dumps({member: value}))
+                completed = invoke(native, plugin, csv, "--syminfo", str(symbol_file),
+                                   "--fixed-input", "ExpectedSymbolCalls", calls)
+                require(completed.returncode == 0,
+                        f"syminfo.{member} was not handed over as {calls!r}: "
+                        f"{completed.stdout} {completed.stderr}")
+            for value in NOT_CURRENCY_RATES:
+                symbol_file.write_text('{"currency_rates": %s}' % value)
+                completed = invoke(native, plugin, csv, "--syminfo", str(symbol_file))
+                require(completed.returncode == 1 and
+                        json.loads(completed.stdout)["failure"]["code"] ==
+                        "hpo_study_spec_invalid" and
+                        "syminfo.currency_rates " in completed.stderr,
+                        f"invalid currency rates were not rejected visibly: {value}: "
+                        f"{completed.stdout} {completed.stderr}")
+            for value in ("null", "[]"):
+                symbol_file.write_text('{"mintick": 0.25, "currency_rates": %s}' % value)
+                completed = invoke(native, plugin, csv, "--syminfo", str(symbol_file),
+                                   "--fixed-input", "ExpectedSymbolCalls", "mintick ")
+                require(completed.returncode == 0,
+                        f"currency rates left out as {value} were handed over: "
+                        f"{completed.stdout} {completed.stderr}")
+            # What is neither a text nor a number that can be held is no field. A record's own
+            # field comes before the runner's member of the same name, which then wins.
+            huge = '{"mintick": 0.25, "big": 1e999, "huge": 1' + "0" * 400 + "}"
+            own_first = '{"type": "of-record", "_pineforge_runner_syminfo": {"type": "of-runner"}}'
+            for content, calls in ((json.dumps(NOTHING_MORE), "mintick "), (huge, "mintick "),
+                                   (own_first, "type=of-record type=of-runner ")):
+                symbol_file.write_text(content)
+                completed = invoke(native, plugin, csv, "--syminfo", str(symbol_file),
+                                   "--fixed-input", "ExpectedSymbolCalls", calls)
+                require(completed.returncode == 0,
+                        f"a record's other fields were not handed over as {calls!r}: {content}: "
+                        f"{completed.stdout} {completed.stderr}")
             baseline = json.loads(invoke(native, plugin, csv).stdout)["trials"][0]
-            # The fake adds 1000 * qty_step + 10 * mincontract when it sees the lot-grid metadata.
-            lots = (("absent", {}, 0.0), ("null", {"mincontract": None}, 0.0),
-                    ("grid", {"mincontract": 0.25}, 252.5))
+            # The fake adds 1000 * qty_step + 10 * mincontract. Each is handed over only when it is
+            # given: the engine itself takes the minimum as the step when no step was named.
+            lots = (("absent", {}, 0.0), ("null", {"qty_step": None, "mincontract": None}, 0.0),
+                    ("minimum", {"mincontract": 0.25}, 2.5), ("step", {"qty_step": 0.25}, 250.0),
+                    ("both", {"mincontract": 0.5, "qty_step": 0.125}, 130.0))
             for wrapped in (False, True):
                 for label, extra, bonus in lots:
                     syminfo = {"mintick": 0.00001, "pointvalue": 2, "timezone": "UTC",
                                "session": "24x7", "extra": [None, {"ignored": True}], **extra}
-                    symbol_file = directory / "syminfo.json"
                     symbol_file.write_text(json.dumps({"syminfo": syminfo} if wrapped else syminfo))
                     completed = invoke(native, plugin, csv, "--syminfo", str(symbol_file),
                                        "--strategy-override", "initial_capital", "100000")
@@ -210,32 +308,26 @@ def main() -> int:
                     trial = json.loads(completed.stdout)["trials"][0]
                     expected = baseline["net_profit"] + 32.001 + bonus
                     require(abs(trial["net_profit"] - expected) < 1e-9,
-                            f"symbol ABI values or order were not forwarded (mincontract {label})")
-            symbol_file.write_text('{"mincontract": 0.25}')
-            completed = invoke(native, plugin, csv, "--syminfo", str(symbol_file))
-            require(completed.returncode == 0, f"grid-only syminfo failed: {completed.stderr}")
-            require(abs(json.loads(completed.stdout)["trials"][0]["net_profit"]
-                        - baseline["net_profit"] - 252.5) < 1e-9,
-                    "mincontract alone did not reach the engine as qty_step and mincontract")
+                            f"symbol ABI values or order were not forwarded (lot sizes: {label})")
             for content in ('{"mintick": true}', '{"mintick": -1}', '{"timezone": 5}',
                             '{"session": "bad\\u0000value"}', '{"mintick": 1,}', '[]'):
                 symbol_file.write_text(content)
                 require(invoke(native, plugin, csv, "--syminfo", str(symbol_file)).returncode == 1,
                         f"invalid syminfo accepted: {content}")
-            for content in ('{"mincontract": 0}', '{"mincontract": -0.25}',
-                            '{"mincontract": "0.25"}', '{"mincontract": true}',
-                            '{"mincontract": false}', '{"mincontract": [0.25]}',
-                            '{"mincontract": {}}', '{"mincontract": 1e999}',
-                            '{"mincontract": -1e999}', '{"mincontract": 1e-400}',
-                            '{"syminfo": {"mincontract": 0}}'):
-                symbol_file.write_text(content)
-                completed = invoke(native, plugin, csv, "--syminfo", str(symbol_file))
-                require(completed.returncode == 1 and
-                        json.loads(completed.stdout)["failure"]["code"] ==
-                        "hpo_study_spec_invalid" and
-                        "syminfo.mincontract must be a positive finite number" in completed.stderr,
-                        f"invalid mincontract was not rejected visibly: {content}: "
-                        f"{completed.stderr}")
+            for member in ("qty_step", "mincontract"):
+                for value in ("0", "-0.25", '"0.25"', "true", "false", "[0.25]", "{}", "1e999",
+                              "-1e999", "1e-400"):
+                    for form in ('{"%s": %s}', '{"syminfo": {"%s": %s}}'):
+                        content = form % (member, value)
+                        symbol_file.write_text(content)
+                        completed = invoke(native, plugin, csv, "--syminfo", str(symbol_file))
+                        require(completed.returncode == 1 and
+                                json.loads(completed.stdout)["failure"]["code"] ==
+                                "hpo_study_spec_invalid" and
+                                f"syminfo.{member} must be a positive finite number" in
+                                completed.stderr,
+                                f"invalid lot size was not rejected visibly: {content}: "
+                                f"{completed.stderr}")
             # Literal fake scores: Length 14 + capital 100 + chart timezone 1000;
             # an origin adds epoch milliseconds / 10^12. No other symbol setters are requested.
             origins = (("{}", 1114.0, 1e-13),

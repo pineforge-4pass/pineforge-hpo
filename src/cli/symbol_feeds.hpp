@@ -3,6 +3,7 @@
 #include <pineforge/hpo/error.hpp>
 
 #include "continuation.hpp"
+#include <pineforge/hpo/dataset.hpp>
 #include <pineforge/hpo/symbol_feeds.hpp>
 
 #include <array>
@@ -17,8 +18,11 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <map>
+#include <optional>
 #include <regex>
 #include <set>
+#include <string_view>
 
 namespace pineforge::hpo::detail {
 
@@ -67,7 +71,8 @@ inline std::size_t symbol_utf8_length(const std::string& value) {
     return count;
 }
 
-inline std::string symbol_text(const Json& value, const std::string& where) {
+inline std::string symbol_text(const Json& value, const std::string& where,
+                               std::size_t limit = 256) {
     std::size_t length = 0;
     try {
         length = symbol_utf8_length(value.value);
@@ -75,12 +80,13 @@ inline std::string symbol_text(const Json& value, const std::string& where) {
         symbol_feed_error(where + " must be a valid UTF-8 string");
     }
     if (value.kind != Json::Kind::String || value.value.empty() ||
-        length > 256 ||
+        length > limit ||
         std::any_of(value.value.begin(), value.value.end(), [](unsigned char character) {
             return character < 32;
         }))
-        symbol_feed_error(where + " must be a non-empty string of at most 256 characters "
-                          "without control characters, got " + dump_json(value).substr(0, 80));
+        symbol_feed_error(where + " must be a non-empty string of at most " +
+                          std::to_string(limit) + " characters without control characters, got " +
+                          dump_json(value).substr(0, 80));
     return value.value;
 }
 
@@ -398,7 +404,8 @@ inline SymbolFeed load_symbol_feed(const std::filesystem::path& path,
     return feed;
 }
 
-inline bool runner_type_requested(const Json* value) {
+/// Whether a catalog member holds a value: null, false, 0 and empty values stand for none.
+inline bool syminfo_value_given(const Json* value) {
     using Kind = Json::Kind;
     if (!value) return false;
     if (value->kind == Kind::Bool) return value->value == "true";
@@ -406,12 +413,108 @@ inline bool runner_type_requested(const Json* value) {
     return !value->value.empty() || !value->items.empty() || !value->members.empty();
 }
 
+/// The number a catalog value stands for: a JSON number, a numeric text or a bool. nullopt for
+/// any other value.
+inline std::optional<double> syminfo_number(const Json& value) {
+    using Kind = Json::Kind;
+    if (value.kind == Kind::Bool) return value.value == "true" ? 1.0 : 0.0;
+    if (value.kind == Kind::Number) return std::strtod(value.value.c_str(), nullptr);
+    if (value.kind != Kind::String) return std::nullopt;
+    try {
+        return symbol_double(value.value);
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+}
+
+/// The integer a JSON number spells without a fraction or an exponent, below 2^53 in magnitude:
+/// the numbers a JSON reader takes as integers. nullopt for any other value.
+inline std::optional<std::int64_t> plain_json_integer(const Json& value) {
+    if (value.kind != Json::Kind::Number || value.value.find_first_of(".eE") != std::string::npos)
+        return std::nullopt;
+    // The parser admits only -?(0|[1-9][0-9]*) here, and 2^53 has sixteen digits.
+    const std::size_t sign = value.value.front() == '-' ? 1 : 0;
+    if (value.value.size() - sign > 16)
+        return std::nullopt;
+    const auto parsed = std::stoll(value.value);
+    if (parsed < -symbol_stamp_max || parsed > symbol_stamp_max)
+        return std::nullopt;
+    return parsed;
+}
+
+/// Every other text and number of a symbol's record, in the record's own order, as the engine's
+/// report hands them over. A name in @p checked is read by its own rule; an empty name or text, a
+/// number that is not finite and a text with NUL set nothing, and neither does any other value.
+inline std::vector<SymbolFact> other_fields(const Json& record, const JsonMemberOrder& order,
+                                            const std::set<std::string_view>& checked) {
+    JsonMemberOrder local;
+    if (order.empty()) // A directly constructed object only has its map order.
+        for (const auto& member : record.members) local.push_back(&member);
+    std::vector<SymbolFact> result;
+    for (const auto* member : order.empty() ? local : order) {
+        const auto& [key, value] = *member;
+        if (record.find(key) != &value || key.empty() || key.find('\0') != std::string::npos ||
+            checked.count(key))
+            continue;
+        if (value.kind == Json::Kind::String) {
+            if (!value.value.empty() && value.value.find('\0') == std::string::npos)
+                result.push_back({key, value.value});
+        } else if (value.kind == Json::Kind::Number) {
+            const auto number = *syminfo_number(value);
+            if (std::isfinite(number)) result.push_back({key, number});
+        }
+    }
+    return result;
+}
+
+/// Exchange-local days that a market's session text does not describe.
+struct SessionDates final {
+    /// Days with other hours: the date as yyyymmdd and that day's session text.
+    std::vector<std::pair<std::int32_t, std::string>> corrections;
+    /// Days without trading, as yyyymmdd.
+    std::vector<std::int32_t> holidays;
+};
+
+/// Reads `session_corrections`, a list of [yyyymmdd, hours] pairs, and `session_holidays`, a
+/// list of yyyymmdd numbers. @p refuse is called with what is wrong and must throw.
+template <typename Refuse>
+inline SessionDates read_session_dates(const Json& info, const Refuse& refuse) {
+    const auto each_row = [&](const std::string& name, const auto& read) {
+        const auto* rows = info.find(name);
+        if (!rows) return;
+        if (rows->kind != Json::Kind::Array)
+            refuse(name + " must be an array");
+        for (const auto& row : rows->items)
+            read(row, name);
+    };
+    const auto date = [&](const Json& value, const std::string& name) {
+        const auto day = plain_json_integer(value).value_or(0);
+        if (day < 10000101 || day > 99991231)
+            refuse(name + " must name each day as a yyyymmdd number");
+        return static_cast<std::int32_t>(day);
+    };
+    SessionDates result;
+    each_row("session_corrections", [&](const Json& row, const std::string& name) {
+        if (row.kind != Json::Kind::Array || row.items.size() != 2 ||
+            row.items[1].kind != Json::Kind::String ||
+            row.items[1].value.find('\0') != std::string::npos)
+            refuse(name + " must hold [yyyymmdd, hours] pairs");
+        result.corrections.emplace_back(date(row.items[0], name), row.items[1].value);
+    });
+    each_row("session_holidays", [&](const Json& row, const std::string& name) {
+        result.holidays.push_back(date(row, name));
+    });
+    return result;
+}
+
+/// Names the `_pineforge_runner_syminfo` members of a requested symbol, which have no effect: a
+/// warning, or a refusal while PINEFORGE_STRICT_METADATA is on.
 inline void report_syminfo_overrides(const Json* runner, const JsonMemberOrder& order,
-                                    std::string_view feed = {}) {
+                                    std::string_view feed) {
     using Kind = Json::Kind;
     if (!runner || runner->kind != Kind::Object) return;
     std::vector<std::string_view> keys;
-    const bool has_type = runner_type_requested(runner->find("type"));
+    const bool has_type = syminfo_value_given(runner->find("type"));
     if (has_type) keys.emplace_back("type");
     if (const auto* strings = runner->find("strings"); strings && strings->kind == Kind::Object) {
         JsonMemberOrder local;
@@ -449,6 +552,28 @@ inline SymbolFeeds load_symbol_feeds(const Json& document, const std::filesystem
         symbol_feed_error("more than " + std::to_string(limits.max_symbols) + " symbols");
     SymbolFeeds result;
     std::size_t total = 0;
+    const auto load_feeds = [&](const Json& feeds, const std::string& owner) {
+        if (feeds.kind != Json::Kind::Object)
+            symbol_feed_error(owner + ": feeds must be an object");
+        total += feeds.members.size();
+        if (total > limits.max_feeds)
+            symbol_feed_error("more than " + std::to_string(limits.max_feeds) + " feeds (" +
+                              owner + ")");
+        std::map<std::string, std::filesystem::path> named;
+        for (const auto& feed : feeds.members) {
+            const auto timeframe = symbol_timeframe(feed.first, owner + "@" + feed.first);
+            if (named.count(timeframe))
+                symbol_feed_error(owner + ": two feeds at timeframe " + timeframe);
+            if (feed.second.kind != Json::Kind::String || feed.second.value.empty() ||
+                feed.second.value.find('\0') != std::string::npos)
+                symbol_feed_error(owner + "@" + timeframe + ": the feed must name a CSV file");
+            named.emplace(timeframe, directory / feed.second.value);
+        }
+        std::vector<SymbolFeed> loaded;
+        for (const auto& feed : named)
+            loaded.push_back(load_symbol_feed(feed.second, owner, feed.first, limits));
+        return loaded;
+    };
     for (const auto& item : symbols->members) {
         SymbolData symbol;
         symbol.symbol = symbol_text(Json::string(item.first), "a symbol");
@@ -465,57 +590,63 @@ inline SymbolFeeds load_symbol_feeds(const Json& document, const std::filesystem
                 info = info->find("syminfo");
             if (info->kind != Json::Kind::Object)
                 symbol_feed_error(symbol.symbol + ": syminfo must be an object");
-            for (const auto* name : {"tickerid", "type", "timezone", "session", "currency",
-                                     "mintick"}) {
+            // The members, and their order, that the engine's own report reads.
+            const std::set<std::string_view> checked = {
+                "tickerid", "type", "timezone", "country", "session", "currency",
+                "regular_hours", "extended_hours", "pro_name", "mintick", "pointvalue"};
+            for (const std::string name :
+                 {"tickerid", "type", "timezone", "country", "session", "currency",
+                  "regular_hours", "extended_hours", "pro_name", "mintick", "pointvalue"}) {
                 const auto* value = info->find(name);
                 if (!value || value->kind == Json::Kind::Null ||
                     (value->kind == Json::Kind::String && value->value.empty()))
                     continue;
-                if (std::string(name) == "mintick") {
+                if (name == "mintick" || name == "pointvalue") {
                     double number = 0;
                     try {
-                        number = symbol_mintick(*value);
+                        number = symbol_number(*value, name);
                     } catch (const std::exception&) {
+                        symbol_feed_error(symbol.symbol + ": syminfo." + name +
+                                          " must be a positive finite number, got " +
+                                          dump_json(*value).substr(0, 80));
                     }
-                    if (value->kind != Json::Kind::Number || !(number > 0) ||
-                        !std::isfinite(number))
-                        symbol_feed_error(symbol.symbol +
-                            ": syminfo.mintick must be a positive finite number, got " +
-                            dump_json(*value).substr(0, 80));
-                    symbol.facts.push_back({"mintick", number});
+                    symbol.facts.push_back({name, number});
                 } else {
-                    symbol.facts.push_back({std::string(name) == "tickerid" ? "canonical" : name,
-                        symbol_text(*value, symbol.symbol + ": syminfo." + name)});
+                    // Hours may name many early closes.
+                    const bool hours = name == "session" || name == "regular_hours" ||
+                                       name == "extended_hours";
+                    symbol.facts.push_back(
+                        {name == "tickerid" ? "canonical" : name,
+                         symbol_text(*value, symbol.symbol + ": syminfo." + name,
+                                     hours ? 65536 : 256)});
                 }
             }
+            const auto dates = read_session_dates(*info, [&](const std::string& why) {
+                symbol_feed_error(symbol.symbol + ": syminfo." + why);
+            });
+            for (const auto& [date, hours] : dates.corrections)
+                symbol.facts.push_back({"session_corrections", std::to_string(date) + '=' + hours});
+            for (const auto date : dates.holidays)
+                symbol.facts.push_back({"session_holidays", std::to_string(date)});
+            // Then every other text and number of the record and of its syminfo_metadata table.
+            const auto* table = info->find("syminfo_metadata");
+            const auto* numbers = table && table->kind == Json::Kind::Object ? table : nullptr;
+            for (const auto* record : {info, numbers})
+                if (record)
+                    for (auto& fact : other_fields(*record, order, checked))
+                        symbol.facts.push_back(std::move(fact));
             report_syminfo_overrides(info->find("_pineforge_runner_syminfo"), order, symbol.symbol);
         }
-        const auto* feeds = entry.find("feeds");
-        if (feeds) {
-            if (feeds->kind != Json::Kind::Object)
-                symbol_feed_error(symbol.symbol + ": feeds must be an object");
-            total += feeds->members.size();
-            if (total > limits.max_feeds)
-                symbol_feed_error("more than " + std::to_string(limits.max_feeds) +
-                                  " feeds (" + symbol.symbol + ")");
-            std::map<std::string, std::filesystem::path> named;
-            for (const auto& feed : feeds->members) {
-                const auto timeframe = symbol_timeframe(feed.first,
-                                                        symbol.symbol + "@" + feed.first);
-                if (named.count(timeframe))
-                    symbol_feed_error(symbol.symbol + ": two feeds at timeframe " + timeframe);
-                if (feed.second.kind != Json::Kind::String || feed.second.value.empty() ||
-                    feed.second.value.find('\0') != std::string::npos)
-                    symbol_feed_error(symbol.symbol + "@" + timeframe +
-                                      ": the feed must name a CSV file");
-                named.emplace(timeframe, directory / feed.second.value);
-            }
-            for (const auto& feed : named) {
-                symbol.feeds.push_back(
-                    load_symbol_feed(feed.second, symbol.symbol, feed.first, limits));
-            }
-        }
+        if (const auto* feeds = entry.find("feeds"))
+            symbol.feeds = load_feeds(*feeds, symbol.symbol);
         result.push_back(std::move(symbol));
+    }
+    // The chart's own bars of other timeframes: the entry without a symbol.
+    if (const auto* own_feeds = document.find("own_feeds")) {
+        SymbolData chart;
+        chart.feeds = load_feeds(*own_feeds, "own_feeds");
+        if (!chart.feeds.empty())
+            result.push_back(std::move(chart));
     }
     return result;
 }
@@ -537,31 +668,78 @@ inline SymbolFeeds load_symbol_feeds(const std::filesystem::path& path,
     return load_symbol_feeds(document, path.parent_path(), limits, order);
 }
 
-inline Json symbol_feeds_record(const SymbolFeeds& symbols) {
+/// Digest of plain bars: the domain with its terminating NUL, then per bar five little-endian
+/// binary64 values and the time.
+inline std::string bar_values_sha256(const Dataset& bars, const char* domain) {
+    Sha256 hasher;
+    hasher.update(domain, std::strlen(domain) + 1);
+    std::string bytes;
+    for (std::size_t index = 0; index < bars.size(); ++index) {
+        const auto& bar = bars.data()[index];
+        bytes.clear();
+        for (const auto value : {bar.open, bar.high, bar.low, bar.close, bar.volume}) {
+            std::uint64_t bits = 0;
+            std::memcpy(&bits, &value, sizeof(bits));
+            symbol_hash_integer(bytes, bits);
+        }
+        symbol_hash_integer(bytes, static_cast<std::uint64_t>(bar.timestamp));
+        hasher.update(bytes.data(), bytes.size());
+    }
+    return hasher.hex_digest();
+}
+
+/// The chart symbol's own finer bars for its `request.security` calls.
+struct AuxSecurityFeed {
+    std::shared_ptr<const Dataset> bars;
+    std::string input_tf;
+};
+
+inline Json symbol_feeds_record(const SymbolFeeds& symbols, const AuxSecurityFeed& finer = {}) {
+    const auto bars_record = [](const pf_bar_t* bars, std::size_t count, std::string digest) {
+        auto value = object_json();
+        value.members["bars"] = Json::number(std::to_string(count));
+        value.members["source_values_sha256"] = Json::string(std::move(digest));
+        if (count) {
+            value.members["first_ts"] = Json::number(std::to_string(bars[0].timestamp));
+            value.members["last_ts"] = Json::number(std::to_string(bars[count - 1].timestamp));
+        }
+        return value;
+    };
     auto record = object_json();
     record.members["canonicalization"] = Json::string(symbol_feed_canonicalization);
+    if (finer.bars) {
+        // The digest that the engine's own report gives for the same file.
+        auto value = bars_record(finer.bars->data(), finer.bars->size(),
+                                 bar_values_sha256(*finer.bars, "pineforge:ohlcv:barc-le:v1"));
+        value.members["input_tf"] = Json::string(finer.input_tf);
+        record.members["aux_security_feed"] = std::move(value);
+    }
     auto entries = object_json();
     for (const auto& symbol : symbols) {
+        auto feeds = object_json();
+        for (const auto& feed : symbol.feeds)
+            feeds.members[feed.timeframe] =
+                bars_record(feed.bars.data(), feed.bars.size(), feed.source_values_sha256);
+        if (symbol.symbol.empty()) {
+            record.members["own_feeds"] = std::move(feeds);
+            continue;
+        }
         auto entry = object_json();
         auto facts = object_json();
         for (const auto& fact : symbol.facts) {
-            facts.members[fact.field] = std::holds_alternative<double>(fact.value) ?
+            auto value = std::holds_alternative<double>(fact.value) ?
                 scalar_json(std::get<double>(fact.value)) :
                 Json::string(std::get<std::string>(fact.value));
+            // One fact a day: the record keeps the days as a list.
+            if (fact.field == "session_corrections" || fact.field == "session_holidays") {
+                auto& days = facts.members[fact.field];
+                days.kind = Json::Kind::Array;
+                days.items.push_back(std::move(value));
+            } else {
+                facts.members[fact.field] = std::move(value);
+            }
         }
         entry.members["facts"] = std::move(facts);
-        auto feeds = object_json();
-        for (const auto& feed : symbol.feeds) {
-            auto value = object_json();
-            value.members["bars"] = Json::number(std::to_string(feed.bars.size()));
-            value.members["source_values_sha256"] = Json::string(feed.source_values_sha256);
-            if (!feed.bars.empty()) {
-                value.members["first_ts"] = Json::number(
-                    std::to_string(feed.bars.front().timestamp));
-                value.members["last_ts"] = Json::number(std::to_string(feed.bars.back().timestamp));
-            }
-            feeds.members[feed.timeframe] = std::move(value);
-        }
         entry.members["feeds"] = std::move(feeds);
         entries.members[symbol.symbol] = std::move(entry);
     }
@@ -589,6 +767,22 @@ inline SymbolFeeds load_symbol_feeds_spec(const std::filesystem::path& spec,
     return symbol_feeds_from_spec(document, spec, limits, order);
 }
 
+/// The finer feed of the study's one dataset, or none.
+inline AuxSecurityFeed aux_security_feed_from_spec(const Json& document,
+                                                   const std::filesystem::path& spec) {
+    const auto* datasets = document.find("datasets");
+    if (!datasets || datasets->kind != Json::Kind::Array || datasets->items.empty() ||
+        datasets->items.front().kind != Json::Kind::Object)
+        return {};
+    const auto& dataset = datasets->items.front();
+    const auto* path = dataset.find("aux_security_feed");
+    if (!path)
+        return {};
+    return {std::make_shared<const Dataset>(
+                Dataset::load_csv(spec.parent_path() / path->text())),
+            field(dataset, "aux_security_input_tf").text()};
+}
+
 inline Json space_with_symbol_feeds(const std::filesystem::path& spec,
                                    const std::filesystem::path& override_index = {},
                                    RequestFeedLimits limits = {}) {
@@ -598,8 +792,9 @@ inline Json space_with_symbol_feeds(const std::filesystem::path& spec,
     const auto symbols = override_index.empty()
         ? symbol_feeds_from_spec(document, spec, limits, order)
         : load_symbol_feeds(override_index, limits);
-    if (!symbols.empty())
-        recorded.members["symbol_feeds"] = symbol_feeds_record(symbols);
+    const auto finer = aux_security_feed_from_spec(document, spec);
+    if (!symbols.empty() || finer.bars)
+        recorded.members["symbol_feeds"] = symbol_feeds_record(symbols, finer);
     return recorded;
 }
 

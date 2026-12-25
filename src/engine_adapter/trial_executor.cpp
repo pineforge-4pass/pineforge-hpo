@@ -173,12 +173,14 @@ EquityPointsView report_curve_view(const pf_report_t& report) noexcept {
 // the C-ABI report is still alive; only the resulting numbers are kept in the snapshot.
 void compute_report_return_stats(const pf_report_t& report,
                                  const BacktestConfiguration& configuration,
+                                 const std::vector<ChartMonth>& months,
                                  ReportSnapshot* snapshot) {
     const EquityPointsView view = report_curve_view(report);
     ReturnStatsRequest request;
     request.bar = configuration.return_stats_bar;
     request.monthly = configuration.return_stats_monthly;
     request.chart_timezone = configuration.chart_timezone;
+    request.months = &months;
     const ReturnStatsResult result = compute_return_stats(view, request);
     if (result.bar)
         store_series(&snapshot->return_bar, *result.bar);
@@ -203,8 +205,23 @@ void compute_report_return_blocks(const pf_report_t& report,
 
 namespace detail {
 
+std::vector<ChartMonth> run_months(const BacktestConfiguration& configuration,
+                                   const pf_bar_t* bars, std::size_t count) {
+    if (!configuration.return_stats_monthly || count == 0 ||
+        is_utc_chart_timezone(configuration.chart_timezone))
+        return {};
+    // A curve point bears the open of its script bar. That can lie before the first input bar, by
+    // less than one script bar, and script bars last a year at most.
+    constexpr std::int64_t more_than_a_year = std::int64_t{400} * 86'400'000;
+    return chart_months(
+        configuration.chart_timezone,
+        std::max(bars[0].timestamp, kReturnStatsUtcMinMs + more_than_a_year) - more_than_a_year,
+        bars[count - 1].timestamp);
+}
+
 ReportSnapshot copy_report(const pf_report_t& report,
                            const BacktestConfiguration& configuration,
+                           const std::vector<ChartMonth>& months,
                            bool reduce_blocks) {
     const bool capture_equity_curve = configuration.capture_equity_curve;
     const bool capture_trades = configuration.capture_trades;
@@ -267,10 +284,21 @@ ReportSnapshot copy_report(const pf_report_t& report,
                                      report.equity_curve + report.equity_curve_len);
     }
     if (configuration.return_stats_bar || configuration.return_stats_monthly)
-        compute_report_return_stats(report, configuration, &snapshot);
+        compute_report_return_stats(report, configuration, months, &snapshot);
     if (reduce_blocks)
         compute_report_return_blocks(report, configuration.pbo_blocks, &snapshot);
     return snapshot;
+}
+
+// The last two settings of the engine's own report, in its order.
+static void apply_start_and_finer_bars(const StrategyPlugin& plugin, pf_strategy_t strategy,
+                                       const BacktestConfiguration& configuration) {
+    if (configuration.trade_start_ms)
+        plugin.set_trade_start_time(strategy, *configuration.trade_start_ms);
+    if (configuration.aux_security_feed)
+        plugin.set_aux_security_feed(strategy, configuration.aux_security_feed->data(),
+                                     configuration.aux_security_feed->size(),
+                                     configuration.aux_security_input_timeframe);
 }
 
 void apply_trial_settings(const StrategyPlugin& plugin, pf_strategy_t strategy,
@@ -287,6 +315,9 @@ void apply_trial_settings(const StrategyPlugin& plugin, pf_strategy_t strategy,
         plugin.set_symbol_info(strategy, *configuration.symbol_info);
     if (configuration.symbol_feeds)
         plugin.set_symbol_feeds(strategy, *configuration.symbol_feeds);
+    apply_start_and_finer_bars(plugin, strategy, configuration);
+    if (configuration.memory_limit)
+        plugin.set_memory_limit(strategy, *configuration.memory_limit);
 }
 
 }  // namespace detail
@@ -392,6 +423,7 @@ TrialExecutor::TrialExecutor(std::shared_ptr<const StrategyPlugin> plugin,
             throw TypedHpoError<std::logic_error>(
                 "hpo_invariant", {},
                 "return statistics need a build without floating-point contraction");
+        months_ = detail::run_months(configuration_, view_.data(), view_.size());
     }
     if (configuration_.symbol_feeds && !configuration_.symbol_feeds->empty()) {
         detail::TrialResources validation(*plugin_, plugin_->create_strategy());
@@ -407,9 +439,10 @@ TrialExecutor::TrialExecutor(std::shared_ptr<const StrategyPlugin> plugin,
                 timeframe = "1" + timeframe;
             return timeframe;
         };
+        // The chart's own feeds, the entry without a symbol, also serve an aggregated chart.
         const auto has_bars = std::any_of(configuration_.symbol_feeds->begin(),
             configuration_.symbol_feeds->end(), [](const auto& symbol) {
-                return !symbol.feeds.empty();
+                return !symbol.symbol.empty() && !symbol.feeds.empty();
             });
         if (has_bars && !configuration_.script_timeframe.empty() &&
             canonical(configuration_.input_timeframe) != canonical(configuration_.script_timeframe))
@@ -419,6 +452,11 @@ TrialExecutor::TrialExecutor(std::shared_ptr<const StrategyPlugin> plugin,
                 "needs the chart's own bars as input; input '" +
                     configuration_.input_timeframe + "' aggregated to chart '" +
                     configuration_.script_timeframe + "' is not supported");
+    }
+    if (configuration_.trade_start_ms || configuration_.aux_security_feed) {
+        // A library without these setters, or bars that the engine refuses, stop the study here.
+        detail::TrialResources validation(*plugin_, plugin_->create_strategy());
+        detail::apply_start_and_finer_bars(*plugin_, validation.strategy(), configuration_);
     }
     if (detail::jailed_profile_requested()) {
         // First attach belongs to single-threaded startup, before any worker is created.
@@ -487,8 +525,34 @@ TrialExecutionResult TrialExecutor::execute_prefix(const ParameterValues& inputs
 
     TrialExecutionResult succeeded;
     succeeded.status = TrialExecutionStatus::kSucceeded;
-    succeeded.report = detail::copy_report(resources.report, configuration_, reduce_blocks);
+    succeeded.report =
+        detail::copy_report(resources.report, configuration_, months_, reduce_blocks);
     return succeeded;
+}
+
+std::optional<RunMemoryPlan> TrialExecutor::memory_plan(
+    const ParameterValues& strategy_overrides) const {
+    if (!plugin_->can_limit_memory())
+        return std::nullopt;
+    try {
+        const detail::TrialResources planned(*plugin_, plugin_->create_strategy());
+        detail::apply_trial_settings(*plugin_, planned.strategy(), {}, strategy_overrides,
+                                     configuration_);
+        return plugin_->memory_plan(planned.strategy(), view_.size(),
+                                    configuration_.input_timeframe,
+                                    configuration_.script_timeframe, configuration_.bar_magnifier,
+                                    configuration_.magnifier_samples);
+    } catch (const std::exception&) {
+        // A setting that the library refuses belongs in the trials' own rows.
+        return std::nullopt;
+    }
+}
+
+TrialExecutor TrialExecutor::with_memory_limit(std::uint64_t bytes) const {
+    const detail::TrialResources asked(*plugin_, plugin_->create_strategy());
+    TrialExecutor limited(*this);
+    limited.configuration_.memory_limit = plugin_->set_memory_limit(asked.strategy(), bytes);
+    return limited;
 }
 
 }  // namespace hpo

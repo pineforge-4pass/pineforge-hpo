@@ -12,11 +12,12 @@ synthetic-database checks, pinned references required for OFF-byte claims, no co
 cross-build equality claim, and later numeric identities requiring separate validation.
 The fake plugin reports a two-point curve (equity `E` then
 `E + 1`, one minute apart, `E` = 100000 unless overridden), so every expectation below is closed
-form: one bar interval gives T = 1, no period (fewer than three points, status 6); the monthly
-series of the same curve is one UTC bucket, hence T = 0 and P = 12 (status 1), and any chart
-timezone other than UTC makes it undefined (status 7, every field null). Real curves, the
-engine's own Sharpe ratios, high-precision references and timing are in
-test_return_stats_e2e.py.
+form: one bar interval gives T = 1, no period (fewer than three points, status 6); both points
+lie in one month in UTC and in Taipei, hence T = 0 and P = 12 (status 1) for the monthly series,
+which a chart timezone without known rules makes undefined (status 7, every field null). Real
+curves, the engine's own Sharpe ratios, high-precision references and timing are in
+test_return_stats_e2e.py; the months of other timezones are compared with the engine's report in
+test_symbol_feeds_e2e.py.
 
 The literal off-byte comparison needs a binary built at the pinned release. It is mandatory
 when PFH_RETURN_STATS_PROOF=1 (the actual proof run) and is skipped, saying so, otherwise:
@@ -63,10 +64,10 @@ def nulls(**values):
 
 # Bar series of the two-point curve: one valid return, no period basis.
 BAR_FAKE = nulls(count=1, skipped=0, mean=ONE_RETURN, status=6)
-# Monthly series of the same curve for a UTC chart: a single bucket, hence no return.
-MONTHLY_UTC_FAKE = nulls(count=0, skipped=0, periods_per_year=12, status=1)
-# Any other chart timezone: undefined, every field null including the counts.
-MONTHLY_OTHER_FAKE = nulls(status=7)
+# Monthly series of the same curve: a single bucket, hence no return.
+MONTHLY_FAKE = nulls(count=0, skipped=0, periods_per_year=12, status=1)
+# A chart timezone without known rules: undefined, every field null including the counts.
+MONTHLY_UNKNOWN_FAKE = nulls(status=7)
 
 
 def wire(series, expected):
@@ -217,18 +218,37 @@ class ReturnStatsCliTests(unittest.TestCase):
         self.assertTrue(all(trial["status"] != "constraint_error" for trial in result["trials"]))
 
     def test_requested_values_on_the_fake_curve(self) -> None:
-        taipei = self.result(self.run_cli(*self.record()))
-        for trial in taipei["trials"]:
-            self.assertEqual(trial["status"], "ok")
-            self.assert_row_series(trial, "bar", BAR_FAKE)
-            self.assert_row_series(trial, "monthly", MONTHLY_OTHER_FAKE)
-        utc = self.result(self.run_cli(*self.record(), timezone="UTC"))
-        for trial in utc["trials"]:
-            self.assert_row_series(trial, "bar", BAR_FAKE)
-            self.assert_row_series(trial, "monthly", MONTHLY_UTC_FAKE)
-        for alias in ("Etc/UTC",):
-            aliased = self.result(self.run_cli(*self.record(), timezone=alias))
-            self.assert_row_series(aliased["trials"][0], "monthly", MONTHLY_UTC_FAKE)
+        for timezone, monthly in (("UTC", MONTHLY_FAKE), ("Etc/UTC", MONTHLY_FAKE),
+                                  ("Asia/Taipei", MONTHLY_FAKE),
+                                  ("Nowhere/Land", MONTHLY_UNKNOWN_FAKE)):
+            with self.subTest(timezone=timezone):
+                for trial in self.result(self.run_cli(*self.record(), timezone=timezone))["trials"]:
+                    self.assertEqual(trial["status"], "ok")
+                    self.assert_row_series(trial, "bar", BAR_FAKE)
+                    self.assert_row_series(trial, "monthly", monthly)
+
+    def test_months_are_those_of_the_chart_timezone(self) -> None:
+        # December 2023 began in New York between the two points, five hours after UTC's.
+        december = 1701406800000
+        self.csv.write_text(
+            "timestamp,open,high,low,close,volume\n"
+            + "".join(f"{december + index * 60000},100,102,99,101,10\n"
+                      for index in range(-32, 32)),
+            encoding="utf-8",
+        )
+        curve = ("--fixed-input", "CurveEquity", "100000,100001", "--fixed-input",
+                 "SequenceCurveTimeOffsetMs", december - 60000 - 1700000000000)
+        across = nulls(count=1, skipped=0, periods_per_year=12, mean=ONE_RETURN, status=1)
+        for timezone, monthly in (("UTC", MONTHLY_FAKE), ("Asia/Taipei", MONTHLY_FAKE),
+                                  ("America/New_York", across), ("UTC-5", across),
+                                  ("EST5EDT,M3.2.0,M11.1.0", across)):
+            for process in ("UTC", "America/New_York"):
+                with self.subTest(timezone=timezone, process_timezone=process):
+                    result = self.result(self.run_cli(*self.record(), *curve, timezone=timezone,
+                                                      env={"TZ": process}))
+                    self.assertEqual(result["return_stats"]["chart_timezone"], timezone)
+                    for trial in result["trials"]:
+                        self.assert_row_series(trial, "monthly", monthly)
 
     def test_the_object_shape_series_selection_and_identity(self) -> None:
         for selected, names in ((["bar"], ["returns.bar.count"]),

@@ -222,7 +222,8 @@ in "No-improvement stopping". The trial that consumes the Nth count latches the 
 and its id is `trigger_trial_id`. After the latch no further trial is proposed; trials
 that are already running finish and are fed back, because patience never cancels a
 running trial; later improvements stay in the report and can become best, but cannot
-unlatch the stop. At most `workers - 1` trials are fed back after the trigger.
+unlatch the stop. At most `workers - 1` trials are fed back after the trigger. A failed
+trial with `--fail-fast` latches the stop in the same way.
 `drained_through_trial_id` is the highest trial id that was proposed and finished: after a
 patience stop that is the highest proposed id, and a trial that a deadline or a signal kept
 from ever starting is never named. With the same seed and worker count, two rolling runs
@@ -321,15 +322,15 @@ The implicit batch size remains the number of workers.
 With the `batches` schedule, to get the same stop trial with a different number of workers, pass an explicit batch size.
 A `rolling` study has no such recipe: its stop trial can differ between runs, and the stop is audited from the log (see [Rolling schedule](#rolling-schedule-rolling_completion_v1)).
 All other replay inputs listed above must also match. Fatal watchdog/output failure
-has priority, followed by observed cancellation/deadline, latched `no_improvement`,
-and natural budget/exhaustion. In particular, a trigger on the last budgeted trial
-still reports `no_improvement`. The real watchdog retains `trial_timeout` and exit 3;
+has priority, followed by a failed trial with `--fail-fast`, observed cancellation/deadline,
+latched `no_improvement`, and natural budget/exhaustion. In particular, a trigger on the last
+budgeted trial still reports `no_improvement`. The real watchdog retains `trial_timeout` and exit 3;
 its timed-out trial is not recovered. Cancellation/deadline can interrupt the drain
 using their existing worker-claim behavior.
 When a progress pipe is full, the writer can observe cancellation or a deadline during
 the final drain with patience enabled or disabled, and the result reports that observed stop.
 
-Enabled final study results add this object:
+With patience, final study results add this object:
 
 ```json
 "early_stop": {
@@ -348,9 +349,33 @@ non-improving trial in `completion_order`, and `drained_through_trial_id` is the
 highest proposed trial id that finished: the stop drains every running trial, so by then
 no lower id is still outstanding. This snapshot is synchronized with the watchdog's final writer.
 Fatal watchdog metadata may name trigger or drain IDs absent from the fatal result's trial list.
-Off studies omit the object and retain prior output/checkpoint formats and Python
+Studies with neither patience nor `--fail-fast` omit the object and retain prior
+output/checkpoint formats and Python
 native argv. A normal patience stop has a feasible new-part result and exits 0;
 a study with no feasible result remains unarmed and retains exit 2 at natural stop.
+
+## Stopping at a failed trial
+
+Pass `--fail-fast` to native `run`, or set `"fail_fast": true` in a study's `execution`. The
+study then ends at its first failed trial, one with the status `engine_error`,
+`objective_error`, `constraint_error`, or `trial_error`. `constraint_violation` and `pruned`
+are no failures. (A trial that runs into the per-trial timeout ends a study in any case.)
+
+The stop works like the one above. It is decided in ordered feedback, so under `batches`
+with the same replay inputs it falls on the same trial for any number of workers, also when a
+later trial has failed before it. Trials that were already proposed, at most
+`(L+1)*B-1` after the failed one, are finished and reported; under `rolling` they are at most one
+fewer than the workers. Nothing that runs is cancelled. The rows are those of the same study
+without the option, up to the last trial proposed.
+
+A study may use both stops; the first one ends it. `stop_reason` is `trial_failed` whenever a
+failed trial has been fed back, also among the last trials after a deadline, a signal or a
+patience stop, and the exit code is then 3, even when there is a best trial. Otherwise the study
+ends as it would without the option.
+
+The result holds the `early_stop` object with one member more, `failed_trial_id`: the first
+failed trial in the order of feedback, or null. Without patience its `patience_trials` is 0 and
+its `trigger_trial_id` null. Such a result can be continued like any other.
 
 ## Measurements (2026-10-03)
 

@@ -25,6 +25,13 @@ from pineforge_hpo.request_inventory import (  # noqa: E402
 )
 from pineforge_hpo.study_spec import ParameterSpec  # noqa: E402
 
+# The engine's admission helper still takes lists. The rows about the list rules use this one.
+LISTED_POLICY = {
+    "primary_chart_timeframes": ("1", "3", "5", "15", "30", "60", "120", "240"),
+    "preroll": "supported",
+    "request_feed_timeframes": ("1", "D"),
+}
+
 
 class RequestInventoryAdmissionTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -45,9 +52,31 @@ class RequestInventoryAdmissionTests(unittest.TestCase):
             "chart_timeframe": "15",
             "fixed_inputs": {},
             "input_domains": {},
+            "support_policy": LISTED_POLICY,
         }
         arguments.update(options)
         return admit_request_feed_inventory(inventory, **arguments)
+
+    def test_a_policy_of_all_takes_every_chart_and_reads_no_inventory(self) -> None:
+        # The engine says "all": every timeframe is taken and the inventory is not read, so a
+        # missing one refuses nothing. What is no timeframe is still refused.
+        self.assertEqual(SUPPORT_POLICY["primary_chart_timeframes"], "all")
+        self.assertEqual(SUPPORT_POLICY["request_feed_timeframes"], "all")
+        for chart in ("2", "D", "1W", "15"):
+            with self.subTest(chart=chart):
+                self.assertIsNone(
+                    self.admit(
+                        None, chart_timeframe=chart, support_policy=SUPPORT_POLICY
+                    )
+                )
+        with self.assertRaises(RequestTimeframeError) as caught:
+            self.admit(
+                None, chart_timeframe="not-a-token", support_policy=SUPPORT_POLICY
+            )
+        self.assertEqual(
+            caught.exception.failure_args,
+            {"capability": "selected_window_chart_timeframe"},
+        )
 
     def assert_reason(self, error: RequestInventoryError, reason: str) -> None:
         self.assertIsInstance(error, HpoError)

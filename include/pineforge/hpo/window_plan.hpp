@@ -20,7 +20,7 @@ enum class PlanStatus : std::int32_t {
     Ok = 0,                   ///< A complete plan is available.
     RequestInvalid = 1,       ///< The planner refused a request member or row pointer.
     CalendarUnsupported = 2,  ///< The calendar, clock or timeframe pairing is unsupported.
-    BoundaryUnaligned = 3,    ///< T, E or F is not a script interval boundary.
+    BoundaryUnaligned = 3,    ///< E or F is not a script interval boundary.
     FeedRangeInvalid = 4,     ///< A supplied timestamp is outside [F, E).
     RowsUnordered = 5,        ///< Supplied timestamps are not strictly increasing.
     InternalError = 6         ///< The planner reported an internal failure as result data.
@@ -28,7 +28,9 @@ enum class PlanStatus : std::int32_t {
 
 /// Owned request strings and fixed-width fields for the selected primary C planner.
 struct PlanRequest {
-    /// Selected start T, in Unix milliseconds.
+    /// Selected start T, in Unix milliseconds. It may lie inside a script bar: that bar is then
+    /// the last pre-roll bar (not run when no pre-roll is kept), and the window's bars start with
+    /// the next one.
     std::int64_t start_ms = 0;
     /// Exclusive selected end E, in Unix milliseconds.
     std::int64_t end_ms = 0;
@@ -119,7 +121,7 @@ public:
     const std::string& sha256() const noexcept { return sha256_; }
     /// Frozen behavior identifier; a later engine behavior change must bump this identifier.
     static constexpr const char* self_test_id() noexcept {
-        return "selected-plan-utc-six-hours/v1";
+        return "selected-plan-utc-six-hours/v3";
     }
 
 private:

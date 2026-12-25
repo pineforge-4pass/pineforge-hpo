@@ -51,8 +51,10 @@ subclass, and it does not move transpiler or optimizer behavior into
 
 - Python 3.11 or newer;
 - CMake 3.20 or newer (the projects require 3.17; `ctest --test-dir` needs 3.20) and a
-  C++17 compiler;
-- Linux or macOS;
+  C++17 compiler whose library reads decimal numbers with `std::from_chars`: GCC 11 or newer,
+  or libc++ 20 or newer;
+- Linux, or macOS 26 or newer with Xcode 26 or newer. The C++ library of an older macOS does not
+  have that function for decimal numbers;
 - Git and network access for the first dependency build.
 
 Clone the repository, then initialize the two pinned integration dependencies:
@@ -68,9 +70,9 @@ git submodule update --init \
 The Python distribution exported by `pineforge-codegen-oss` is named
 `pineforge-codegen`; its import module is `pineforge_codegen`.
 
-The gitlinks pin the releases this HPO revision targets: engine v1.16.0
-(`3c492b1139e4f709e3f23d7ad69842650038997f`, C ABI 7) and codegen v1.16.0
-(`b6561907b8481c77caa15677ed89f4e5d6c1ef51`). Linux CI gates the nine-trial example, real
+The gitlinks pin the releases this HPO revision targets: engine v2.0.0
+(`442bd7608f2921b8138213ea15e5c9d03843e359`, C ABI 10) and codegen v2.0.0
+(`a58dc62326cd85cdced83403c2f937473701af70`). Linux CI gates the nine-trial example, real
 multi-symbol C-ABI equality and real-artifact D7 refusal; both native CI runners require
 the independently pinned serial golden rather than silently skipping it. From 1.0.0 on,
 codegen X.Y.Z is supported only with engine vX.Y.Z: a mismatched pair may still compile,
@@ -79,13 +81,11 @@ same behavior. An enum input's categorical choice is accepted in either form a S
 may carry: the manifest tag (for example `Side.long`) or the member's ordinal, so a study
 written for either form runs against a codegen 1.4.0 or later artifact. The optional
 `transpile` extra requires `pineforge-codegen` >= 1.1.0 and < 3, so install the release
-that matches your engine. The native adapter reads equity statistics by their engine
-1.0 names, so it needs engine headers >= 1.1.0 (including the checked-settings API).
+that matches your engine. The native adapter needs the engine 2.0.0 headers (ABI 10).
 If your StudySpec references a precompiled plugin, regenerate it with the pinned
-codegen and rebuild it against the pinned engine. With ABI 7,
-plugins from engine v1.15.x or earlier (ABI 6 or lower) are refused with an ABI
-mismatch. Plugins from older releases or development builds may load if they report
-the same ABI, but that does not establish compatibility with the target pair.
+codegen and rebuild it against the pinned engine. The loader checks `pf_abi_version()`
+before looking up any strategy entry by its public name, such as `strategy_create`.
+It refuses an engine v1.16.0 plugin (ABI 7) with an ABI mismatch.
 C++ code that reads `ReportSnapshot::metrics.equity.sharpe_tv` or `sortino_tv` must use
 `sharpe_monthly` or `sortino_monthly`.
 
@@ -131,7 +131,7 @@ cmake -S . -B build \
   -DCMAKE_BUILD_TYPE=Release \
   -DPINEFORGE_ENGINE_ROOT="$PINEFORGE_ENGINE_ROOT"
 cmake --build build -j4
-ctest --test-dir build --output-on-failure
+ctest --test-dir build -j4 --output-on-failure
 
 pineforge-hpo run examples/single_strategy/study.json \
   --engine-root "$PINEFORGE_ENGINE_ROOT" \
@@ -183,10 +183,11 @@ candidate ordering or scoring for runs that omit them:
 
 | Flag | Contract |
 | --- | --- |
-| `--syminfo FILE` | Apply the instrument lot grid (`mincontract`), then `series_origin_ms`, `mintick`, `pointvalue`, `timezone`, and `session`, after inputs and overrides, in that order. Accept a flat JSON object or `{"syminfo": {...}}`; omitted values keep engine defaults. The Python `run --syminfo FILE` forwards the file unread. |
+| `--syminfo FILE` | Apply the chart symbol's facts after inputs and overrides: the members that the engine's own report reads, in its order, with every other text and number of the record, so that a trial and the report of its settings trade the same market. Accept a flat JSON object or `{"syminfo": {...}}`; omitted values keep engine defaults. The Python `run --syminfo FILE` forwards the file unread. |
 | `--session-calendar FILE` | Apply an engine session calendar (`pineforge-symbol-calendar/v1`) as the engine's `symbol_calendar_days`, `symbol_calendar_open:I` and `symbol_calendar_close:I` keys, after `series_origin_ms` and before `mintick`. A malformed calendar, or a `--syminfo` file that already holds `symbol_calendar_` keys, is refused before any trial. The Python `run` checks and forwards the same option. |
 | `--progress-fd N` | Write and flush one JSONL object per terminal trial to an inherited writable descriptor. A single writer emits exactly the objects in the final `trials[]`, in trial-id order. Blocking and non-blocking descriptors are supported; drain pipes while the process runs. |
-| `--max-wall-seconds S` | Positive, finite study wall limit in seconds, including native initialization. Stop taking candidates cooperatively, including inside grid/random batches. |
+| `--max-wall-seconds S` | Positive, finite study wall limit in seconds, including native initialization. Stop taking candidates cooperatively, including inside grid/random batches. A study file sets it as `execution.timeout_seconds`. |
+| `--fail-fast` | End the study at its first failed trial, with exit 3. A study file sets it as `execution.fail_fast`. |
 | `--record-metric PATH` | Repeatable additional report-metric path. Validate before execution and preserve the path spelling in each trial's `metrics`; unavailable values are JSON `null`. |
 | `--trial-timeout-seconds T` | Positive, finite per-trial wall cap. The first timeout records one `trial_timeout`, publishes the completed/timeout trials, and exits immediately without joining workers. |
 
@@ -198,10 +199,15 @@ For example, append these controls to a native `run` command:
 --output result.json 3>trials.jsonl
 ```
 
-Numeric symbol values must be finite and positive; timezone/session values must
-be strings without embedded NULs. Empty strings and omitted fields are no-ops;
-other catalog fields are ignored. Symbol timezone is distinct from chart timezone.
-The four setters mirror the engine v1.13.0 release harness.
+The chart symbol's object may hold its order and price steps (`qty_step`,
+`mincontract`, `mintick`, `pointvalue`, `variable_tick_size`), its trading hours
+(`timezone`, `session`, `session_kind`, `regular_hours`, `extended_hours`,
+`session_corrections`, `session_holidays`), its names (`country`, `tickerid`,
+`pro_name`), `series_origin_ms`, rates between currencies (`currency_rates`), and
+further members in `syminfo_metadata` and
+`_pineforge_runner_syminfo`. [API](docs/api.md) gives the form of each. Omitted
+members change nothing, and other catalog fields are ignored. Symbol timezone is
+distinct from chart timezone.
 
 ### Fixed other-symbol feeds (0.8.0)
 
@@ -231,11 +237,27 @@ inline index. The CLI option overrides work.json. Index example:
 ```
 
 Keys are exact script request strings, including exchange prefixes and suffixes.
+A symbol's `syminfo` may hold every fact that the engine's own report reads, among them
+the point value, the trading hours, early closes and holidays;
+[StudySpec](docs/study-spec.md) lists them.
+
+`own_feeds` beside `symbols` holds the exchange's own bars of higher timeframes for the
+chart's symbol, for example its daily bars:
+
+```json
+{"symbols": {}, "own_feeds": {"1D": "btcusdt-1D.csv"}}
+```
+
+When the script requests its own symbol at such a timeframe, a completed period has the
+open, high, low, close and volume of the matching bar. Without one, it is the aggregate
+of the chart's bars.
+
 CSV paths resolve against the index directory (work.json's directory for an inline index).
-For BTCUSDT 4h pass the chart's own bars with `input_tf` and `script_tf` both `"240"`;
-do not aggregate lower-timeframe input into the chart. Include each requested feed and
-sufficient history; there is no network fetching. Initialization validates/hashes once,
-then every fresh trial installs facts/bars/closes through the public C ABI with no file I/O.
+When the index holds bars of another symbol, pass the chart's own bars: for BTCUSDT 4h
+`input_tf` and `script_tf` both `"240"`; do not aggregate lower-timeframe input into the
+chart. Include each requested feed and sufficient history; there is no network fetching.
+Initialization validates/hashes once, then every fresh trial installs facts/bars/closes
+through the public C ABI with no file I/O.
 Index/CSV/setter refusal is exit 1 with `--symbol-feeds:`, before any terminal trial output.
 **`input.symbol` search dimensions are refused (D7)**; such inputs may be fixed only.
 This requires engine/codegen **>= 1.1.0**. The pinned submodules meet this requirement.
@@ -265,9 +287,13 @@ cross-checks the cheap marker/key/hash/version fields. Unknown versions still re
 genuine capability check. Treat third-party builders as part of your trust boundary.
 
 Results record `applied_runtime.symbol_feeds` and `runtime_sha256`. Warm JSON/JSONL/v2
-refuse changed/added/removed feeds or facts; relocating identical files is safe. Empty/omitted
-feeds preserve prior grid/random result content and warm-v2 bytes, except the release-version
-marker. TPE additionally exposes `numeric_build_identity` and `parent_numeric_build_identity`
+refuse changed/added/removed feeds or facts; relocating identical files is safe. Results of an
+earlier version can't be continued once the index holds facts or `own_feeds` that it didn't
+read. A dataset's finer bars (`aux_security_feed`) are part of the same record, and a
+`trade_start_ms` is recorded as `applied_runtime.trade_start_ms`.
+Empty/omitted feeds preserve prior grid/random result content and warm-v2 bytes, except
+the release-version marker. TPE additionally exposes `numeric_build_identity` and
+`parent_numeric_build_identity`
 (also in `warm_start` provenance); the parent is null when no compatible-version checkpoint
 was compared. `restored_sampler_state` requires equal, non-null parent/child identities.
 Since 0.9.0, TPE uses pinned, correctly-rounded CORE-MATH binary64 kernels instead of
@@ -317,15 +343,15 @@ python3 tests/test_symbol_feeds_e2e.py --native build/bin/pineforge-hpo-native \
 
 Runtime/plugin gitlinks remain pinned. Evidence and fixture/artifact hashes stay under build.
 
-`mincontract` (since 0.3.1) is the instrument's lot-size grid (TradingView
-`syminfo.mincontract`). Pass the catalog object as is: a number is applied to the
-engine as the metadata keys `qty_step` (the engine floors order quantities to this
-grid, so a percent-of-equity strategy no longer books sub-lot trades) and
-`mincontract` (what `syminfo.mincontract` reads in the script), before `mintick`;
-absent or `null` means no grid and no call. In the object that is read, any other
-value (zero, negative, string, boolean, array, object, or a number outside the double
-range such as `1e999` or `1e-400`) is an initialization error with the message
-`syminfo.mincontract must be a positive finite number` (exit 1, no trial runs). Bare
+`qty_step` and `mincontract` are the instrument's lot sizes. Pass the catalog object as
+is: each number is applied to the engine as the metadata key of its own name, before
+`mintick`. `mincontract` is the smallest tradable quantity (what `syminfo.mincontract`
+reads in the script). The engine cuts order quantities to `qty_step`, or to
+`mincontract` when there is no `qty_step`, so a percent-of-equity strategy books no
+sub-lot trades. Absent or `null` means no value and no call. In the object that is read,
+any other value (zero, negative, string, boolean, array, object, or a number outside the
+double range such as `1e999` or `1e-400`) is an initialization error with a message such
+as `syminfo.mincontract must be a positive finite number` (exit 1, no trial runs). Bare
 `NaN` and `Infinity` are not JSON: the parser rejects them first (exit 1,
 `invalid JSON at byte N`, which does not name the key).
 
@@ -340,29 +366,56 @@ through `strategy_set_syminfo_metadata` as `series_origin_ms`, after `qty_step` 
 Other values fail initialization (exit 1) with
 `syminfo.series_origin_ms must be a positive integer`.
 
-Applying the grid requires the plugin to export `strategy_set_syminfo_metadata`
-(declared in `pineforge.h`) and the engine to honour the `qty_step` key. A plugin
-without the export keeps working when neither `mincontract` nor `series_origin_ms`
-is declared; with either, each trial fails with a `trial_error` that names the key
-and the run exits 2 because no trial is feasible, instead of running without the
-grid or the declared origin.
+A plugin that doesn't export the setter that a member needs keeps working while no such
+member is declared. For the lot sizes and `series_origin_ms` that setter is
+`strategy_set_syminfo_metadata` (declared in `pineforge.h`). With such a member, each
+trial fails with a `trial_error` that names it, and the run exits 2 because no trial is
+feasible, instead of trading another market than the declared one.
 
 SIGTERM and SIGINT produce cooperative `cancelled` stops; a wall limit produces
 `deadline`. In-flight trials may finish, but unstarted candidates are not reported.
+This is how the native runner answers a signal. The Python `run` does not relay signals:
+Ctrl-C ends the runner at once and there is no result, and after a SIGTERM to the Python
+command alone the runner goes on by itself. Give `--trials-file FILE` to keep every finished
+trial on disk; a new study can go on from that file with `--warm-start`.
 Use the per-trial cap to bound a non-returning engine call. All trials now include
 `backtest.magnifier_sample_ticks_total`, including zero when no report is available.
 
 The existing statuses `ok`, `constraint_violation`, `objective_error`,
 `constraint_error`, `engine_error`, and `trial_error` remain unchanged;
 `trial_timeout` is added. The `stop_reason` set is `trial_budget_reached`,
-`search_space_exhausted`, `sampler_stopped`, `no_improvement`, `cancelled`, `deadline`, and
-`trial_timeout`. Exit codes are **0** when a best feasible trial exists, **1** for
+`search_space_exhausted`, `sampler_stopped`, `no_improvement`, `trial_failed`, `cancelled`,
+`deadline`, and `trial_timeout`. Exit codes are **0** when a best feasible trial exists, **1** for
 initialization/I/O errors, **2** when no trial is feasible, and **3** for a trial
-timeout even if an earlier trial was feasible. Cooperative stops, timeouts, and
+timeout, a failed trial with `--fail-fast`, or trials that ended because memory or disk space
+ran out, even if another trial was feasible. The
+Python `run` publishes the result with the exits 0, 2, and 3. Cooperative stops, timeouts, and
 permanent progress I/O failures write final JSON to stdout and `--output` when
 those destinations remain writable; a progress I/O failure then exits 1. Timeout
 output includes exactly one timed-out trial and excludes other still-running
 trials. Initialization or result-output failures can prevent final publication.
+
+The engine keeps the trades, orders and script maps of a run in memory up to its usual
+sizes, and writes what is more to files in `TMPDIR`, else `/tmp`, or in `/var/tmp` when that
+folder lies in memory. When the runs of all workers could need more than the machine, its
+container or a limit of the process (`ulimit -d` or `-v`) leaves, each run gets an equal part
+of it and writes the rest: the study takes longer, and its results are the same. That begins
+where less than about 1 GB is free for each worker, and there a long study can take up to a
+tenth longer even when no run fills its part. Set `PINEFORGE_MEMORY_LIMIT_BYTES` to choose
+the part of each run yourself, in bytes. A number below the engine's smallest limit gives
+that limit. The study writes a line to standard error when that happens, or when the strategy
+library's engine is too old to have such a limit.
+
+The lists, texts and objects that a script keeps stay in memory. When those of all workers
+need more than there is, the system can end the whole study, because all workers run in one
+program. Use fewer workers then, and `--trials-file`, which keeps the finished trials.
+
+With more than one worker, a trial that ends because memory or disk space ran out runs once
+more while no other trial runs, with the parts of all workers. If a trial still ends this way,
+the best trial was found among fewer trials than you asked for, and the study says so: it
+publishes its result, but exits 3 and writes a line to standard error. The result then has
+`trials_out_of_room`, the number of such trials, and `out_of_room_trial_ids`, the first 100 of
+them. Free some memory or disk space, or use fewer workers, and run the study again.
 
 `--no-improvement-trials N` stops after N ordered terminal trials without a strictly
 better feasible, finite objective. Both the native `run` command and the Python
@@ -383,14 +436,24 @@ Keep the seed, lag, artifact, data, objective, sampler configuration and numeric
 build fixed as well. Watchdog/output failures and observed cancellation/deadline
 take precedence; otherwise patience wins a tie with budget or exhaustion.
 
-Only enabled studies add `early_stop`: `patience_trials`, `trigger_trial_id` (null
-if untriggered), `drained_through_trial_id` (the last terminal ID consumed by ordered
-feedback, null if none), and `reference_scope: "part"`. External interruption can
-leave a partial drain. Disabled result/progress/trial and checkpoint formats are
-unchanged. See [the batching contract](docs/batching.md).
+`--fail-fast`, or `"fail_fast": true` in a study's `execution`, ends a study at its first
+failed trial: one with the status `engine_error`, `objective_error`, `constraint_error`, or
+`trial_error`. A trial that breaks a constraint or is pruned has not failed. As with
+patience, trials that were already proposed are finished and reported. `stop_reason` is then
+`trial_failed` and the exit code 3, even when there is a best trial. Without this option a
+failed trial is an ordinary row, and the study goes on.
 
-The wall-time and per-trial timeout controls are native-only. StudySpec's reserved
-`timeout_seconds` remains rejected, and the Python CLI does not relay signals.
+Only studies with patience or `--fail-fast` add `early_stop`: `patience_trials` (0 without
+patience), `trigger_trial_id` (null if untriggered), `drained_through_trial_id` (the last
+terminal ID consumed by ordered feedback, null if none), and `reference_scope: "part"`; with
+`--fail-fast` also `failed_trial_id`, the first failed trial (null if none). External
+interruption can leave a partial drain. Other result/progress/trial and checkpoint formats
+are unchanged. See [the batching contract](docs/batching.md).
+
+`"timeout_seconds": S` in a study's `execution` is the wall limit of the whole study, passed on
+as `--max-wall-seconds S`. A trial that still runs 30 seconds after the limit is recorded as
+`trial_timeout`, and the study then ends with exit 3 and the result of its finished trials. The
+per-trial timeout is native-only, and the Python CLI does not relay signals.
 Launchers can use public `pineforge_hpo.prepare_run(study_path, engine_root,
 cache_dir)` to obtain `(native_argv, artifact_json)` without starting the native
 process, then append native flags and execute directly. Optional keyword arguments
@@ -413,6 +476,11 @@ pineforge-hpo run study.json --warm-start parent.result.json > continued.result.
 pineforge-hpo warm-encode --spec study.json --input parent.result.json --output parent.warm
 pineforge-hpo run study.json --warm-start parent.warm > continued.result.json
 ```
+
+Continue a study with the release that began it; after an upgrade, start a new one. A
+continuation does not compare versions, and engine 2.0.0 gives some strategies other trades
+than 1.16.0: TPE would learn from scores that the new engine does not give, and grid and
+random would skip the combinations that the old one tried.
 
 `pineforge-hpo run` accepts `--trials-out all|best-k|none` and `--best-k N`
 (default 10); omitted flags preserve all-trial retention.
@@ -567,7 +635,7 @@ everything else). The Sharpe value is per period and unannualized; see
 
 Applications embedding the C++ library can instead implement
 `ObjectiveFn<Observation>`. The generic objective contract is independent of a PineForge
-report; the executable CLI currently resolves expression objectives only.
+report; the objective of a study file is always an expression.
 
 ## Interfaces and API documentation
 
@@ -635,7 +703,7 @@ For a reproducible study, keep all of the following fixed:
 
 - Pine source or precompiled artifact and its recorded artifact key;
 - engine ABI/runtime, `pineforge-codegen-oss`, compiler target, and exact compile flags;
-- OHLCV bytes, timeframes, timezone, fixed inputs, and strategy overrides;
+- OHLCV bytes, timeframes, timezone, trade start, fixed inputs, and strategy overrides;
 - objective, constraints, search-space declaration, and candidate policy;
 - sampler implementation/configuration, seed, batch size/lag, pruning policy, and trial budget.
 
@@ -701,7 +769,7 @@ Not implemented yet:
 - durable study storage, resume/checkpointing, or distributed workers;
 - conditional/hierarchical spaces, multi-objective Pareto optimization, and walk-forward
   orchestration;
-- executable resolution of registered custom C++ objectives.
+- custom C++ objectives in study files.
 
 Independent strategy reports must not be described as a shared-account simulation. See
 [`docs/plan.md`](docs/plan.md) for the staged roadmap.

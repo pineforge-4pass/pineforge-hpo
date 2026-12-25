@@ -1142,6 +1142,58 @@ class CliTests(unittest.TestCase):
                 with self.assertRaisesRegex(StudySpecError, "verify_bin"):
                     load_study_spec(self.study_path)
 
+    def test_dataset_trade_start_and_finer_bars_are_forwarded(self) -> None:
+        bars = {"id": "bars", "ohlcv": "bars.csv", "input_tf": "60"}
+        finer = {"aux_security_feed": "finer.csv", "aux_security_input_tf": "5"}
+
+        def command(dataset):
+            self._write_study(datasets=[dataset])
+            return _native_command(
+                load_study_spec(self.study_path),
+                native=self.native,
+                plugin=self.root / "strategy.dylib",
+                artifact_key="a" * 64,
+            )
+
+        given = command({**bars, **finer, "trade_start_ms": -5})
+        for flag, value in (
+            ("--trade-start-ms", "-5"),
+            ("--aux-security-feed", str((self.root / "finer.csv").resolve())),
+            ("--aux-security-input-tf", "5"),
+        ):
+            self.assertEqual(given[given.index(flag) + 1], value)
+        absent = command({**bars, "trade_start_ms": None})
+        self.assertNotIn("--trade-start-ms", absent)
+        self.assertNotIn("--aux-security-feed", absent)
+        self.assertNotIn("--aux-security-input-tf", absent)
+
+    def test_dataset_trade_start_and_finer_bars_refusals(self) -> None:
+        integer = "trade_start_ms: must be an integer"
+        together = "aux_security_feed and aux_security_input_tf must be set together"
+        finer = {"aux_security_feed": "finer.csv", "aux_security_input_tf": "5"}
+        for fields, message in (
+            ({"trade_start_ms": 1.5}, integer),
+            ({"trade_start_ms": True}, integer),
+            ({"trade_start_ms": "1"}, integer),
+            ({"trade_start_ms": 1 << 63}, integer),
+            ({"aux_security_feed": "finer.csv"}, together),
+            ({"aux_security_input_tf": "5"}, together),
+            ({**finer, "aux_security_feed": None}, "aux_security_feed: must be"),
+            ({**finer, "aux_security_input_tf": ""}, "aux_security_input_tf: must be"),
+        ):
+            with self.subTest(fields=fields):
+                bars = {"id": "bars", "ohlcv": "bars.csv", "input_tf": "60"}
+                self._write_study(datasets=[{**bars, **fields}])
+                with self.assertRaisesRegex(StudySpecError, message):
+                    load_study_spec(self.study_path)
+        self._write_study(
+            datasets=[{"id": "bars", "ohlcv": "bars.csv", "input_tf": "60", **finer}]
+        )
+        with self.assertRaisesRegex(
+            StudySpecError, r"aux_security_feed: file does not exist: .*finer\.csv"
+        ):
+            load_study_spec(self.study_path, require_files=True)
+
     def test_dataset_csv_and_binary_sources_are_mutually_exclusive(self) -> None:
         self._write_study(
             datasets=[
@@ -1222,6 +1274,29 @@ class CliTests(unittest.TestCase):
             artifact_key="a" * 64,
         )
         self.assertNotIn("--schedule", default)
+
+    def test_native_command_forwards_the_study_limits_only_when_set(self) -> None:
+        def command(**execution: object) -> list[str]:
+            self._write_study(
+                execution={"workers": 2, "isolation": "threads", **execution}
+            )
+            return _native_command(
+                load_study_spec(self.study_path),
+                native=self.native,
+                plugin=self.root / "strategy.dylib",
+                artifact_key="a" * 64,
+            )
+
+        default = command()
+        self.assertNotIn("--max-wall-seconds", default)
+        self.assertNotIn("--fail-fast", default)
+        self.assertEqual(command(timeout_seconds=None, fail_fast=False), default)
+        limited = command(timeout_seconds=90)
+        self.assertEqual(limited[limited.index("--max-wall-seconds") + 1], "90.0")
+        self.assertNotIn("--fail-fast", limited)
+        stopping = command(fail_fast=True)
+        self.assertNotIn("--max-wall-seconds", stopping)
+        self.assertEqual(stopping.count("--fail-fast"), 1)
 
     def test_candidate_policy_maps_to_native(self) -> None:
         document = json.loads(self.study_path.read_text(encoding="utf-8"))
@@ -1682,31 +1757,47 @@ class CliTests(unittest.TestCase):
         builder_type.return_value.build.return_value = self._artifact()
         calendar = self._session_calendar()
         syminfo = self.root / "symbol.json"
-        syminfo.write_text(
-            json.dumps({"syminfo": {"mintick": 0.01, "symbol_calendar_days": 0}}),
-            encoding="utf-8",
-        )
-        before = self._tree_bytes()
-        stdout, stderr = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-            returned = main(
-                self._run_arguments(
-                    "--syminfo", str(syminfo), "--session-calendar", str(calendar)
-                )
-            )
         message = (
             f"--session-calendar cannot be combined with --syminfo {syminfo.resolve()}"
             ", which already holds symbol_calendar_ keys"
         )
-        self.assertEqual(returned, 1)
-        self.assertEqual(
-            json.loads(stdout.getvalue())["failure"],
-            {"origin": "hpo", "code": "hpo_cli_usage", "args": {}, "exit_code": 1},
-        )
-        self.assertEqual(stderr.getvalue().count(message), 1)
-        builder_type.return_value.build.assert_not_called()
-        run.assert_not_called()
-        self.assertEqual(self._tree_bytes(), before)
+        for keys in (
+            {"symbol_calendar_days": 0},
+            {"syminfo_metadata": {"employees": 7, "symbol_calendar_days": 0}},
+        ):
+            with self.subTest(keys=keys):
+                syminfo.write_text(
+                    json.dumps({"syminfo": {"mintick": 0.01, **keys}}),
+                    encoding="utf-8",
+                )
+                before = self._tree_bytes()
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with (
+                    contextlib.redirect_stdout(stdout),
+                    contextlib.redirect_stderr(stderr),
+                ):
+                    returned = main(
+                        self._run_arguments(
+                            "--syminfo",
+                            str(syminfo),
+                            "--session-calendar",
+                            str(calendar),
+                        )
+                    )
+                self.assertEqual(returned, 1)
+                self.assertEqual(
+                    json.loads(stdout.getvalue())["failure"],
+                    {
+                        "origin": "hpo",
+                        "code": "hpo_cli_usage",
+                        "args": {},
+                        "exit_code": 1,
+                    },
+                )
+                self.assertEqual(stderr.getvalue().count(message), 1)
+                builder_type.return_value.build.assert_not_called()
+                run.assert_not_called()
+                self.assertEqual(self._tree_bytes(), before)
 
     @mock.patch("pineforge_hpo.cli._run_native")
     @mock.patch("pineforge_hpo.cli.ArtifactBuilder")
@@ -2477,7 +2568,7 @@ class CliTests(unittest.TestCase):
         with self.assertRaisesRegex(CliError, "above the Pine input maximum"):
             _validate_manifest_inputs(study, inputs)
 
-    def test_unsupported_override_and_execution_controls_fail_at_startup(self) -> None:
+    def test_unsupported_overrides_fail_at_startup(self) -> None:
         study = load_study_spec(self.study_path)
         study.strategy.strategy_overrides["unknown"] = 1
         with self.assertRaisesRegex(CliError, "unsupported strategy overrides"):
@@ -2493,22 +2584,6 @@ class CliTests(unittest.TestCase):
         with self.assertRaisesRegex(CliError, "initial_capital must be positive"):
             _native_command(
                 study,
-                native=self.native,
-                plugin=self.root / "strategy.dylib",
-                artifact_key="a" * 64,
-            )
-
-        self._write_study(
-            execution={
-                "workers": 2,
-                "isolation": "threads",
-                "timeout_seconds": 1,
-            }
-        )
-        timed = load_study_spec(self.study_path)
-        with self.assertRaisesRegex(CliError, "timeout_seconds is not implemented"):
-            _native_command(
-                timed,
                 native=self.native,
                 plugin=self.root / "strategy.dylib",
                 artifact_key="a" * 64,

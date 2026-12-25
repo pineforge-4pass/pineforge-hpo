@@ -144,7 +144,8 @@ pfh_return_stats_identity(
 The helper creates the custom target `<target>_return_stats_identity`. Each consumer gets a
 dependency on it and the per-configuration output directory as a private include directory. The
 target runs `cmake/GenerateReturnStatsIdentity.cmake` on every build. It rewrites its three
-outputs only when their bytes change, so an unchanged build does not recompile its consumers.
+outputs only when their bytes change, so an unchanged build does not recompile its consumers. A
+build that changes the identity recompiles them itself, also with Ninja.
 Outputs in the per-configuration directory (`PFH_RETURN_STATS_IDENTITY_DIRECTORY`):
 
 | File | Content |
@@ -195,14 +196,15 @@ An unbound build carries only the header line, `contract=`, `capability=unbound`
 
 ## Integration calls for the root build
 
-The reducer files exist in the repository: `src/core/return_stats.cpp` and
-`include/pineforge/hpo/return_stats.hpp`; the source includes nothing but that header and
+The reducer files exist in the repository: `src/core/return_stats.cpp`, `src/core/chart_months.cpp`
+(the months of a chart timezone), `src/core/civil_calendar.hpp` and
+`include/pineforge/hpo/return_stats.hpp`; the sources include nothing but these headers and
 standard headers. In the root `CMakeLists.txt`, after `pineforge_hpo_core` is defined and after
 the last assignment to `CMAKE_CXX_FLAGS` and its per-configuration variants:
 
 ```cmake
 include(cmake/ReturnStatsIdentity.cmake)
-target_sources(pineforge_hpo_core PRIVATE src/core/return_stats.cpp)
+target_sources(pineforge_hpo_core PRIVATE src/core/return_stats.cpp src/core/chart_months.cpp)
 set(PFH_RSI_CONSUMERS "")
 foreach(consumer IN ITEMS pineforge_hpo_engine_adapter pineforge-hpo-native)
     if(TARGET ${consumer})
@@ -211,8 +213,8 @@ foreach(consumer IN ITEMS pineforge_hpo_engine_adapter pineforge-hpo-native)
 endforeach()
 pfh_return_stats_identity(
     TARGET pineforge_hpo_core
-    SOURCES src/core/return_stats.cpp
-    HEADERS include/pineforge/hpo/return_stats.hpp
+    SOURCES src/core/return_stats.cpp src/core/chart_months.cpp
+    HEADERS include/pineforge/hpo/return_stats.hpp src/core/civil_calendar.hpp
     CONTRACT "pineforge-hpo-return-stats/v1"
     SOURCE_OPTIONS -fno-fast-math -ffp-contract=off -frounding-math -fno-builtin -fno-lto
     CONSUMERS ${PFH_RSI_CONSUMERS})

@@ -45,6 +45,12 @@ struct FakeStrategy {
     std::map<std::string, double> metadata;
     std::map<std::string, std::string> symbol_facts;
     std::map<std::string, std::vector<pf_bar_t>> symbol_feeds;
+    std::map<std::string, std::vector<pf_bar_t>> chart_feeds;
+    int64_t trade_start_ms = 0;
+    // Lent, not copied: the run reads the caller's own rows.
+    const pf_bar_t* finer_bars = nullptr;
+    int finer_count = 0;
+    std::string finer_timeframe;
     bool scratch_tables_installed = false;
 };
 
@@ -186,7 +192,12 @@ PF_API void strategy_set_chart_timezone(pf_strategy_t strategy, const char* time
 #endif
 
 #if !defined(PINEFORGE_HPO_FAKE_PLUGIN_NO_METADATA)
-// Lot-grid and series-origin metadata follow inputs/overrides and precede mintick.
+// As a script with `use_bar_magnifier = true`; every other library lacks this export.
+PF_API int strategy_declares_bar_magnifier() {
+    return 1;
+}
+
+// Metadata numbers and text members follow inputs/overrides and precede mintick.
 PF_API void strategy_set_syminfo_metadata(pf_strategy_t strategy, const char* key, double value) {
     auto* state = fake(strategy);
     state->syminfo_order_error |= state->syminfo_stage != 0;
@@ -197,6 +208,14 @@ PF_API void strategy_set_syminfo_metadata(pf_strategy_t strategy, const char* ke
     std::snprintf(text, sizeof(text), "=%.17g", value);
     const std::lock_guard<std::mutex> lock(metadata_mutex);
     metadata_log.push_back(std::string(key != nullptr ? key : "") + text);
+}
+
+// As in the engine, an unknown member and a malformed value get a status and no error text.
+PF_API int strategy_set_syminfo_string(pf_strategy_t strategy, const char* key, const char* value) {
+    auto* state = fake(strategy);
+    state->syminfo_order_error |= state->syminfo_stage != 0;
+    state->syminfo_calls += std::string(key) + '=' + value + ' ';
+    return std::strcmp(key, "unknown") == 0 || std::strcmp(value, "REFUSE") == 0 ? -1 : 0;
 }
 #endif
 
@@ -234,6 +253,23 @@ PF_API void strategy_set_syminfo_session(pf_strategy_t strategy, const char* val
 }
 
 #if !defined(PINEFORGE_HPO_FAKE_PLUGIN_NO_METADATA)
+PF_API int strategy_add_syminfo_session_correction(pf_strategy_t strategy, int32_t date,
+                                                   const char* session) {
+    auto* state = fake(strategy);
+    state->syminfo_order_error |= state->syminfo_stage > 5;
+    state->syminfo_stage = 5;
+    state->syminfo_calls += "correction " + std::to_string(date) + ' ' + session + ' ';
+    return std::strcmp(session, "REFUSE") == 0 ? -1 : 0;
+}
+
+PF_API int strategy_add_syminfo_session_holiday(pf_strategy_t strategy, int32_t date) {
+    auto* state = fake(strategy);
+    state->syminfo_order_error |= state->syminfo_stage > 6;
+    state->syminfo_stage = 6;
+    state->syminfo_calls += "holiday " + std::to_string(date) + ' ';
+    return date == 19000230 ? -1 : 0;
+}
+
 PF_API int strategy_set_syminfo_tick_table(pf_strategy_t strategy, const double* thresholds,
                                           const double* ticks, int count) {
     if (!strategy || !thresholds || !ticks || count <= 0)
@@ -247,6 +283,23 @@ PF_API int strategy_set_syminfo_tick_table(pf_strategy_t strategy, const double*
     call << ' ' << ticks[count];
     state->syminfo_calls += call.str();
     return state->inputs.count("RefuseTickTable") ? 7 : 0;
+}
+
+PF_API int strategy_set_currency_rate_series(pf_strategy_t strategy, const char* from,
+                                             const char* to, const int64_t* times,
+                                             const double* rates, int64_t count) {
+    if (!strategy || !from || !to || count < 0 || (count > 0 && (!times || !rates)))
+        return -1;
+    auto* state = fake(strategy);
+    state->syminfo_order_error |= state->syminfo_stage > 7;
+    state->syminfo_stage = 7;
+    std::ostringstream call;
+    call.precision(17);
+    call << "rates " << from << ' ' << to << ' ';
+    for (int64_t i = 0; i < count; ++i)
+        call << times[i] << '=' << rates[i] << ' ';
+    state->syminfo_calls += call.str();
+    return std::strcmp(from, to) == 0 ? -1 : 0;
 }
 
 PF_API int strategy_set_symbol_facts(pf_strategy_t strategy, const char* key,
@@ -277,9 +330,45 @@ PF_API int strategy_set_symbol_feed(pf_strategy_t strategy, const char* key, con
     }
     return 0;
 }
+
+PF_API int strategy_set_native_security_feed(pf_strategy_t strategy, const char* timeframe,
+                                             const pf_bar_t* bars, int count) {
+    record_scratch("chart_feed");
+    if (std::strcmp(timeframe, "7") == 0) {
+        fake(strategy)->error = "deliberate chart feed refusal";
+        return -1;
+    }
+    if (count < 0 || (count && !bars))
+        return -1;
+    fake(strategy)->chart_feeds[timeframe].assign(bars, bars + count);
+    return 0;
+}
+
+PF_API void strategy_set_trade_start_time(pf_strategy_t strategy, int64_t timestamp_ms) {
+    record_scratch("trade_start");
+    fake(strategy)->trade_start_ms = timestamp_ms;
+}
+
+PF_API int strategy_set_aux_security_feed_borrowed_v1(pf_strategy_t strategy, const pf_bar_t* bars,
+                                                      int count, const char* timeframe) {
+    record_scratch("finer_bars");
+    auto* state = fake(strategy);
+    if (std::strcmp(timeframe, "REFUSE") == 0) {
+        state->error = "deliberate finer bars refusal";
+        state->error_code = "security_feed_refused";
+        return -1;
+    }
+    state->finer_bars = bars;
+    state->finer_count = count;
+    state->finer_timeframe = timeframe;
+    return 0;
+}
 #endif
 
-PF_API void run_backtest_full(pf_strategy_t strategy,
+#ifndef PFH_FAKE_BACKTEST
+#define PFH_FAKE_BACKTEST run_backtest_full
+#endif
+PF_API void PFH_FAKE_BACKTEST(pf_strategy_t strategy,
                               pf_bar_t* bars,
                               int bar_count,
                               const char* input_timeframe,
@@ -477,6 +566,15 @@ PF_API void run_backtest_full(pf_strategy_t strategy,
         for (const auto& bar : feed.second)
             feed_bonus += bar.close;
     }
+    for (const auto& feed : state->chart_feeds) {
+        for (const auto& bar : feed.second)
+            feed_bonus += 10.0 * bar.close;
+    }
+    if (state->finer_timeframe == "15S") {
+        for (int index = 0; index < state->finer_count; ++index)
+            feed_bonus += 100.0 * state->finer_bars[index].close;
+    }
+    feed_bonus += static_cast<double>(state->trade_start_ms);
     double score = sequence_score.empty()
         ? static_cast<double>(length) + initial_capital / 1'000.0 + timezone_bonus +
               symbol_bonus + metadata_bonus + feed_bonus
@@ -811,8 +909,10 @@ PF_API void fake_scratch_refuse(const char* code, const char* args) {
 #include <functional>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -864,6 +964,40 @@ void require_near(double actual, double expected, const std::string& message) {
         throw std::runtime_error(message + ": expected " + std::to_string(expected) + ", got " +
                                  std::to_string(actual));
     }
+}
+
+void test_plugin_entries(const std::string& mode, const std::filesystem::path& path) {
+    if (mode == "current") {
+        StrategyPlugin plugin(path);
+        pineforge::hpo::detail::TrialResources trial(plugin, plugin.create_strategy());
+        pf_bar_t bar{};
+        plugin.run_backtest_full(trial.strategy(), &bar, 1, "1", "1", false, 0, {},
+                                 &trial.report);
+        require(plugin.last_error(trial.strategy()).empty(), "current ABI backtest failed");
+        require(trial.report.total_trades == 38, "backtest did not use the created handle");
+        return;
+    }
+
+    require(mode == "old" || mode == "missing", "unknown plugin test");
+    const bool old = mode == "old";
+    const auto abi = std::to_string(PF_ABI_VERSION);
+    const auto expected = old ? "has PineForge ABI version 7, expected " + abi
+                              : "missing required symbol 'report_free'";
+    try {
+        StrategyPlugin plugin(path);
+    } catch (const pineforge::hpo::HpoError& error) {
+        const auto reason = error.args().find("reason");
+        const std::string message = error.what();
+        require(error.code() == "hpo_plugin_invalid" && reason != error.args().end() &&
+                    std::get<std::string>(reason->second.value()) == (old ? "abi" : "symbols"),
+                "wrong plugin refusal: " + message);
+        require(message.find(expected) != std::string::npos, "wrong diagnostic: " + message);
+        if (old)
+            require(message.find("missing required symbol") == std::string::npos,
+                    "looked past the ABI probe");
+        return;
+    }
+    throw std::runtime_error("accepted an incompatible plugin");
 }
 
 void require_metric(const pineforge::hpo::ReportSnapshot& report,
@@ -997,6 +1131,20 @@ void test_dataset_loader() {
     require_near(dataset.bars()[0].close, 101.0, "integer-form CSV close mapping failed");
     require_near(dataset.bars()[0].volume, 10.0, "integer-form CSV volume mapping failed");
     require(dataset.bars()[1].timestamp == 1'700'000'060'000LL, "CSV timestamp mapping failed");
+
+    // A market without volumes.
+    TemporaryCsv without_volume("timestamp,open,high,low,close,volume\n"
+                                "1700000000000,100,102,99,101,NaN\n"
+                                "1700000060000,101,103,100,102, nan \n");
+    const Dataset index = Dataset::load_csv(without_volume.path());
+    require(index.size() == 2 && std::isnan(index.bars()[0].volume) &&
+                std::isnan(index.bars()[1].volume),
+            "a CSV volume that is no number did not arrive as NaN");
+    for (const std::string row : {"100,nan,99,101,10", "100,102,99,101,inf", "100,102,99,101,"}) {
+        TemporaryCsv bad("timestamp,open,high,low,close,volume\n1700000000000," + row + "\n");
+        require_throws_containing([&] { (void)Dataset::load_csv(bad.path()); },
+                                  "value on line 2", "a CSV row without its numbers was accepted");
+    }
 
     std::vector<pf_bar_t> unordered(2);
     unordered[0].timestamp = 20;
@@ -1152,6 +1300,25 @@ void test_trial_executor(const std::filesystem::path& plugin_path) {
     require(counters.outstanding_reports() == 0, "engine report leaked after trial");
     require(counters.lifetime_violations() == 0, "strategy was freed before its report arrays");
     require(counters.reused_handle_runs() == 0, "a strategy handle was reused across trials");
+}
+
+void test_bar_magnifier_setting(const std::filesystem::path& declaring_path,
+                                const std::filesystem::path& silent_path) {
+    // The fake strategy runs only with the magnifier on.
+    const std::string off = "backtest configuration was not forwarded";
+    const auto error = [](const std::filesystem::path& path, std::optional<bool> given) {
+        BacktestConfiguration configuration = test_configuration();
+        configuration.bar_magnifier = given;
+        TrialExecutor executor(std::make_shared<const StrategyPlugin>(path), test_dataset(),
+                               configuration);
+        return executor.execute({{"Length", "14"}}).error;
+    };
+    require(error(declaring_path, std::nullopt).empty(),
+            "without a setting, the script's declaration did not switch the magnifier on");
+    require(error(declaring_path, false) == off, "a given false did not switch it off");
+    require(error(silent_path, true).empty(), "a given true did not switch it on");
+    require(error(silent_path, std::nullopt) == off,
+            "the magnifier ran without a setting and without a declaration");
 }
 
 void test_trades_snapshot(const std::filesystem::path& plugin_path) {
@@ -1345,55 +1512,63 @@ void test_lot_grid_metadata(const std::filesystem::path& plugin_path) {
     auto plugin = std::make_shared<const StrategyPlugin>(plugin_path);
     FakeCounters counters(plugin_path);
 
-    // Inputs and overrides first; then qty_step, mincontract (same value), then mintick and the
-    // rest. The fake flags any other order, which fails the trial.
     pineforge::hpo::SymbolInfo full;
     full.mintick = 0.5;
     full.pointvalue = 2.0;
-    full.mincontract = 0.25;
     full.timezone = "UTC";
     full.session = "24x7";
-    counters.reset_metadata();
-    TrialExecutor with_grid(plugin, test_dataset(), lot_grid_configuration(full));
-    const auto gridded = with_grid.execute({{"Length", "14"}}, {{"initial_capital", "100000"}});
-    require(gridded.succeeded(), "lot-grid trial failed: " + gridded.error);
-    const std::vector<std::string> expected = {"qty_step=0.25", "mincontract=0.25"};
-    require(counters.metadata() == expected,
-            "mincontract was not applied as qty_step then mincontract, once each");
-    // 14 + 100 + (0.5 * 100 + 2 + 10 + 20) + 0.25 * 1000 + 0.25 * 10 = 448.5
-    require_near(gridded.report.net_profit, 448.5, "lot-grid trial result is wrong");
+    // Inputs and overrides first; then qty_step and mincontract, each only when it is given and
+    // with its own value; then mintick and the rest. The fake flags any other order, which fails
+    // the trial. It adds 1000 * qty_step + 10 * mincontract to 14 + 100 + (0.5 * 100 + 2 + 10 +
+    // 20) = 196.
+    struct Lot {
+        std::optional<double> qty_step;
+        std::optional<double> mincontract;
+        std::vector<std::string> calls;
+        double net_profit;
+    };
+    const std::vector<Lot> lots = {
+        {std::nullopt, std::nullopt, {}, 196.0},
+        {std::nullopt, 0.25, {"mincontract=0.25"}, 198.5},
+        {0.125, std::nullopt, {"qty_step=0.125"}, 321.0},
+        {0.125, 0.5, {"qty_step=0.125", "mincontract=0.5"}, 326.0},
+    };
+    for (const auto& lot : lots) {
+        pineforge::hpo::SymbolInfo info = full;
+        info.qty_step = lot.qty_step;
+        info.mincontract = lot.mincontract;
+        counters.reset_metadata();
+        TrialExecutor executor(plugin, test_dataset(), lot_grid_configuration(info));
+        const auto trial = executor.execute({{"Length", "14"}}, {{"initial_capital", "100000"}});
+        require(trial.succeeded(), "lot-size trial failed: " + trial.error);
+        require(counters.metadata() == lot.calls,
+                "qty_step and mincontract were not handed over as they are given");
+        require_near(trial.report.net_profit, lot.net_profit, "lot-size trial result is wrong");
+    }
 
-    // Only the grid: metadata is applied and no other symbol setter is called.
+    // Only the lot size: metadata is applied and no other symbol setter is called.
     pineforge::hpo::SymbolInfo only_grid;
     only_grid.mincontract = 0.125;
     counters.reset_metadata();
     TrialExecutor grid_only(plugin, test_dataset(), lot_grid_configuration(only_grid));
     const auto lone = grid_only.execute({{"Length", "14"}}, {{"initial_capital", "100000"}});
     require(lone.succeeded(), "grid-only trial failed: " + lone.error);
-    const std::vector<std::string> grid_only_calls = {"qty_step=0.125", "mincontract=0.125"};
-    require(counters.metadata() == grid_only_calls,
+    require(counters.metadata() == std::vector<std::string>{"mincontract=0.125"},
             "grid-only symbol info applied the wrong metadata");
-    require_near(lone.report.net_profit, 14.0 + 100.0 + 125.0 + 1.25, "grid-only result is wrong");
+    require_near(lone.report.net_profit, 14.0 + 100.0 + 1.25, "grid-only result is wrong");
 
-    // No mincontract: no metadata call at all, the other setters unchanged.
-    pineforge::hpo::SymbolInfo no_grid = full;
-    no_grid.mincontract.reset();
-    counters.reset_metadata();
-    TrialExecutor without_grid(plugin, test_dataset(), lot_grid_configuration(no_grid));
-    const auto plain = without_grid.execute({{"Length", "14"}}, {{"initial_capital", "100000"}});
-    require(plain.succeeded(), "gridless trial failed: " + plain.error);
-    require(counters.metadata().empty(), "a metadata call was made without mincontract");
-    require_near(plain.report.net_profit, 14.0 + 100.0 + 82.0, "gridless result is wrong");
-
-    // Invalid grids never reach the plugin.
-    for (const double bad : {0.0, -0.25, std::nan(""), HUGE_VAL, -HUGE_VAL}) {
-        pineforge::hpo::SymbolInfo invalid = full;
-        invalid.mincontract = bad;
-        counters.reset_metadata();
-        TrialExecutor rejected(plugin, test_dataset(), lot_grid_configuration(invalid));
-        require_throws_containing([&] { (void)rejected.execute({{"Length", "14"}}); },
-                                  "finite and positive", "invalid mincontract was accepted");
-        require(counters.metadata().empty(), "an invalid mincontract reached the plugin");
+    // Invalid sizes never reach the plugin.
+    for (const auto member :
+         {&pineforge::hpo::SymbolInfo::qty_step, &pineforge::hpo::SymbolInfo::mincontract}) {
+        for (const double bad : {0.0, -0.25, std::nan(""), HUGE_VAL, -HUGE_VAL}) {
+            pineforge::hpo::SymbolInfo invalid = full;
+            invalid.*member = bad;
+            counters.reset_metadata();
+            TrialExecutor rejected(plugin, test_dataset(), lot_grid_configuration(invalid));
+            require_throws_containing([&] { (void)rejected.execute({{"Length", "14"}}); },
+                                      "finite and positive", "an invalid lot size was accepted");
+            require(counters.metadata().empty(), "an invalid lot size reached the plugin");
+        }
     }
     require(counters.active_handles() == 0, "strategy handle leaked after lot-grid trials");
     require(counters.lifetime_violations() == 0, "lot-grid failure broke teardown ordering");
@@ -1443,6 +1618,36 @@ void test_missing_metadata_symbol(const std::filesystem::path& plugin_path) {
                       std::string::npos;
     }
     require(refused, "declared origin did not require the metadata setter with a typed error");
+    // Every other member names itself and the setter it needs.
+    using Info = pineforge::hpo::SymbolInfo;
+    const std::vector<std::pair<std::function<void(Info&)>, std::string>> members = {
+        {[](Info& wanted) { wanted.qty_step = 0.25; },
+         "syminfo.qty_step needs strategy_set_syminfo_metadata"},
+        {[](Info& wanted) { wanted.metadata = {{"employees", 7.0}}; },
+         "syminfo.employees needs strategy_set_syminfo_metadata"},
+        {[](Info& wanted) { wanted.strings = {{"country", "US"}}; },
+         "syminfo.country needs strategy_set_syminfo_string"},
+        {[](Info& wanted) { wanted.session_corrections = {{20291224, "0930-1300"}}; },
+         "syminfo.session_corrections needs strategy_add_syminfo_session_correction"},
+        {[](Info& wanted) { wanted.session_holidays = {20291225}; },
+         "syminfo.session_holidays needs strategy_add_syminfo_session_holiday"},
+        {[](Info& wanted) { wanted.currency_rates = {{"EUR", "JPY", {1}, {160.25}}}; },
+         "syminfo.currency_rates needs strategy_set_currency_rate_series"},
+    };
+    for (const auto& member : members) {
+        Info wanted;
+        member.first(wanted);
+        TrialExecutor executor(plugin, test_dataset(), lot_grid_configuration(wanted));
+        require_throws_containing([&] { (void)executor.execute({{"Length", "14"}}); },
+                                  member.second, "a symbol member ran without its setter");
+    }
+    // The record's other fields go where the plugin can take them; the report only warns where it
+    // can't.
+    Info others;
+    others.other_fields = {{"description", std::string("ACME")}, {"pricescale", 100.0}};
+    TrialExecutor without(plugin, test_dataset(), lot_grid_configuration(others));
+    const auto kept = without.execute({{"Length", "14"}});
+    require(kept.succeeded(), "other fields failed a plugin without their setters: " + kept.error);
     require(counters.active_handles() == 0,
             "strategy handle leaked after missing-metadata failure");
     require(counters.lifetime_violations() == 0,
@@ -1453,6 +1658,7 @@ void test_series_origin_metadata(const std::filesystem::path& plugin_path) {
     auto plugin = std::make_shared<const StrategyPlugin>(plugin_path);
     FakeCounters counters(plugin_path);
     pineforge::hpo::SymbolInfo info;
+    info.qty_step = 0.25;
     info.mincontract = 0.25;
     info.series_origin_ms = 1700000000000;
     info.mintick = 0.5;
@@ -1566,6 +1772,197 @@ void test_session_calendar_metadata(const std::filesystem::path& plugin_path) {
     require(counters.active_handles() == 0, "session-calendar trials leaked a strategy handle");
     require(counters.lifetime_violations() == 0,
             "session-calendar trials broke teardown ordering");
+}
+
+void test_symbol_members(const std::filesystem::path& plugin_path) {
+    using pineforge::hpo::SymbolInfo;
+    auto plugin = std::make_shared<const StrategyPlugin>(plugin_path);
+    FakeCounters counters(plugin_path);
+    // Invented days: one closes early, two are without trading. A later entry of the same name
+    // follows the earlier one, so the engine keeps it.
+    SymbolInfo info;
+    info.qty_step = 0.125;
+    info.mincontract = 0.5;
+    info.series_origin_ms = 1893456000000;
+    info.session_calendar = {{1893594600000, 1893618000000}};
+    info.strings = {
+        {"country", "US"}, {"session_kind", "regular"}, {"unknown", "x"}, {"country", "TW"}};
+    info.metadata = {{"employees", 7.0}, {"mincontract", 0.25}};
+    info.mintick = 0.5;
+    info.pointvalue = 2.0;
+    info.timezone = "UTC";
+    info.session = "24x7";
+    info.session_corrections = {{20291224, "0930-1300"}};
+    info.session_holidays = {20291225, 20300101};
+    info.currency_rates = {{"EUR", "JPY", {1700000000000, 1700086400000}, {160.25, 161.0}},
+                           {"GBP", "USD", {}, {}}};
+    info.other_fields = {{"sector", std::string("Technology")}, {"employees", 3.0}};
+    info.variable_tick_size = std::make_shared<const pineforge::hpo::PriceTickTable>(
+        std::vector<double>{10.0}, std::vector<double>{0.25, 2.0});
+    TrialExecutor executor(plugin, test_dataset(), lot_grid_configuration(info));
+    const auto trial = executor.execute(
+        {{"Length", "14"},
+         {"ExpectedSymbolCalls",
+          "qty_step mincontract series_origin_ms symbol_calendar_days symbol_calendar_open:0 "
+          "symbol_calendar_close:0 sector=Technology employees "
+          "country=US session_kind=regular unknown=x country=TW "
+          "employees mincontract mintick pointvalue timezone session "
+          "correction 20291224 0930-1300 holiday 20291225 holiday 20300101 "
+          "rates EUR JPY 1700000000000=160.25 1700086400000=161 rates GBP USD "
+          "tick_table 0.25 10 2"}});
+    require(trial.succeeded(), "symbol members were not applied as given: " + trial.error);
+
+    // The members that decide when the script trades must be kept; another one that isn't kept
+    // changes nothing.
+    const auto run = [&](const SymbolInfo& wanted) {
+        TrialExecutor single(plugin, test_dataset(), lot_grid_configuration(wanted));
+        return single.execute({{"Length", "14"}});
+    };
+    for (const std::string name : {"session_kind", "regular_hours", "extended_hours"}) {
+        SymbolInfo wanted;
+        wanted.strings = {{name, "REFUSE"}};
+        require_throws_containing([&] { (void)run(wanted); }, "the engine refused syminfo." + name,
+                                  "refused trading hours were ignored");
+    }
+    SymbolInfo unkept;
+    unkept.strings = {{"country", "REFUSE"}, {"unknown", "x"}};
+    const auto without = run(unkept);
+    require(without.succeeded(), "a text member that isn't kept failed the trial: " + without.error);
+    require_near(without.report.net_profit, 114.0, "a text member changed the result");
+    SymbolInfo early;
+    early.session_corrections = {{20291224, "REFUSE"}};
+    require_throws_containing([&] { (void)run(early); },
+                              "the engine refused syminfo.session_corrections date 20291224",
+                              "a refused early close was ignored");
+    SymbolInfo closed;
+    closed.session_holidays = {20291225, 19000230};
+    require_throws_containing([&] { (void)run(closed); },
+                              "the engine refused syminfo.session_holidays date 19000230",
+                              "a refused holiday was ignored");
+    SymbolInfo same_codes;
+    same_codes.currency_rates = {{"EUR", "EUR", {1}, {1.0}}};
+    require_throws_containing([&] { (void)run(same_codes); },
+                              "the engine refused syminfo.currency_rates from EUR to EUR",
+                              "a refused pair of currencies was ignored");
+    SymbolInfo uneven;
+    uneven.currency_rates = {{"EUR", "JPY", {1, 2}, {160.25}}};
+    require_throws_containing([&] { (void)run(uneven); }, "one rate for each time",
+                              "a pair without a rate for each time was accepted");
+    SymbolInfo code;
+    code.currency_rates = {{std::string("E\0R", 3), "JPY", {1}, {160.25}}};
+    require_throws_containing([&] { (void)run(code); }, "NUL", "a code with NUL was accepted");
+    SymbolInfo broken;
+    broken.strings = {{"country", std::string("U\0S", 3)}};
+    require_throws_containing([&] { (void)run(broken); }, "NUL", "a text with NUL was accepted");
+    require(counters.active_handles() == 0, "symbol members leaked a strategy handle");
+    require(counters.lifetime_violations() == 0, "symbol members broke teardown ordering");
+}
+
+void test_chart_feeds(const std::filesystem::path& plugin_path,
+                      const std::filesystem::path& legacy_path) {
+    using pineforge::hpo::SymbolFeeds;
+    auto plugin = std::make_shared<const StrategyPlugin>(plugin_path);
+    FakeCounters counters(plugin_path);
+    const auto dataset = test_dataset();
+    pineforge::hpo::SymbolFeed feed;
+    feed.timeframe = "1D";
+    feed.bars.assign(dataset->data(), dataset->data() + dataset->size());
+    for (const auto& bar : feed.bars)
+        feed.close_ms.push_back(bar.timestamp + 86'400'000);
+    // This configuration aggregates the chart from 1 to 5 minutes, which the bars of another
+    // symbol don't allow.
+    const auto configured = [](SymbolFeeds feeds) {
+        auto configuration = test_configuration();
+        configuration.chart_timezone.clear();
+        configuration.symbol_feeds = std::make_shared<const SymbolFeeds>(std::move(feeds));
+        return configuration;
+    };
+    TrialExecutor executor(plugin, dataset, configured({{"", {}, {feed}}}));
+    for (int repeat = 0; repeat < 2; ++repeat) {
+        const auto trial = executor.execute({{"Length", "14"}});
+        require(trial.succeeded(), "the chart's own feed failed a trial: " + trial.error);
+        // The fake adds ten times each close of a chart feed: 14 + 100 + 10 * (101 + 102).
+        require_near(trial.report.net_profit, 2144.0, "the chart's own feed did not arrive");
+    }
+    require_throws_containing(
+        [&] { TrialExecutor other(plugin, dataset, configured({{"TEST:OTHER", {}, {feed}}})); },
+        "request.security of another symbol needs the chart's own bars as input",
+        "another symbol's bars were accepted on an aggregated chart");
+    require_throws_containing(
+        [&] {
+            TrialExecutor facts(plugin, dataset,
+                                configured({{"", {{"currency", std::string("USD")}}, {feed}}}));
+        },
+        "takes its facts from the symbol info", "facts of the chart's own symbol were accepted");
+    feed.timeframe = "7";
+    require_throws_containing(
+        [&] { TrialExecutor refused(plugin, dataset, configured({{"", {}, {feed}}})); },
+        "the engine refused the chart's own feed at 7: deliberate chart feed refusal",
+        "a refused chart feed was accepted");
+    const auto legacy = std::make_shared<const StrategyPlugin>(legacy_path);
+    require_throws_containing(
+        [&] { TrialExecutor missing(legacy, dataset, configured({{"", {}, {feed}}})); },
+        "strategy library has no strategy_set_native_security_feed",
+        "a chart feed ran without its setter");
+    require(counters.active_handles() == 0, "chart feeds leaked a strategy handle");
+    require(counters.lifetime_violations() == 0, "chart feeds broke teardown ordering");
+}
+
+void test_trade_start_and_finer_bars(const std::filesystem::path& plugin_path,
+                                     const std::filesystem::path& legacy_path) {
+    using pineforge::hpo::EngineError;
+    StrategyPlugin source(plugin_path);
+    StrategyPlugin moved(std::move(source));
+    StrategyPlugin assigned(plugin_path);
+    assigned = std::move(moved);
+    auto plugin = std::make_shared<const StrategyPlugin>(std::move(assigned));
+    FakeCounters counters(plugin_path);
+    const auto configured = [](std::optional<std::int64_t> start, const std::string& timeframe) {
+        auto configuration = test_configuration();
+        configuration.chart_timezone.clear();
+        configuration.trade_start_ms = start;
+        if (!timeframe.empty()) {
+            configuration.aux_security_feed = test_dataset();
+            configuration.aux_security_input_timeframe = timeframe;
+        }
+        return configuration;
+    };
+    // The fake adds the start as a number, and 100 times each close of the finer bars.
+    for (const auto& [start, timeframe, profit] :
+         std::vector<std::tuple<std::optional<std::int64_t>, std::string, double>>{
+             {std::nullopt, "", 114.0},
+             {7000, "", 7114.0},
+             {-7000, "", -6886.0},
+             {std::nullopt, "15S", 20414.0},
+             {7000, "15S", 27414.0}}) {
+        TrialExecutor executor(plugin, test_dataset(), configured(start, timeframe));
+        for (int repeat = 0; repeat < 2; ++repeat) {
+            const auto trial = executor.execute({{"Length", "14"}});
+            require(trial.succeeded(), "a trade start or finer bars failed a trial: " + trial.error);
+            require_near(trial.report.net_profit, profit, "a trade start or finer bars got lost");
+        }
+    }
+    bool refused = false;
+    try {
+        TrialExecutor executor(plugin, test_dataset(), configured(std::nullopt, "REFUSE"));
+    } catch (const EngineError& error) {
+        refused = error.code() == "security_feed_refused" &&
+                  std::string(error.what()) == "--aux-security-feed: the engine refused the bars: "
+                                               "deliberate finer bars refusal";
+    }
+    require(refused, "finer bars that the engine refuses did not stop the study before a trial");
+    const auto legacy = std::make_shared<const StrategyPlugin>(legacy_path);
+    require_throws_containing(
+        [&] { TrialExecutor missing(legacy, test_dataset(), configured(7000, "")); },
+        "strategy library has no strategy_set_trade_start_time",
+        "a trade start was accepted without its setter");
+    require_throws_containing(
+        [&] { TrialExecutor missing(legacy, test_dataset(), configured(std::nullopt, "15S")); },
+        "strategy library has no strategy_set_aux_security_feed",
+        "finer bars were accepted without their setter");
+    require(counters.active_handles() == 0, "a trade start or finer bars leaked a strategy handle");
+    require(counters.lifetime_violations() == 0,
+            "a trade start or finer bars broke teardown ordering");
 }
 
 void test_optional_failure_symbols(const std::filesystem::path& legacy_path,
@@ -1824,6 +2221,12 @@ void test_jailed_handle_preparation(const std::filesystem::path& path,
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 3) {
+            std::cout << "will follow fixture: " << argv[2] << std::endl;
+            refuse_fixture_path(argv[2]);
+            test_plugin_entries(argv[1], argv[2]);
+            return 0;
+        }
         require(argc == 11, "usage: test_engine_adapter <legacy> <no-timezone> <no-metadata> "
                             "<coded> <status> <checked-no-getters> <bad-abi> "
                             "<scratch> <scratch-no-tables> <scratch-no-arena>");
@@ -1833,11 +2236,15 @@ int main(int argc, char** argv) {
             refuse_fixture_path(argv[index]);
         test_dataset_loader();
         test_trial_executor(argv[1]);
+        test_bar_magnifier_setting(argv[1], argv[3]);
         test_trades_snapshot(argv[4]);
         test_return_blocks_snapshot(argv[1]);
         test_lot_grid_metadata(argv[1]);
         test_series_origin_metadata(argv[1]);
         test_session_calendar_metadata(argv[1]);
+        test_symbol_members(argv[1]);
+        test_chart_feeds(argv[1], argv[3]);
+        test_trade_start_and_finer_bars(argv[4], argv[3]);
         test_missing_timezone_symbol(argv[2]);
         test_missing_metadata_symbol(argv[3]);
         test_optional_failure_symbols(argv[1], argv[4], argv[5]);

@@ -154,11 +154,13 @@ void validate_plan(const PlanResult& plan, const DatasetView& bounded,
     require(raw.trim_index <= raw.supplied_input_bars,
             "trim_index", "exceeds supplied_input_bars");
     // Engine selected_window_plan.hpp:96-109 gives the fields; the C contract at .h:67-68
-    // carries their equalities. The exact assignments are selected_window_plan.cpp:403-413
-    // and the wire checks are docker/selected_window_report.py:486-493.
+    // carries their equalities. The assignments are in plan_rows (selected_window_plan.cpp).
     // Subtraction after a bound check cannot wrap, unlike summing untrusted counts.
-    require(raw.fed_input_bars == raw.supplied_input_bars - raw.trim_index,
-            "fed_input_bars", "differs from supplied_input_bars - trim_index");
+    // When T lies inside a chart period, the engine takes that period as the last pre-roll bar
+    // and counts each input row by its own time, so it leaves no retained row uncounted. The
+    // bounds below accept fewer counted rows, never more; the run's own counts are compared.
+    require(raw.fed_input_bars <= raw.supplied_input_bars - raw.trim_index,
+            "fed_input_bars", "exceeds supplied_input_bars - trim_index");
     require(raw.preroll_input_bars <= raw.fed_input_bars,
             "preroll_input_bars", "exceeds fed_input_bars");
     require(raw.window_input_bars == raw.fed_input_bars - raw.preroll_input_bars,
@@ -183,11 +185,19 @@ void validate_plan(const PlanResult& plan, const DatasetView& bounded,
 
     validate_timestamps(raw, request);
     // These are input ROW endpoints, not the pre-roll group's potentially earlier open label.
-    // Engine selected_window_plan.cpp:419-429 assigns them from these exact supplied indices.
+    // plan_rows assigns them from these exact supplied indices. The window is the end of the
+    // supplied rows and starts at or after T; the pre-roll starts at trim_index and ends before
+    // T. If no row is skipped, these two rules put both ends exactly at the first row from T.
     const auto window_begin = lower_timestamp(bounded, request.start_ms);
-    require(raw.trim_index <= window_begin, "trim_index", "discards selected window rows");
-    require(raw.window_input_bars == bounded.size() - window_begin,
-            "window_input_bars", "differs from the number of rows at or after T");
+    require(raw.window_input_bars <= bounded.size() - window_begin,
+            "window_input_bars", "exceeds the number of rows at or after T");
+    // Both sums are bounded: window <= fed <= supplied - trim, and pre-roll <= fed.
+    const auto window_row = bounded.size() - static_cast<std::size_t>(raw.window_input_bars);
+    const auto preroll_end = static_cast<std::size_t>(raw.trim_index + raw.preroll_input_bars);
+    if (raw.preroll_input_bars != 0)
+        require(preroll_end <= window_begin, "preroll_input_bars", "includes rows at or after T");
+    else
+        require(preroll_end == window_row, "trim_index", "differs from the first window row");
     if (!bounded.empty()) {
         require(raw.supplied_first_data_ms == bounded.data()[0].timestamp,
                 "supplied_first_data_ms", "differs from the first supplied row");
@@ -198,12 +208,14 @@ void validate_plan(const PlanResult& plan, const DatasetView& bounded,
         require(raw.fed_first_data_ms ==
                     bounded.data()[static_cast<std::size_t>(raw.trim_index)].timestamp,
                 "fed_first_data_ms", "differs from the row at trim_index");
-        require(raw.fed_last_data_ms == bounded.data()[bounded.size() - 1].timestamp,
-                "fed_last_data_ms", "differs from the last supplied row");
+        // An empty window ends the fed rows at the pre-roll, even if skipped rows follow.
+        const auto fed_end = raw.window_input_bars != 0 ? bounded.size() : preroll_end;
+        require(raw.fed_last_data_ms == bounded.data()[fed_end - 1].timestamp,
+                "fed_last_data_ms", "differs from the last fed row");
     }
     if (raw.window_input_bars != 0) {
-        require(raw.window_first_data_ms == bounded.data()[window_begin].timestamp,
-                "window_first_data_ms", "differs from the first row at or after T");
+        require(raw.window_first_data_ms == bounded.data()[window_row].timestamp,
+                "window_first_data_ms", "differs from the first window row");
         require(raw.window_last_data_ms == bounded.data()[bounded.size() - 1].timestamp,
                 "window_last_data_ms", "differs from the last supplied row");
     }
@@ -229,11 +241,12 @@ SelectedPlan plan_selected_window(const WindowPlanHelper& helper, const DatasetV
     check_plan_status(plan, request);
     validate_plan(plan, bounded, request);
     const auto& raw = plan.raw;
-    // Validation proves trim_index <= bounded.size() and fed == size - trim, hence the
-    // retained tail ends exactly at bounded's end. Both casts and this addition are bounded.
-    const DatasetView retained(bounded.owner,
-                               bounded.begin + static_cast<std::size_t>(raw.trim_index),
-                               static_cast<std::size_t>(raw.fed_input_bars));
+    // Validation proves trim_index <= bounded.size(), so the cast, the addition and the
+    // subtraction are bounded. The retained tail always runs to bounded's end. A period that T
+    // cuts is in it as the last pre-roll bar, or lies before trim_index when no pre-roll is kept.
+    const auto trimmed_rows = static_cast<std::size_t>(raw.trim_index);
+    const DatasetView retained(bounded.owner, bounded.begin + trimmed_rows,
+                               bounded.size() - trimmed_rows);
     const SelectedExpectedCounts expected{
         raw.fed_input_bars, raw.fed_script_bars, raw.preroll_input_bars,
         raw.used_script_bars, raw.window_input_bars, raw.window_script_bars};

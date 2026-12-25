@@ -131,6 +131,7 @@ set_target_properties(pineforge_hpo_portable_math PROPERTIES
     C_STANDARD 11 C_STANDARD_REQUIRED ON INTERPROCEDURAL_OPTIMIZATION OFF)
 
 add_library(pineforge_hpo_core STATIC
+    src/core/chart_months.cpp
     src/core/dlib_sampler.cpp
     src/core/objective.cpp
     src/core/pruner.cpp
@@ -257,8 +258,8 @@ if(PFH_RSI_CONSUMER_TARGETS)
 endif()
 pfh_return_stats_identity(
     TARGET pineforge_hpo_core
-    SOURCES src/core/return_stats.cpp
-    HEADERS include/pineforge/hpo/return_stats.hpp
+    SOURCES src/core/return_stats.cpp src/core/chart_months.cpp
+    HEADERS include/pineforge/hpo/return_stats.hpp src/core/civil_calendar.hpp
     CONTRACT "pineforge-hpo-return-stats/v1"
     SOURCE_OPTIONS -fno-fast-math -ffp-contract=off -frounding-math -fno-builtin -fno-lto
     ${PFH_RSI_CONSUMER_ARGUMENTS})

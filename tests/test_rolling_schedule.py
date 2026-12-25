@@ -547,6 +547,33 @@ class RollingScheduleTests(unittest.TestCase):
                 self.assertLess(len(order), 64, "the study ran to its budget despite the latch")
                 self.assertEqual(result["stop_reason"], "no_improvement")
 
+    def test_rolling_fail_fast_ends_with_the_first_failed_trial(self) -> None:
+        """Fails if a trial is proposed after the first failed trial was fed back, if more than
+        workers - 1 trials are fed back after it, if a proposed trial is left unfinished, or if
+        the failed trial named is not the first one in completion_order."""
+        for workers in (1, 2, 4, 8):
+            with self.subTest(workers=workers):
+                completed = self.invoke("--schedule", "rolling", "--fail-fast",
+                                        "--fixed-input", "DelayMs", "4",
+                                        "--fixed-input", "SequenceScore",
+                                        "10,20,30,40,50,60,70,error",
+                                        workers=workers, sampler="random", trials=64)
+                self.assertEqual(completed.returncode, 3, completed.stderr + completed.stdout)
+                result = json.loads(completed.stdout)
+                self.assert_log(result, workers)
+                order = result["completion_order"]
+                statuses = {trial["trial_id"]: trial["status"] for trial in result["trials"]}
+                early_stop = result["early_stop"]
+                failed = early_stop["failed_trial_id"]
+                self.assertEqual(failed, next(entry for entry in order
+                                              if statuses[entry] == "engine_error"))
+                position = order.index(failed)
+                self.assertLessEqual(len(order) - 1 - position, workers - 1)
+                self.assertLessEqual(max(result["completed_before"]), position)
+                self.assertEqual(early_stop["drained_through_trial_id"], max(order))
+                self.assertLess(len(order), 64, "the study ran to its budget")
+                self.assertEqual(result["stop_reason"], "trial_failed")
+
     def test_rolling_deadline_stop_names_a_trial_that_ran(self) -> None:
         """Fails if a deadline stop does not drain the running trials into the log, or if
         drained_through_trial_id names a trial that is not in the result (a trial proposed but

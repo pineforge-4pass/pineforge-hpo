@@ -308,6 +308,18 @@ function(pfh_sobol_identity)
         cmake_language(EVAL CODE "${deferred_call})")
     endif()
 
+    # Ninja decides what to compile before this target has run. Named as an output of the target,
+    # a header that changes reaches sobol_identity.cpp in the same build; without that it would
+    # keep the identity of the build before. A multi-configuration generator binds no identity.
+    set(generated_header "")
+    if(NOT multi_config)
+        set(active_configuration none)
+        if(CMAKE_BUILD_TYPE)
+            set(active_configuration "${CMAKE_BUILD_TYPE}")
+        endif()
+        set(generated_header BYPRODUCTS
+            "${output_directory}/${active_configuration}/sobol_identity_generated.hpp")
+    endif()
     set(identity_target "${SI_TARGET}_sobol_identity")
     add_custom_target(${identity_target}
         COMMAND "${CMAKE_COMMAND}"
@@ -315,6 +327,7 @@ function(pfh_sobol_identity)
             "-DPFH_SOBOL_OUTPUT_DIR=${output_directory}/${configuration}"
             "-DPFH_SOBOL_CONTRACT=${PFH_SOBOL_CONTRACT_STRING}"
             -P "${PFH_SOBOL_GENERATOR_SCRIPT}"
+        ${generated_header}
         COMMENT "Binding the Sobol numeric build identity"
         VERBATIM)
     # TARGET compiles sobol_identity.cpp, which includes the generated header.

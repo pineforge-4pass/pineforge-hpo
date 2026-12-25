@@ -57,6 +57,13 @@ def _score(value: Any) -> bytes:
     return struct.pack("<d", value)
 
 
+def _names_feeds(index: Mapping[str, Any]) -> bool:
+    """Whether an index or a record names a symbol or bars of the chart's own symbol."""
+    return index.get("symbols") != {} or any(
+        index.get(name) for name in ("own_feeds", "aux_security_feed")
+    )
+
+
 def encode_warm_block(
     study: StudySpec,
     trials: Sequence[Mapping[str, Any]],
@@ -180,13 +187,12 @@ def encode_warm_block(
             symbol_feeds_record = records[0]
         if any(record != symbol_feeds_record for record in records):
             raise ValueError("symbol feeds differ between trial records")
-        empty_index = (
-            isinstance(study.symbol_feeds, Mapping)
-            and study.symbol_feeds.get("symbols") == {}
+        empty_index = isinstance(study.symbol_feeds, Mapping) and not _names_feeds(
+            study.symbol_feeds
         )
+        has_feeds = study.symbol_feeds is not None and not empty_index
         if (
-            study.symbol_feeds is not None
-            and not empty_index
+            (has_feeds or any(dataset.aux_security_feed for dataset in study.datasets))
             and symbol_feeds_record is None
             and data_context is None
         ):
@@ -198,7 +204,7 @@ def encode_warm_block(
             symbol_feeds_record, Mapping
         ):
             raise ValueError("symbol feeds record must be an object")
-        if symbol_feeds_record is not None and symbol_feeds_record.get("symbols") != {}:
+        if symbol_feeds_record is not None and _names_feeds(symbol_feeds_record):
             encoded = json.dumps(
                 symbol_feeds_record,
                 sort_keys=True,
@@ -278,15 +284,17 @@ def _feed_identity(record: Any) -> str | None:
         facts = symbol["facts"]
         if not isinstance(facts, dict) or not isinstance(symbol["feeds"], dict):
             raise ValueError("symbol feeds header facts and feeds must be objects")
-        if "mintick" in facts:
-            value = facts["mintick"]
+        for name in ("mintick", "pointvalue"):
+            if name not in facts:
+                continue
+            value = facts[name]
             if (
                 type(value) not in (int, float)
                 or not math.isfinite(value)
                 or value <= 0
             ):
-                raise ValueError("symbol feed mintick must be positive and finite")
-            facts["mintick"] = _real_bits(value)
+                raise ValueError(f"symbol feed {name} must be positive and finite")
+            facts[name] = _real_bits(value)
     return _dump(normalized)
 
 

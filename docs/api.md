@@ -129,16 +129,19 @@ from this site.
 
 ## Native runner controls
 
-The following native `run` flags are not StudySpec fields or Python CLI pass-throughs:
+Flags of the native `run`. A row says so when a study file or the Python `run` sets one too:
 
 | Flag | Semantics |
 | --- | --- |
 | `--seccomp` | Opt-in Linux process/exec denylist, off by default. Sets no-new-privs and installs before plugin `dlopen`, covering static initializers and later workers. Denies exec, process creation, `ptrace`, `process_vm_readv` and `process_vm_writev`; threads, files and sockets remain allowed. Unsupported platforms or failed installation refuse with `hpo_seccomp_unavailable`. Other cross-process reads (for example `/proc/<pid>/mem`) remain the outer jail's responsibility, along with filesystem, network, IPC and resource limits; see [the jailed profile](jailed-profile.md). |
-| `--syminfo FILE` | Flat or wrapped instrument JSON. Apply optional `mincontract`, `series_origin_ms`, positive finite `mintick`/`pointvalue`, and NUL-free `timezone`/`session` strings after inputs and overrides, in that order. Empty strings keep defaults; unrelated catalog keys are ignored. The Python `run` forwards `--syminfo FILE` unread. |
+| `--syminfo FILE` | The chart symbol's facts, as flat JSON or `{"syminfo": {...}}`, applied after inputs and overrides. The members and their order are those of the engine's own report, so a trial and the report of its settings trade the same market; the table below lists them, and every other text and number of the file is a field of the market that the script reads by name. The Python `run` forwards `--syminfo FILE` unread. |
 | `--session-calendar FILE` | Engine session calendar JSON (`pineforge-symbol-calendar/v1`), applied as the engine's `symbol_calendar_*` metadata keys after `series_origin_ms` and before `mintick`; rules below. The Python `run` checks and forwards `--session-calendar FILE`. |
-| `--symbol-feeds FILE` | Release-harness JSON index for fixed other-symbol reads. CSV paths are relative to the index; values are validated/hashed once and installed into each fresh trial. Also accepted by `space-info` and `warm-encode`; overrides work.json's `symbol_feeds`. String-input search requires engine/codegen >= 1.1.0 metadata; `input.symbol` dimensions are refused (D7). |
+| `--symbol-feeds FILE` | Release-harness JSON index for fixed other-symbol reads and for the chart's own bars of higher timeframes (`own_feeds`). CSV paths are relative to the index; values are validated/hashed once and installed into each fresh trial. Also accepted by `space-info` and `warm-encode`; overrides work.json's `symbol_feeds`. String-input search requires engine/codegen >= 1.1.0 metadata; `input.symbol` dimensions are refused (D7). |
+| `--trade-start-ms MS` | Unix milliseconds, as the option of the same name of the engine's report. The script runs and warms up on earlier bars, but its order commands have no effect there. A study file sets it as the dataset's `trade_start_ms`. |
+| `--aux-security-feed FILE`, `--aux-security-input-tf TF` | CSV bars of the chart's own symbol for the script's `request.security` calls, and their timeframe, as the options of the same names of the engine's report; both or neither. The timeframe must be finer than the chart's and divide it evenly. The chart and its fills stay on the chart's own bars. Values are validated/hashed once and installed into each fresh trial. A study file sets them as the dataset's `aux_security_feed` and `aux_security_input_tf`. |
 | `--progress-fd N` | An inherited writable descriptor receives one complete, flushed JSONL object per terminal trial, serialized by one writer in increasing trial-ID order. Objects use the unchanged terminal-trial schema regardless of final retention mode. Consumers must drain a pipe concurrently. |
-| `--max-wall-seconds S` | Positive finite study wall cap, measured from native initialization. Stops new worker claims and adaptive batches at S with `stop_reason: "deadline"`; `--wall-grace-seconds` bounds the drain after the wall cap. SIGTERM/SIGINT also stop new work; without a wall cap or per-trial timeout, a hung trial has no bound. |
+| `--max-wall-seconds S` | Positive finite study wall cap, measured from native initialization. Stops new worker claims and adaptive batches at S with `stop_reason: "deadline"`; `--wall-grace-seconds` bounds the drain after the wall cap. SIGTERM/SIGINT also stop new work; without a wall cap or per-trial timeout, a hung trial has no bound. A study file sets it as `execution.timeout_seconds`. |
+| `--fail-fast` | End the study at its first failed trial (`engine_error`, `objective_error`, `constraint_error` or `trial_error`) with `stop_reason: "trial_failed"` and exit 3, after the trials that were already proposed; see [Stopping at a failed trial](batching.md). A study file sets it as `execution.fail_fast`. |
 | `--wall-grace-seconds G` | Non-negative finite drain grace for the study wall cap; default 30, with 0 allowed. At S + G, if any trials are still active, record each as `trial_timeout` with `failure_code: "hpo_trial_timeout"`, retain `stop_reason: "deadline"` or an earlier `"cancelled"`, publish completed results and unfinished records, then `_exit(3)` without worker joins. Unstarted candidates are excluded. Has no effect without `--max-wall-seconds`. |
 | `--record-metric PATH` | Repeatable extra metric path, validated before the first trial. Keys preserve expression spelling, including aliases, and unavailable values are `null`. |
 | `--trial-timeout-seconds T` | Positive finite per-trial wall cap, starting at worker claim. On the first expiry, record one `trial_timeout`, flush progress and final JSON from terminal trials, and `_exit(3)` without joining any hung worker. Other in-flight/unstarted trials are excluded. |
@@ -147,16 +150,34 @@ Behavior change: a study with a wall cap whose in-flight trials outlast the defa
 of 30 seconds now exits 3 with those trials recorded as timeouts; users with long trials
 must pass a larger `--wall-grace-seconds`.
 
-Since 0.3.1, `--syminfo FILE` also reads an optional `mincontract`, the instrument lot-size
-grid (TradingView `syminfo.mincontract`). A finite number above zero is applied before
-`mintick` as the engine metadata keys `qty_step` (order quantities are floored to the grid)
-and `mincontract`; `null` or absent means no grid and no call. In the object that is read,
-any other value (zero, negative, string, boolean, array, object, or a number outside the
-double range such as `1e999`) fails initialization with
-`syminfo.mincontract must be a positive finite number` (exit 1). A plugin without the
-optional `strategy_set_syminfo_metadata` export keeps working when neither `mincontract`
-nor `series_origin_ms` is declared; with either, each trial fails with a `trial_error` that
-names the key and the run exits 2 because no trial is feasible.
+`--syminfo FILE` reads these members and applies them in this order:
+
+| Member | Form | Meaning |
+| --- | --- | --- |
+| `qty_step` | Finite number above zero, or `null` | The step that order quantities are cut to, applied as the metadata key `qty_step`. |
+| `mincontract` | Finite number above zero, or `null` | The smallest tradable quantity (TradingView `syminfo.mincontract`), applied as the metadata key `mincontract`. Without a `qty_step`, the engine also cuts order quantities to it. |
+| `series_origin_ms` | Integer above zero, or `null` | The first bar of the reference series; see below. |
+| `country`, `session_kind`, `regular_hours`, `extended_hours`, `tickerid`, `pro_name` | Text or `null`; `session_kind` is `regular` or `extended` | The `syminfo` texts of these names. `session_kind` is what `syminfo.session` reads. |
+| any other name | Text or number | Another field of the market, such as `type`, `currency` or `employees`, in the file's order: a text through `strategy_set_syminfo_string`, a number as the metadata key of its name. `null`, `true`, `false`, an empty text, a list and an object set nothing. |
+| `_pineforge_runner_syminfo` | Object with `type` and `strings`, an object of texts | Further `syminfo` texts. One of the same name as a member above replaces it. |
+| `syminfo_metadata` | Object of numbers | Each number is applied as the metadata key of its name. `qty_step` and `mincontract` in here, and values that are no number, are left out. |
+| `mintick`, `pointvalue` | Finite number above zero | The price step, and the money per price point. |
+| `timezone`, `session` | Text or `null` | The exchange timezone, distinct from the chart timezone, and its trading hours. |
+| `session_corrections` | List of `[yyyymmdd, hours]` pairs | Days with other trading hours, such as an early close. |
+| `session_holidays` | List of `yyyymmdd` numbers | Days without trading. |
+| `currency_rates` | List of `{"from": "EUR", "to": "JPY", "times": [...], "rates": [...]}`, or `null` | Rates between two currencies: what one unit of `from` is worth in `to` from each time (epoch milliseconds) on, one rate for each time. Applied through `strategy_set_currency_rate_series`; the engine checks the codes, the times and the rates. |
+| `variable_tick_size` | Text or `null` | TradingView's price-banded tick table. |
+
+Absent members, `null` where the table allows it, and empty texts (except `session_kind`)
+change nothing. In the object that is read, a value of another form fails initialization
+(exit 1) with a message that names the member, such as
+`syminfo.mincontract must be a positive finite number`. A plugin that doesn't export the
+setter that a member needs keeps working while no such member is declared; for the lot
+sizes, `series_origin_ms` and `syminfo_metadata` it is `strategy_set_syminfo_metadata`. With
+such a member, or when the engine refuses `session_kind`, `regular_hours`, `extended_hours`,
+a day of the two lists, a pair of `currency_rates` or the tick table, each trial fails with a
+`trial_error` that names the member, and the run exits 2 because no trial is feasible.
+Another text that the strategy doesn't keep changes nothing.
 
 Optional `series_origin_ms` declares the epoch milliseconds of the first bar of the
 TradingView reference series, enabling its range-start EMA warm-up and starting
@@ -186,10 +207,10 @@ naming the file and the rule); an unreadable file, invalid JSON or a file above 
 fails with `hpo_input_file_invalid`. A plugin without `strategy_set_syminfo_metadata`
 fails each trial with a `trial_error` naming `syminfo.symbol_calendar_days`.
 
-The calendar comes only from `--session-calendar`. Without it, `symbol_calendar_` keys in
-a `--syminfo` file are ignored like the other unrelated catalog keys, so those runs are
-unchanged. With it, a `--syminfo` file that already holds `symbol_calendar_` keys is
-refused before any trial (exit 1, failure code `hpo_cli_usage`). The Python
+Without `--session-calendar`, `symbol_calendar_` keys of a `--syminfo` file, directly in it or
+in its `syminfo_metadata`, are fields like any other. With it, a `--syminfo` file that holds
+such keys in either place is refused before any trial (exit 1, failure code `hpo_cli_usage`).
+The Python
 `pineforge-hpo run` forwards `--syminfo FILE` unread and `--session-calendar FILE` after
 checking the calendar rules and that refusal, before the artifact build; it also refuses
 a calendar whose `symbol` differs from a non-empty `tickerid` in `--syminfo`. Without
@@ -204,15 +225,19 @@ unavailable. Symbol info is also available to C++ consumers through
 Trial statuses are `ok`, `constraint_violation`, `objective_error`,
 `constraint_error`, `engine_error`, `trial_error`, and `trial_timeout`. Stop reasons
 are `trial_budget_reached`, `search_space_exhausted`, `sampler_stopped`,
-`no_improvement` (enabled patience), `cancelled` (SIGTERM/SIGINT), `deadline`
-(study cap), and `trial_timeout`.
+`no_improvement` (enabled patience), `trial_failed` (`--fail-fast`), `cancelled`
+(SIGTERM/SIGINT), `deadline` (study cap), and `trial_timeout`.
 
 Exit codes remain 0 (a feasible best trial), 1 (initialization/I/O failure), and
-2 (no feasible trial); 3 denotes a trial timeout or study wall grace expiry regardless of
-earlier feasible results. A timeout may therefore have `ok: true` and a best trial while exiting
-3. Cooperative stops and timeouts publish final JSON to stdout and `--output`
+2 (no feasible trial); 3 denotes a trial timeout, study wall grace expiry, a failed trial with
+`--fail-fast`, or trials that ended because memory or disk space ran out, regardless of other
+feasible results. Such a run may therefore have `ok: true`
+and a best trial while exiting 3. All of these stops publish final JSON to stdout and `--output`
 when configured, provided those result destinations remain writable.
 `trials_completed` counts terminal records, including timeout records.
+`trials_out_of_room` counts those that ended because memory or disk space ran out, also when they
+ran once more while no other trial ran, and `out_of_room_trial_ids` names the first 100; both are
+there only when there is such a trial.
 Cooperative cancellation/deadline stops can validly return an empty table and exit 2.
 Non-blocking progress descriptors are supported: temporary backpressure waits
 for writability and retries instead of cancelling the study. A permanent progress
@@ -243,7 +268,7 @@ follow their maximum, independent of block/row ordering.
 | Python `warm_start_metadata(study, file, native=...)` | JSON preflight or native binary preflight. Binary use needs the native executable, not a compiler or engine plugin. |
 | Python `encode_warm_block(study, trials, sampler_state=None)` | Returns validated rows sorted by ID; the optional keyword-only checkpoint appends a state block. |
 | Python `write_warm_block(stream, study, trials, sampler_state=None)` | Writes rows and optional state to a binary stream and returns its byte count. Concatenate chunks without separators. |
-| C++ `TpeSampler::warm_start(shared_ptr<const WarmStartSource>, batch, state)` | A pristine sampler retains immutable shared rows, validates and reconstructs without proposal replay. A matching optional checkpoint restores exact state. |
+| C++ `TpeSampler::warm_start(shared_ptr<const WarmStartSource>, state)` | A pristine sampler retains immutable shared rows, validates and reconstructs without proposal replay. A matching optional checkpoint restores exact state. |
 
 `WarmStartSource` rows must have strictly increasing unique IDs, valid typed
 parameters in search-space declaration order and optional finite feasible
@@ -270,9 +295,9 @@ total rows across blocks and int32 indices for at most 2^31 grid/choice values.
 
 TPE warm start never replays historical proposals. New result checkpoints preserve
 exact continuation for the same sampler implementation and numerical build; legacy
-row-only histories reconstruct deterministically instead. The existing batch argument
-remains source-compatible but is ignored. See the continuation controls and sampler
-rules for the explicit legacy compatibility change.
+row-only histories reconstruct deterministically instead. The batch argument had no
+effect since then; 2.0.0 removes it. See the continuation controls and sampler rules
+for the explicit legacy compatibility change.
 
 Full-history model construction and density evaluation parallelize independent
 dimensions on a persistent worker pool once the history is large enough.
@@ -294,7 +319,7 @@ and density ratios reduce in declaration order. No model-behavior flag or change
 | Native `run ... --warm-start FILE` | Same input formats, checks, samplers and billing contract. |
 | `space-info --spec STUDY [--warm-start FILE]` | Read-only JSON with `cardinality`, `tried`, `remaining`, `space_hash`; no compilation, plugin loading or dataset access. |
 | Python `prepare_run(..., warm_start=FILE)` | Preflight, then return native argv and artifact metadata without launching. |
-| C++ `TpeSampler::warm_start(history, replay_batch_size, sampler_state)` | Import candidates and optional finite objectives; return whether the optional checkpoint restored exact state. The legacy batch argument is retained but ignored in 0.7.0. |
+| C++ `TpeSampler::warm_start(history, sampler_state)` | Import candidates and optional finite objectives; return whether the optional checkpoint restored exact state. |
 
 `space-info` uses the count of **unique attempted vectors**, not successful observations.
 `cardinality` and `remaining` are `null` for continuous or uint64-overflowing spaces.
@@ -302,7 +327,9 @@ It returns zero even when `remaining == 0`; a study run refuses such a parent.
 Finite `without_replacement` continuation budgets cannot exceed `remaining`;
 `exhaustive` continuation budgets must equal it. Invalid warm budgets fail with exit 4.
 `load_study_spec(..., continuation=True)` defers those budget checks to warm preflight;
-ordinary, non-continuation validation remains unchanged.
+ordinary, non-continuation validation remains unchanged. With `recorded=True` it reads
+the file of a study that has already run: objective words that 2.0.0 refuses in a new
+study are accepted there and have no effect.
 
 | Exit | Meaning |
 | --- | --- |

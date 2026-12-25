@@ -83,6 +83,21 @@ _REQUIRED_PLUGIN_SYMBOLS = (
 )
 
 
+def _plugin_abi_version(library: ctypes.CDLL) -> int | None:
+    probe = getattr(library, "pf_abi_version", None)
+    if probe is None:
+        return None
+    probe.argtypes = []
+    probe.restype = ctypes.c_int
+    return int(probe())
+
+
+def _has_required_plugin_symbols(symbols: Any) -> bool:
+    return isinstance(symbols, list) and all(
+        name in symbols for name in _REQUIRED_PLUGIN_SYMBOLS
+    )
+
+
 class ArtifactBuildError(HpoError, RuntimeError):
     """A configuration, transpile, compile, inventory, or publication failure."""
 
@@ -188,12 +203,6 @@ class StrategyArtifact:
     cache_hit: bool
     inputs: tuple[dict[str, Any], ...]
     strategy_params: Mapping[str, Any]
-
-    @property
-    def library_path(self) -> Path:
-        """Compatibility alias for callers that call plugins libraries."""
-
-        return self.plugin_path
 
     def producer_values(
         self,
@@ -1417,10 +1426,9 @@ class ArtifactBuilder:
             expected_abi = request_identity.get("engine", {}).get("abi_version")
             if plugin_validation.get("abi_version") != expected_abi:
                 return None
-            validated_symbols = plugin_validation.get("required_symbols")
-            if not isinstance(validated_symbols, list) or not set(
-                _REQUIRED_PLUGIN_SYMBOLS
-            ).issubset(validated_symbols):
+            if not _has_required_plugin_symbols(
+                plugin_validation.get("required_symbols")
+            ):
                 return None
         if (
             _json_sha256(
@@ -1686,6 +1694,14 @@ class ArtifactBuilder:
                 "plugin_validation",
                 "strategy plugin validator did not confirm the expected engine ABI",
             )
+        # From ABI 10, supplied validators must confirm the exports before publication.
+        if expected_abi >= 10 and not _has_required_plugin_symbols(
+            plugin_validation.get("required_symbols")
+        ):
+            raise ArtifactBuildError(
+                "plugin_validation",
+                "strategy plugin validator did not confirm the required symbols",
+            )
         return plugin_validation
 
     def _validate_plugin(
@@ -1699,8 +1715,19 @@ class ArtifactBuilder:
                 "plugin_validation", f"cannot load compiled strategy plugin: {error}"
             ).with_failure("hpo_plugin_invalid", {"reason": "load"}) from error
 
+        actual_abi = _plugin_abi_version(library)
+        if actual_abi is None:
+            raise ArtifactBuildError(
+                "plugin_validation",
+                "compiled strategy plugin is missing required symbols: pf_abi_version",
+            ).with_failure("hpo_plugin_invalid", {"reason": "symbols"})
+        if actual_abi != expected_abi:
+            raise ArtifactBuildError(
+                "plugin_validation",
+                f"strategy plugin ABI {actual_abi} does not match engine ABI {expected_abi}",
+            ).with_failure("hpo_plugin_invalid", {"reason": "abi"})
         missing = [
-            name for name in _REQUIRED_PLUGIN_SYMBOLS if not hasattr(library, name)
+            name for name in _REQUIRED_PLUGIN_SYMBOLS[1:] if not hasattr(library, name)
         ]
         if missing:
             raise ArtifactBuildError(
@@ -1708,15 +1735,6 @@ class ArtifactBuilder:
                 "compiled strategy plugin is missing required symbols: "
                 + ", ".join(missing),
             ).with_failure("hpo_plugin_invalid", {"reason": "symbols"})
-        abi_function = library.pf_abi_version
-        abi_function.argtypes = []
-        abi_function.restype = ctypes.c_int
-        actual_abi = int(abi_function())
-        if actual_abi != expected_abi:
-            raise ArtifactBuildError(
-                "plugin_validation",
-                f"strategy plugin ABI {actual_abi} does not match engine ABI {expected_abi}",
-            ).with_failure("hpo_plugin_invalid", {"reason": "abi"})
         return {
             "abi_version": actual_abi,
             "required_symbols": list(_REQUIRED_PLUGIN_SYMBOLS),

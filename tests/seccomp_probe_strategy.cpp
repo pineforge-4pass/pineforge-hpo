@@ -1,9 +1,9 @@
 // Real syscall probes loaded by the production runner. Reuse the ordinary deterministic
 // fixture's C ABI/report implementation; none of the syscall outcomes is simulated.
 #define PINEFORGE_HPO_FAKE_PLUGIN 1
-#define run_backtest_full fixture_run_backtest_full
+#define PFH_FAKE_BACKTEST fixture_run_backtest_full
 #include "test_engine_adapter.cpp"
-#undef run_backtest_full
+#undef PFH_FAKE_BACKTEST
 
 #include <chrono>
 #include <condition_variable>

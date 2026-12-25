@@ -551,27 +551,123 @@ def test_recorded_space_bound(native: Path, plugin: Path, csv: Path) -> None:
         )
 
 
-def test_recorded_space_bound_wrapper(native: Path, plugin: Path, csv: Path) -> None:
-    # Run the real wrapper and native runner. The fixture's input changes both the emitted
-    # space and parameter rows; no replacement process or constant completion hides forwarding.
-    fixture = csv.parent / "bound-wrapper"
-    fixture.mkdir()
-    copied_plugin = fixture / plugin.name
+def wrapper_fixture(directory: Path, native: Path, plugin: Path,
+                    inputs: list[dict[str, str]]) -> tuple[Path, Path, dict[str, str]]:
+    """A plugin with its manifest, the real runner, and the environment of the real wrapper."""
+    directory.mkdir()
+    copied_plugin = directory / plugin.name
     shutil.copyfile(plugin, copied_plugin)
-    payload = '資"\\\n' * 1200
-    (fixture / "manifest.json").write_text(
+    (directory / "manifest.json").write_text(
         json.dumps({
             "schema_version": 1,
             "input_kind_schema": 1,
             "artifact_key": "a" * 64,
             "plugin_sha256": hashlib.sha256(copied_plugin.read_bytes()).hexdigest(),
-            "inputs": [
-                {"title": "Length", "type": "int"},
-                {"title": "Payload", "type": "string", "kind": "string"},
-            ],
+            "inputs": inputs,
         }),
         encoding="utf-8",
     )
+    # StudySpec has no magnifier flags. This exec-only adapter adds the existing fixture's
+    # required backtest settings, forwarding every wrapper argument to the real native runner.
+    runner = directory / "native-with-fixture-settings"
+    runner.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        f"os.execv({str(native)!r}, [{str(native)!r}, *sys.argv[1:], "
+        "'--bar-magnifier', 'true', '--magnifier-samples', '6', "
+        "'--magnifier-distribution', 'triangle'])\n",
+        encoding="utf-8",
+    )
+    runner.chmod(0o755)
+    environment = {
+        **os.environ,
+        "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "python"),
+    }
+    return copied_plugin, runner, environment
+
+
+def test_study_limits_wrapper(native: Path, plugin: Path, csv: Path) -> None:
+    # The limits of a study file, through the real wrapper and native runner.
+    fixture = csv.parent / "limits-wrapper"
+    copied_plugin, runner, environment = wrapper_fixture(fixture, native, plugin, [
+        {"title": "Length", "type": "int"},
+        {"title": "DelayMs", "type": "int"},
+        {"title": "SequenceScore", "type": "string", "kind": "string"},
+    ])
+    study = {
+        "schema_version": 1,
+        "mode": "single_strategy",
+        "strategies": [{
+            "id": "fixture", "artifact": str(copied_plugin), "datasets": ["bars"],
+            "search_space": {"Length": {"kind": "integer", "low": 0, "high": 15, "step": 1}},
+        }],
+        "datasets": [{
+            "id": "bars", "ohlcv": str(csv), "input_tf": "1", "script_tf": "5",
+            "chart_timezone": "Asia/Taipei",
+        }],
+        "objective": {
+            "kind": "expression", "direction": "maximize",
+            "expression": "metrics.all.net_profit",
+        },
+        "sampler": {"kind": "grid", "seed": 0, "trials": 16},
+    }
+
+    def run(name: str, delay: int, returncode: int, **limits: object) -> dict[str, object]:
+        study["strategies"][0]["fixed_inputs"] = {
+            "DelayMs": delay, "SequenceScore": "10,20,error,30",
+        }
+        study["execution"] = {
+            "workers": 1, "isolation": "threads", "batch_size": 1, **limits,
+        }
+        spec = fixture / f"{name}.json"
+        spec.write_text(json.dumps(study), encoding="utf-8")
+        output = fixture / f"{name}-result.json"
+        completed = subprocess.run(
+            [sys.executable, "-m", "pineforge_hpo.cli", "run", str(spec),
+             "--native", str(runner), "--output", str(output)],
+            capture_output=True, text=True, env=environment, check=False,
+        )
+        require(
+            completed.returncode == returncode,
+            f"study {name} exited {completed.returncode}: {completed.stderr}",
+        )
+        require(
+            output.read_text(encoding="utf-8") == completed.stdout,
+            f"study {name} did not write the result it printed",
+        )
+        return json.loads(completed.stdout)
+
+    free = run("free", 0, 0)
+    require(
+        (free["stop_reason"], free["trials_completed"]) == ("search_space_exhausted", 16)
+        and "early_stop" not in free,
+        f"a study without limits did not run to its end: {free['stop_reason']}",
+    )
+    failed = run("failed", 0, 3, fail_fast=True)
+    require(
+        failed["stop_reason"] == "trial_failed"
+        and failed["early_stop"]["failed_trial_id"] == 2
+        and [row["status"] for row in failed["trials"]] == ["ok", "ok", "engine_error"]
+        and (failed["best_trial_id"], failed["best_value"]) == (1, 20),
+        f"fail_fast did not end the study at its first failed trial: {failed}",
+    )
+    require(failed["trials"] == free["trials"][:3], "fail_fast changed the trials before the stop")
+    limited = run("limited", 500, 0, timeout_seconds=2)
+    require(
+        limited["stop_reason"] == "deadline" and 0 < limited["trials_completed"] < 16,
+        f"timeout_seconds did not end the study: {limited['stop_reason']}",
+    )
+
+
+def test_recorded_space_bound_wrapper(native: Path, plugin: Path, csv: Path) -> None:
+    # Run the real wrapper and native runner. The fixture's input changes both the emitted
+    # space and parameter rows; no replacement process or constant completion hides forwarding.
+    fixture = csv.parent / "bound-wrapper"
+    payload = '資"\\\n' * 1200
+    copied_plugin, runner, environment = wrapper_fixture(fixture, native, plugin, [
+        {"title": "Length", "type": "int"},
+        {"title": "Payload", "type": "string", "kind": "string"},
+    ])
     spec = fixture / "study.json"
     spec.write_text(
         json.dumps({
@@ -610,22 +706,6 @@ def test_recorded_space_bound_wrapper(native: Path, plugin: Path, csv: Path) -> 
         space_bytes > len(payload.encode("utf-8")),
         "wrapper control did not record the escaped payload bytes",
     )
-    environment = {
-        **os.environ,
-        "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "python"),
-    }
-    # StudySpec has no magnifier flags. This exec-only adapter adds the existing fixture's
-    # required backtest settings, forwarding every wrapper argument to the real native runner.
-    runner = fixture / "native-with-fixture-settings"
-    runner.write_text(
-        f"#!{sys.executable}\n"
-        "import os, sys\n"
-        f"os.execv({str(native)!r}, [{str(native)!r}, *sys.argv[1:], "
-        "'--bar-magnifier', 'true', '--magnifier-samples', '6', "
-        "'--magnifier-distribution', 'triangle'])\n",
-        encoding="utf-8",
-    )
-    runner.chmod(0o755)
     command = [
         sys.executable, "-m", "pineforge_hpo.cli", "run", str(spec),
         "--native", str(runner), "--result-chunk-bytes", "7", "--diagnostic-bytes", "256",
@@ -764,8 +844,8 @@ def tick_table_case(case: str, native: str, plugin: str, output: str) -> None:
         # The last decimal rounds to a positive subnormal. Python split also accepts
         # these whitespace characters; only the digits themselves must be ASCII.
         facts.update(variable_tick_size=".25\u00a0010\t2\u200350\x1c." + "0" * 323 + "5",
-                     mincontract=1, series_origin_ms=1234, mintick=0.25, pointvalue=2,
-                     timezone="UTC", session="24x7")
+                     qty_step=0.5, mincontract=1, series_origin_ms=1234, mintick=0.25,
+                     pointvalue=2, timezone="UTC", session="24x7")
         expected = ("qty_step mincontract series_origin_ms mintick pointvalue timezone session "
                     "tick_table 0.25 10 2 50 4.9406564584124654e-324")
         process, doc = run({"syminfo": facts}, "--fixed-input", "ExpectedSymbolCalls", expected)
@@ -842,25 +922,30 @@ def session_calendar_case(case: str, native: str, plugin: str, output: str) -> N
         return
 
     if case == "passthrough":
-        # Without --session-calendar the symbol_calendar_ keys of a --syminfo file are not
-        # read, as before: whole days, a stray key and a malformed day count alike.
+        # Without --session-calendar the symbol_calendar_ keys of a --syminfo file are fields like
+        # any other, as in the engine's report: numbers as metadata and texts as texts, in order.
         known = {"series_origin_ms": 1893456000000, "mintick": 0.25}
-        for label, keys in (("whole days and a stray key",
-                             {**day_keys, "symbol_calendar_note": "stray"}),
-                            ("malformed day count", {"symbol_calendar_days": "two"})):
-            ok_trial(f"C4 {label}", {**known, **keys}, None, "series_origin_ms mintick ")
+        for label, keys, calls in (
+                ("whole days and a stray key", {**day_keys, "symbol_calendar_note": "stray"},
+                 day_calls + "symbol_calendar_note=stray "),
+                ("malformed day count", {"symbol_calendar_days": "two"},
+                 "symbol_calendar_days=two ")):
+            ok_trial(f"C4 {label}", {**known, **keys}, None,
+                     "series_origin_ms " + calls + "mintick ")
         return
 
     if case == "conflict":
         message = (f"--session-calendar cannot be combined with --syminfo {symbol}, "
                    "which already holds symbol_calendar_ keys")
-        process, doc = run({"mintick": 0.25, "symbol_calendar_days": 0}, sessions(days))
-        failure = doc.get("failure", {})
-        require(process.returncode == 1 and doc.get("ok") is False and "trials" not in doc
-                and failure.get("code") == "hpo_cli_usage" and failure.get("args") == {}
-                and process.stderr.count(message) == 1,
-                f"FAIL C5: expected hpo_cli_usage ({message}), got exit "
-                f"{process.returncode}, {failure}: {process.stderr}")
+        for keys in ({"symbol_calendar_days": 0},
+                     {"syminfo_metadata": {"symbol_calendar_days": 0}}):
+            process, doc = run({"mintick": 0.25, **keys}, sessions(days))
+            failure = doc.get("failure", {})
+            require(process.returncode == 1 and doc.get("ok") is False and "trials" not in doc
+                    and failure.get("code") == "hpo_cli_usage" and failure.get("args") == {}
+                    and process.stderr.count(message) == 1,
+                    f"FAIL C5: expected hpo_cli_usage ({message}), got exit "
+                    f"{process.returncode}, {failure}: {process.stderr}")
         print(f"PASS C5: hpo_cli_usage ({message})")
         return
 
@@ -903,81 +988,136 @@ def session_calendar_case(case: str, native: str, plugin: str, output: str) -> N
     print(f"PASS C3 {case}: hpo_study_spec_invalid ({message})")
 
 
-def syminfo_override_case(case: str, native: str, plugin: str, output: str) -> None:
+def symbol_facts_case(case: str, native: str, plugin: str, output: str) -> None:
     from test_jailed_profile_e2e import checked_path
 
     native_path, library, csv, symbol = symbol_info_fixture(native, plugin, output)
-    facts = {"mintick": 0.25}
-    override = {
-        "type": "stock",
-        "strings": {
-            "ticker": "DEMO", "description": "", "prefix": None, "currency": "USD", "type": "stock"
-        },
-    }
-    names = "type, ticker, currency"
-    warning = (
-        f"warning: pineforge-hpo does not apply syminfo key(s): {names}; "
-        "the results do not apply them."
-    )
-    child_env = os.environ.copy()
-    child_env.pop("PINEFORGE_STRICT_METADATA", None)
-    if case == "strict":
-        child_env["PINEFORGE_STRICT_METADATA"] = "1"
 
-    def run(metadata, *extra):
-        symbol.write_text(json.dumps({"syminfo": metadata}), encoding="utf-8")
-        process = invoke(
-            native_path, library, csv, "--syminfo", str(symbol),
-            "--fixed-input", "ExpectedSymbolCalls", "mintick ", *extra,
-            env=child_env,
-        )
+    def run(facts, *extra, strict=None, wrapped=True):
+        child_env = os.environ.copy()
+        child_env.pop("PINEFORGE_STRICT_METADATA", None)
+        if strict:
+            child_env["PINEFORGE_STRICT_METADATA"] = strict
+        document = {"syminfo": facts} if wrapped else facts
+        symbol.write_text(json.dumps(document), encoding="utf-8")
+        process = invoke(native_path, library, csv, "--syminfo", str(symbol), *extra,
+                         env=child_env)
         try:
-            doc = json.loads(process.stdout)
+            return process, json.loads(process.stdout)
         except json.JSONDecodeError as error:
             raise RuntimeError(
                 f"NOT COMPARED {case}: expected result JSON, got {process.stdout!r} "
                 f"(exit {process.returncode}: {process.stderr})"
             ) from error
-        return process, doc
 
-    marked = {**facts, "_pineforge_runner_syminfo": override}
-    if case == "warn":
-
-        def successful_trial(metadata):
-            process, doc = run(metadata)
-            require(process.returncode == 0,
-                    f"NOT COMPARED W1: expected exit 0, got {process.returncode}: {process.stderr}")
-            trials = doc.get("trials", [])
-            require(len(trials) == 1 and trials[0]["status"] == "ok",
-                    f"NOT COMPARED W1: expected one successful trial, got {trials}")
-            return trials[0], process.stderr.splitlines()
-
-        control, control_lines = successful_trial(facts)
-        trial, lines = successful_trial(marked)
-        require(trial == control, f"FAIL W1: expected trial {control}, got {trial}")
-        require(not control_lines,
-                f"FAIL W1: expected quiet stderr without overrides, got {control_lines}")
-        require(lines == [warning], f"FAIL W1: expected one warning {warning!r}, got {lines!r}")
-        print(f"PASS W1: equal trials; {lines[0]}")
+    if case == "applied":
+        # The names are out of alphabetical order on purpose: the numbers of syminfo_metadata and
+        # the strings of _pineforge_runner_syminfo are applied in the order of the file.
+        facts = {
+            "mintick": 0.25,
+            "session_holidays": [20291225, 20300101],
+            "session_corrections": [[20291224, "0845-1200"], [20291231, ""]],
+            "syminfo_metadata": {
+                "zeta": 1, "alpha": " 2.5 ", "flag": True, "note": "words", "none": None,
+                "mincontract": 9, "qty_step": 9, "list": [1],
+            },
+            "_pineforge_runner_syminfo": {
+                "strings": {
+                    "ticker": "DEMO", "description": "", "prefix": None, "currency": "USD",
+                    "country": "US", "shares": 5,
+                },
+                "type": "futures",
+            },
+            "pro_name": None, "tickerid": "TEST:DEMO", "extended_hours": "",
+            "regular_hours": "0845-1345:23456", "session_kind": "regular", "country": "TW",
+            "timezone": "Asia/Taipei", "session": None, "series_origin_ms": 1234,
+            "mincontract": 1, "qty_step": 0.5, "unrelated": {"ignored": True},
+        }
+        expected = (
+            "qty_step mincontract series_origin_ms country=TW session_kind=regular "
+            "regular_hours=0845-1345:23456 tickerid=TEST:DEMO type=futures ticker=DEMO "
+            "currency=USD country=US shares=5 zeta alpha flag mintick timezone "
+            "correction 20291224 0845-1200 correction 20291231  "
+            "holiday 20291225 holiday 20300101 "
+        )
+        for strict in (None, "1"):
+            for wrapped in (True, False):
+                process, doc = run(facts, "--fixed-input", "ExpectedSymbolCalls", expected,
+                                   strict=strict, wrapped=wrapped)
+                trials = doc.get("trials", [])
+                require(process.returncode == 0 and len(trials) == 1
+                        and trials[0]["status"] == "ok" and not process.stderr,
+                        f"FAIL F1: expected {expected!r}, got exit {process.returncode}: "
+                        f"{trials} {process.stderr}")
+        print(f"PASS F1: {expected}")
         return
 
-    require(case == "strict", f"unknown syminfo override case {case}")
+    if case == "absent":
+        # Members without a value apply nothing.
+        facts = {
+            "mintick": 0.25, "qty_step": None, "mincontract": None, "country": "",
+            "session_kind": None, "regular_hours": "", "extended_hours": None, "tickerid": "",
+            "pro_name": "", "session_corrections": [], "session_holidays": [],
+            "syminfo_metadata": {}, "_pineforge_runner_syminfo": {"type": "", "strings": {}},
+        }
+        process, doc = run(facts, "--fixed-input", "ExpectedSymbolCalls", "mintick ")
+        trials = doc.get("trials", [])
+        require(process.returncode == 0 and len(trials) == 1 and trials[0]["status"] == "ok",
+                f"FAIL F2: expected only mintick, got exit {process.returncode}: "
+                f"{trials} {process.stderr}")
+        print("PASS F2: members without a value apply nothing")
+        return
+
+    if case == "malformed":
+        size = "must be a positive finite number"
+        day = "must name each day as a yyyymmdd number"
+        pairs = "session_corrections must hold [yyyymmdd, hours] pairs"
+        rows = (
+            ({"qty_step": 0}, f"qty_step {size}"),
+            ({"qty_step": "0.5"}, f"qty_step {size}"),
+            ({"qty_step": True, "mincontract": 1}, f"qty_step {size}"),
+            ({"country": 5}, "country must be text"),
+            ({"tickerid": ["TEST:DEMO"]}, "tickerid must be text"),
+            ({"country": "T\0W"}, "country contains NUL"),
+            ({"session_kind": "closed"}, "session_kind must be regular or extended"),
+            ({"session_kind": ""}, "session_kind must be regular or extended"),
+            ({"session_corrections": {}}, "session_corrections must be an array"),
+            ({"session_holidays": None}, "session_holidays must be an array"),
+            ({"session_corrections": [[20291224]]}, pairs),
+            ({"session_corrections": [[20291224, 845]]}, pairs),
+            ({"session_corrections": [["20291224", "0845-1200"]]}, f"session_corrections {day}"),
+            ({"session_holidays": [20291225.0]}, f"session_holidays {day}"),
+            ({"session_holidays": [991225]}, f"session_holidays {day}"),
+            ({"_pineforge_runner_syminfo": {"strings": {"ticker": ["DEMO"]}}},
+             "_pineforge_runner_syminfo: ticker must be text"),
+        )
+        for facts, why in rows:
+            process, doc = run(facts)
+            failure = doc.get("failure", {})
+            require(process.returncode == 1 and doc.get("ok") is False and "trials" not in doc
+                    and failure.get("code") == "hpo_study_spec_invalid"
+                    and failure.get("args") == {"reason": "study"}
+                    and f"syminfo.{why}" in process.stderr,
+                    f"FAIL F3: expected a refusal of {facts} ({why}), got exit "
+                    f"{process.returncode}, {failure}: {process.stderr}")
+        print(f"PASS F3: {len(rows)} malformed members refused before any trial")
+        return
+
+    require(case == "refused", f"unknown symbol facts case {case}")
     records = checked_path(symbol.with_name("trials.jsonl"))
-    records.write_bytes(b"")
-    process, doc = run(marked, "--trials-file", str(records))
-    failure = doc.get("failure", {})
-    code = failure.get("code")
-    require(process.returncode == 1 and code == "hpo_study_spec_invalid",
-            "FAIL W2: expected exit 1 and hpo_study_spec_invalid, "
-            f"got exit {process.returncode} and {code}")
-    require(doc.get("schema_version") == 1 and doc.get("ok") is False and "trials" not in doc
-            and failure.get("origin") == "hpo" and failure.get("exit_code") == 1
-            and failure.get("args") == {"reason": "syminfo_override_unsupported"},
-            f"FAIL W2: unexpected initialization failure: {doc}")
-    require(names in process.stderr and warning not in process.stderr,
-            f"FAIL W2: expected a refusal naming {names}, got {process.stderr!r}")
-    require(records.read_bytes() == b"", "FAIL W2: strict refusal wrote trial records")
-    print(f"PASS W2: {code}, syminfo_override_unsupported; {names}; no trial records")
+    for facts, what in (
+        ({"regular_hours": "REFUSE"}, "regular_hours"),
+        ({"session_corrections": [[20291224, "REFUSE"]]}, "session_corrections date 20291224"),
+        ({"session_holidays": [19000230]}, "session_holidays date 19000230"),
+    ):
+        process, doc = run(facts, "--trials-file", str(records))
+        trials = doc.get("trials", [])
+        require(process.returncode == 2 and len(trials) == 1
+                and trials[0]["status"] in ("trial_error", "engine_error")
+                and trials[0]["error"] == f"the engine refused syminfo.{what}",
+                f"FAIL F4: expected a trial without a result ({what}), got exit "
+                f"{process.returncode}: {trials} {process.stderr}")
+    print("PASS F4: a day or hours the engine refuses fail the trial")
 
 
 def feed_syminfo_override_case(case: str, native: str, plugin: str, output: str) -> None:
@@ -1113,8 +1253,8 @@ def main() -> int:
     if sys.argv[1:2] == ["--feed-syminfo-override"]:
         feed_syminfo_override_case(*sys.argv[2:])
         return 0
-    if sys.argv[1:2] == ["--syminfo-override"]:
-        syminfo_override_case(*sys.argv[2:])
+    if sys.argv[1:2] == ["--symbol-facts"]:
+        symbol_facts_case(*sys.argv[2:])
         return 0
     if sys.argv[1:2] == ["--tick-table"]:
         tick_table_case(*sys.argv[2:])
@@ -1136,6 +1276,7 @@ def main() -> int:
         test_binary_chart(native, plugin, csv)
         test_recorded_space_bound(native, plugin, csv)
         test_recorded_space_bound_wrapper(native, plugin, csv)
+        test_study_limits_wrapper(native, plugin, csv)
 
         unknown = invoke(
             native,

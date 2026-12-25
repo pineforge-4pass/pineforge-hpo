@@ -9,7 +9,6 @@
 #include "symbol_feeds.hpp"
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -167,26 +166,8 @@ inline std::uint64_t context_double_bits(const double& value) {
     return bits;
 }
 
-inline void context_append_le(unsigned char*& output, std::uint64_t bits) {
-    for (unsigned shift = 0; shift < 64; shift += 8)
-        *output++ = static_cast<unsigned char>((bits >> shift) & 255);
-}
-
 inline std::string chart_values_sha256(const Dataset& dataset) {
-    constexpr char domain[] = "pineforge:hpo:chart-bars:le:v1";
-    Sha256 hasher;
-    hasher.update(domain, sizeof(domain));  // Includes the terminating NUL.
-    std::array<unsigned char, 48> bytes{};
-    for (std::size_t index = 0; index < dataset.size(); ++index) {
-        const auto& bar = dataset.data()[index];
-        auto* output = bytes.data();
-        for (const auto member : {&pf_bar_t::open, &pf_bar_t::high, &pf_bar_t::low,
-                                  &pf_bar_t::close, &pf_bar_t::volume})
-            context_append_le(output, context_double_bits(bar.*member));
-        context_append_le(output, static_cast<std::uint64_t>(bar.timestamp));
-        hasher.update(bytes.data(), bytes.size());
-    }
-    return hasher.hex_digest();
+    return bar_values_sha256(dataset, "pineforge:hpo:chart-bars:le:v1");
 }
 
 // Numbers use tagged string payloads, so text such as "int:1" cannot collide with an integer.

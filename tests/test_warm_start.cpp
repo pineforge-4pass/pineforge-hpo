@@ -10,13 +10,28 @@
 #include <sstream>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <set>
 #include <stdexcept>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace pfh = pineforge::hpo;
 
 namespace {
+
+// A call from before 2.0.0, with a batch size second, must not compile. Unrefused, a batch
+// size of 0 would be taken for the checkpoint: a null pointer turned into a string.
+template <class History, class = void>
+struct TakesBatchSize : std::false_type {};
+
+template <class History>
+struct TakesBatchSize<History, std::void_t<decltype(std::declval<pfh::TpeSampler&>().warm_start(
+                                   std::declval<const History&>(), 0))>> : std::true_type {};
+
+static_assert(!TakesBatchSize<std::vector<pfh::WarmStartObservation>>::value);
+static_assert(!TakesBatchSize<std::shared_ptr<const pfh::WarmStartSource>>::value);
 
 thread_local std::vector<double>* observed_log_ratios = nullptr;
 
@@ -110,7 +125,7 @@ void checkpoint_equivalence(std::uint64_t batch, bool bounded, pfh::CandidatePol
     }
     pfh::TpeSampler continued(space, 73, pfh::ObjectiveDirection::Maximize, new_trials,
                              config, policy);
-    require(continued.warm_start(warm, batch, uninterrupted.sampler_state()),
+    require(continued.warm_start(warm, uninterrupted.sampler_state()),
             "checkpoint did not restore exactly");
     require(continued.generated() == 0, "warm observations consumed new budget");
     require(continued.duplicate_proposals_skipped() == 0, "warm skip count leaked into new job");
@@ -147,16 +162,16 @@ void checkpoint_validation() {
     }
     const auto state = parent.sampler_state();
     pfh::TpeSampler legacy(space, 17);
-    require(!legacy.warm_start(warm, 1), "legacy history generated historical proposals");
+    require(!legacy.warm_start(warm), "legacy history generated historical proposals");
     pfh::TpeSampler different_seed(space, 18);
-    require(!different_seed.warm_start(warm, 1, state), "different seed restored a checkpoint");
+    require(!different_seed.warm_start(warm, state), "different seed restored a checkpoint");
     warm.front().objective = 42;
     pfh::TpeSampler changed_history(space, 17);
-    require(!changed_history.warm_start(warm, 1, state), "changed history restored a checkpoint");
+    require(!changed_history.warm_start(warm, state), "changed history restored a checkpoint");
     pfh::TpeSampler corrupt(space, 17);
     bool rejected = false;
     try {
-        corrupt.warm_start(warm, 1, state + "corrupt");
+        corrupt.warm_start(warm, state + "corrupt");
     } catch (const std::invalid_argument&) {
         rejected = true;
     }
@@ -196,19 +211,19 @@ void state_mismatch_and_transition() {
     require(state.size() < 15000 && state.substr(state.size() - 6) == "0 \n0 \n",
             "transition checkpoint included full-history model IDs");
     pfh::TpeSampler child(space, 17, pfh::ObjectiveDirection::Maximize, 0, config);
-    require(child.warm_start(warm, 1, state), "transition checkpoint did not restore");
+    require(child.warm_start(warm, state), "transition checkpoint did not restore");
     require(parent.ask()->values == child.ask()->values, "transition checkpoint changed proposals");
     auto payload = state.substr(73);
     const auto build_begin = payload.find('\n') + 1;
     const auto build_end = payload.find('\n', build_begin);
     payload.replace(build_begin, build_end - build_begin, "\"foreign-stdlib/fp-build\"");
     pfh::TpeSampler foreign(space, 17, pfh::ObjectiveDirection::Maximize, 0, config);
-    require(!foreign.warm_start(warm, 1, sealed_state(payload)),
+    require(!foreign.warm_start(warm, sealed_state(payload)),
             "foreign numerical build did not rebuild");
     auto shorter = warm;
     shorter.resize(12);
     pfh::TpeSampler mismatch(space, 17, pfh::ObjectiveDirection::Maximize, 0, config);
-    require(!mismatch.warm_start(shorter, 1, state), "short history did not rebuild");
+    require(!mismatch.warm_start(shorter, state), "short history did not rebuild");
     payload = state.substr(73);
     const auto engine_begin = payload.find("MT64 312 ");
     const auto engine_end = payload.find('\n', engine_begin);
@@ -221,7 +236,7 @@ void state_mismatch_and_transition() {
     pfh::TpeSampler corrupt(space, 17, pfh::ObjectiveDirection::Maximize, 0, config);
     bool rejected = false;
     try {
-        corrupt.warm_start(warm, 1, sealed_state(payload));
+        corrupt.warm_start(warm, sealed_state(payload));
     } catch (const std::invalid_argument&) {
         rejected = true;
     }
@@ -277,7 +292,7 @@ bool parallel_checkpoint_equivalence() {
     pfh::TpeSampler parent(space, 73, pfh::ObjectiveDirection::Maximize, 0, serial_config);
     parent.warm_start(warm);
     pfh::TpeSampler child(space, 73, pfh::ObjectiveDirection::Maximize, 0, parallel_config);
-    require(child.warm_start(warm, 8, parent.sampler_state()),
+    require(child.warm_start(warm, parent.sampler_state()),
             "full-history parallel checkpoint did not restore");
     std::vector<pfh::Candidate> pending;
     std::ostringstream bits;
@@ -386,12 +401,12 @@ void numeric_identity_validation() {
     const auto state = parent.sampler_state();
     pfh::detail::set_tpe_contraction_override(-0x1p-104);
     pfh::TpeSampler foreign(space, 17);
-    require(!foreign.warm_start(warm, 1, state),
+    require(!foreign.warm_start(warm, state),
             "contraction canary mismatch falsely restored checkpoint");
     pfh::detail::set_tpe_contraction_override(0.0);
     for (const std::string version : {"PFHTPE1\n", "PFHTPE3\n", "PFHTPE12\n"}) {
         pfh::TpeSampler different_version(space, 17);
-        require(!different_version.warm_start(warm, 1, version + state.substr(8)),
+        require(!different_version.warm_start(warm, version + state.substr(8)),
                 "other checkpoint version did not rebuild");
     }
     pfh::detail::set_tpe_contraction_override(std::nullopt);
@@ -418,15 +433,13 @@ void linear_history_import() {
     const pfh::SearchSpace space({pfh::RealDimension("x", 0.0, 1.0),
                                   pfh::RealDimension("y", 0.0, 1.0)});
     for (const auto count : {31U, 1000U, 8000U}) {
-        for (const auto batch : {1U, 8U, 31U}) {
-            for (const auto seed : {7U, 73U}) {
-                auto source = std::make_shared<CountingSource>(count);
-                pfh::TpeSampler sampler(space, seed);
-                require(!sampler.warm_start(source, batch), "row-only import restored state");
-                require(source->reads == 4 * count, "import fitted or replayed historical models");
-                require(sampler.generated() == 0 && sampler.completed() == count,
-                        "import changed candidate accounting");
-            }
+        for (const auto seed : {7U, 73U}) {
+            auto source = std::make_shared<CountingSource>(count);
+            pfh::TpeSampler sampler(space, seed);
+            require(!sampler.warm_start(source), "row-only import restored state");
+            require(source->reads == 4 * count, "import fitted or replayed historical models");
+            require(sampler.generated() == 0 && sampler.completed() == count,
+                    "import changed candidate accounting");
         }
     }
 }
@@ -449,8 +462,8 @@ void rebuilt_history() {
                           pfh::CandidatePolicy::WithoutReplacement);
     pfh::TpeSampler second(space, 41, pfh::ObjectiveDirection::Minimize, 25, config,
                            pfh::CandidatePolicy::WithoutReplacement);
-    require(!first.warm_start(warm, 8), "non-contiguous history incorrectly replayed");
-    require(!second.warm_start(warm, 5), "non-contiguous history incorrectly replayed");
+    require(!first.warm_start(warm), "non-contiguous history incorrectly replayed");
+    require(!second.warm_start(warm), "non-contiguous history incorrectly replayed");
     require(first.completed() == 100 && first.outstanding() == 0, "failed trials trained TPE");
     require(first.retained_observations() <= config.gamma_cap + 64 + config.bad_reservoir_size,
             "warm observations bypassed history switch");

@@ -30,8 +30,8 @@ struct BacktestConfiguration {
     std::string script_timeframe;
     /// Optional chart timezone applied through the strategy plugin.
     std::string chart_timezone;
-    /// Enables PineForge bar-magnifier sampling.
-    bool bar_magnifier = false;
+    /// Switches PineForge bar-magnifier sampling; empty follows the script's `use_bar_magnifier`.
+    std::optional<bool> bar_magnifier;
     /// Positive number of magnifier samples per sub-bar.
     int magnifier_samples = 4;
     /// Distribution used to place magnifier samples.
@@ -48,9 +48,8 @@ struct BacktestConfiguration {
     /// docs/return-stats.md). Both return-statistics flags false, the default, means no
     /// reduction, no canary and no stored value: the executor behaves as before.
     bool return_stats_bar = false;
-    /// Computes the `returns.monthly` statistics; the chart timezone above selects the
-    /// calendar (only UTC is defined) and is read from this configuration, never from the
-    /// process environment.
+    /// Computes the `returns.monthly` statistics. Their months are those of the chart timezone
+    /// above, never of the process's own timezone; its rules are read once, before any trial.
     bool return_stats_monthly = false;
     /// Number of blocks S of the `bar` series to reduce per completed trial, and 0, the default,
     /// means the blocks are not requested.
@@ -63,8 +62,21 @@ struct BacktestConfiguration {
     std::uint32_t pbo_blocks = 0;
     /// Optional instrument metadata, applied after inputs and overrides.
     std::optional<SymbolInfo> symbol_info;
-    /// Fixed other-symbol bars loaded once, validated before trials, and shared read-only.
+    /// Fixed bars of other symbols and the chart's own bars of other timeframes, loaded once,
+    /// validated before trials, and shared read-only.
     std::shared_ptr<const SymbolFeeds> symbol_feeds;
+    /// The script's order commands have no effect on bars before this time, in Unix milliseconds.
+    /// A selected window sets its own start and refuses this one.
+    std::optional<std::int64_t> trade_start_ms;
+    /// Bars of the chart's own symbol, finer than the chart, for the script's `request.security`
+    /// calls. The engine's contract for them wants the chart's own bars as input and no bar
+    /// magnifier. Offered to the engine once before trials, and shared read-only.
+    std::shared_ptr<const Dataset> aux_security_feed;
+    /// Timeframe of aux_security_feed.
+    std::string aux_security_input_timeframe;
+    /// The most bytes that the stores of one run hold in memory; the rest goes to its work files.
+    /// Empty means the engine's usual sizes. The results are the same with every limit.
+    std::optional<std::uint64_t> memory_limit;
 };
 
 /// Refuses return statistics in a build whose identity is unbound.
@@ -194,9 +206,13 @@ private:
 void apply_trial_settings(const StrategyPlugin& plugin, pf_strategy_t strategy,
                           const ParameterValues& inputs, const ParameterValues& overrides,
                           const BacktestConfiguration& configuration);
-/// Internal checked snapshot capture while the engine report is still alive.
+/// Internal months of the chart timezone for the requested monthly statistics of runs over `bars`.
+std::vector<ChartMonth> run_months(const BacktestConfiguration& configuration,
+                                   const pf_bar_t* bars, std::size_t count);
+/// Internal checked snapshot capture while the engine report is still alive; `months` is what
+/// run_months() gives for the run.
 ReportSnapshot copy_report(const pf_report_t& report, const BacktestConfiguration& configuration,
-                           bool reduce_blocks);
+                           const std::vector<ChartMonth>& months, bool reduce_blocks);
 
 }  // namespace detail
 
@@ -257,6 +273,14 @@ public:
                                         const ParameterValues& strategy_overrides,
                                         std::size_t bar_count) const;
 
+    /// Returns what one run over the whole view holds in memory at most, or empty when the
+    /// strategy library can't say.
+    std::optional<RunMemoryPlan> memory_plan(const ParameterValues& strategy_overrides = {}) const;
+
+    /// Returns this executor with BacktestConfiguration::memory_limit set to @p bytes, or to the
+    /// engine's smallest limit when that is more.
+    TrialExecutor with_memory_limit(std::uint64_t bytes) const;
+
     /// Returns the immutable per-execution configuration.
     const BacktestConfiguration& configuration() const noexcept { return configuration_; }
     /// Returns the shared immutable owner; its size may exceed the execution view.
@@ -270,6 +294,7 @@ private:
     std::shared_ptr<const StrategyPlugin> plugin_;
     DatasetView view_;
     BacktestConfiguration configuration_;
+    std::vector<ChartMonth> months_;
 };
 
 }  // namespace hpo

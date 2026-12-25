@@ -138,6 +138,11 @@ target_compile_options(pineforge_hpo_test_return_stats PRIVATE
     -fno-fast-math -ffp-contract=off -Wall -Wextra -Wpedantic)
 add_test(NAME pineforge_hpo_return_stats COMMAND pineforge_hpo_test_return_stats)
 
+add_executable(pineforge_hpo_test_chart_months test_chart_months.cpp)
+target_link_libraries(pineforge_hpo_test_chart_months PRIVATE PineForgeHPO::core)
+target_compile_options(pineforge_hpo_test_chart_months PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME pineforge_hpo_chart_months COMMAND pineforge_hpo_test_chart_months)
+
 # The block reducer lives in the same strict translation unit as the statistics reducer, and this
 # test freezes exact dyadic literals, so it needs the same two flags.
 add_executable(pineforge_hpo_test_return_blocks test_return_blocks.cpp)
@@ -473,9 +478,9 @@ if(UNIX AND TARGET PineForgeHPO::engine_adapter)
     # Keep the production runner and the ordinary fake plugin untouched. This variant adds
     # protocol bytes at worker exit and after the runner's real SIGTERM handler returns.
     file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/no_improvement_strategy.cpp" CONTENT [=[
-#define run_backtest_full fixture_run_backtest_full
+#define PFH_FAKE_BACKTEST fixture_run_backtest_full
 #include "test_engine_adapter.cpp"
-#undef run_backtest_full
+#undef PFH_FAKE_BACKTEST
 #include <csignal>
 
 namespace {
@@ -554,8 +559,16 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t* bars, int bar_co
         PREFIX ""
         OUTPUT_NAME "no_improvement_strategy")
 
+    add_library(pineforge_hpo_memory_strategy SHARED memory_strategy.cpp)
+    target_include_directories(pineforge_hpo_memory_strategy PRIVATE
+        "${PINEFORGE_ENGINE_SOURCE_INCLUDE}" "${PINEFORGE_ENGINE_BUILD_INCLUDE}")
+    target_compile_options(pineforge_hpo_memory_strategy PRIVATE -Wall -Wextra -Wpedantic)
+    set_target_properties(pineforge_hpo_memory_strategy PROPERTIES
+        PREFIX "" OUTPUT_NAME "memory_strategy")
+
     foreach(plugin pineforge_hpo_fake_strategy pineforge_hpo_fake_strategy_no_timezone
-                   pineforge_hpo_fake_strategy_no_metadata pineforge_hpo_no_improvement_strategy)
+                   pineforge_hpo_fake_strategy_no_metadata pineforge_hpo_no_improvement_strategy
+                   pineforge_hpo_memory_strategy)
         if(PINEFORGE_HPO_ENABLE_SANITIZERS)
             target_compile_options(${plugin} PRIVATE
                 -fsanitize=address,undefined -fno-omit-frame-pointer)
@@ -606,6 +619,20 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t* bars, int bar_co
         ${CMAKE_DL_LIBS})
     target_compile_options(pineforge_hpo_test_engine_adapter PRIVATE
         -Wall -Wextra -Wpedantic)
+
+    foreach(mode current old missing)
+        set(plugin pineforge_hpo_abi_strategy_${mode})
+        add_library(${plugin} SHARED abi_strategy.cpp)
+        target_include_directories(${plugin} PRIVATE
+            "${PINEFORGE_ENGINE_SOURCE_INCLUDE}" "${PINEFORGE_ENGINE_BUILD_INCLUDE}")
+        target_compile_options(${plugin} PRIVATE -Wall -Wextra -Wpedantic)
+        add_dependencies(pineforge_hpo_test_engine_adapter ${plugin})
+        add_test(NAME pineforge_hpo_plugin_${mode}
+            COMMAND pineforge_hpo_test_engine_adapter ${mode} "$<TARGET_FILE:${plugin}>")
+    endforeach()
+    target_compile_definitions(pineforge_hpo_abi_strategy_old PRIVATE PFH_OLD_ABI=1)
+    target_compile_definitions(pineforge_hpo_abi_strategy_missing PRIVATE PFH_MISSING_REPORT_FREE=1)
+
     add_library(pineforge_hpo_test_signal_macro OBJECT EXCLUDE_FROM_ALL test_signal_macro.cpp)
     target_link_libraries(pineforge_hpo_test_signal_macro PRIVATE PineForgeHPO::engine_adapter)
     # test_signal_macro.cpp includes src/cli/main.cpp, hence return_stats_identity.hpp and the
@@ -773,6 +800,13 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t* bars, int bar_co
     add_test(NAME pineforge_hpo_symbol_feeds COMMAND pineforge_hpo_test_symbol_feeds
         $<TARGET_FILE:pineforge_hpo_fake_strategy>
         $<TARGET_FILE:pineforge_hpo_fake_strategy_no_metadata>)
+
+    add_executable(pineforge_hpo_test_run_memory test_run_memory.cpp)
+    target_include_directories(pineforge_hpo_test_run_memory PRIVATE "${PROJECT_SOURCE_DIR}/src/cli")
+    target_link_libraries(pineforge_hpo_test_run_memory PRIVATE PineForgeHPO::engine_adapter)
+    target_compile_options(pineforge_hpo_test_run_memory PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME pineforge_hpo_run_memory COMMAND pineforge_hpo_test_run_memory
+        "${CMAKE_CURRENT_BINARY_DIR}/run-memory")
 
     add_executable(pineforge_hpo_test_symbol_bindings test_symbol_bindings.cpp)
     target_include_directories(pineforge_hpo_test_symbol_bindings PRIVATE
@@ -967,6 +1001,15 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t* bars, int bar_co
         add_test(NAME pineforge_hpo_symbol_feeds_contract
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_symbol_feeds_contract.py"
                 $<TARGET_FILE:pineforge-hpo-native> $<TARGET_FILE:pineforge_hpo_fake_strategy>)
+        set(memory_room_cases)
+        if(PINEFORGE_HPO_ENABLE_SANITIZERS OR PINEFORGE_HPO_ENABLE_THREAD_SANITIZER)
+            # "refused" is left out: a sanitizer needs more memory than its limit.
+            set(memory_room_cases beside waits never limit bars)
+        endif()
+        add_test(NAME pineforge_hpo_memory_room
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_memory_room.py"
+                $<TARGET_FILE:pineforge-hpo-native> $<TARGET_FILE:pineforge_hpo_memory_strategy>
+                $<TARGET_FILE:pineforge_hpo_fake_strategy> ${memory_room_cases})
         add_test(NAME pineforge_hpo_native_cli
             COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/test_native_cli.py"
@@ -995,12 +1038,14 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t* bars, int bar_co
                     $<TARGET_FILE:${calendar_plugin}>
                     "${CMAKE_CURRENT_BINARY_DIR}/session-calendar-${calendar_case}")
         endforeach()
-        foreach(override_case warn strict)
-            add_test(NAME pineforge_hpo_syminfo_override_${override_case}
+        foreach(facts_case applied absent malformed refused)
+            add_test(NAME pineforge_hpo_symbol_facts_${facts_case}
                 COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_native_cli.py"
-                    --syminfo-override "${override_case}" $<TARGET_FILE:pineforge-hpo-native>
+                    --symbol-facts "${facts_case}" $<TARGET_FILE:pineforge-hpo-native>
                     $<TARGET_FILE:pineforge_hpo_fake_strategy>
-                    "${CMAKE_CURRENT_BINARY_DIR}/syminfo-override-${override_case}")
+                    "${CMAKE_CURRENT_BINARY_DIR}/symbol-facts-${facts_case}")
+        endforeach()
+        foreach(override_case warn strict)
             add_test(NAME pineforge_hpo_feed_syminfo_override_${override_case}
                 COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_native_cli.py"
                     --feed-syminfo-override "${override_case}" $<TARGET_FILE:pineforge-hpo-native>

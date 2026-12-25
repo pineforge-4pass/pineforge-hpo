@@ -12,6 +12,11 @@ The loader requires that every ancestor of the run directory is root- or user-ow
 writable by others unless sticky.
 This ancestry check does not inspect ACLs or cover a group-only owner: ownership must
 match root or the effective user, not just one of the user's groups.
+With umask 0002, the usual one of a login on Ubuntu, every folder of a checkout is
+group-writable, and a run directory below it is refused: `planner snapshot ancestry is unsafe`,
+with the folder's path and mode. `mktemp -d` makes a run directory that is accepted, with mode
+0700 below the sticky `/tmp`. To keep it in the checkout, create it with `mkdir -m 700` and run
+`chmod g-w` on each folder that the message names.
 
 The loader opens the source read-only with close-on-exec and `O_NONBLOCK`, so opening a FIFO
 never waits for a writer. It requires a regular file and copies from that held descriptor into
@@ -28,13 +33,16 @@ and the actual snapshot path for runtime provenance.
 `window_plan_changed` is safe to retry. A `noexec` run directory fails `dlopen` with
 `reason:window_plan_load`.
 
-The helper binds `pf_selected_plan_version` and `pf_plan_selected_primary_v1`, requires version 1,
-and executes the frozen `selected-plan-utc-six-hours/v1` self-test once before returning. Every
-expected field is a literal from the engine v1.7.0 fixture; the loader does not obtain expected
-values from the helper or a manifest. A later engine planner behavior change must bump this
-self-test identifier and its frozen expectations. Hash equality and this one fixture establish
-content identity and a behavioral check; stale helpers that share this behavior still require
-controlled archive/helper build provenance and the real-plugin gates.
+The helper binds the public exports `pf_selected_plan_version` and
+`pf_plan_selected_primary_v1`. It requires planner version 1 and executes the
+frozen `selected-plan-utc-six-hours/v3` self-test once before returning. It plans the same six
+hours twice: from a start on a whole hour, with the engine v1.7.0 fixture's values, and from a
+start one minute later, with those of engine v2.0.0's planner test. Every expected field is a
+literal; the loader does not obtain expected values from the helper or a manifest. A later
+engine planner behavior change must bump this self-test identifier and its frozen expectations.
+Hash equality and this one fixture establish content identity and a behavioral check; stale
+helpers that share this behavior still require controlled archive/helper build provenance and
+the real-plugin gates.
 
 `PlanRequest` owns the five strings and uses the engine's fixed-width T/E/F/N fields.
 `plan_selected_primary(rows, count, request)` passes the caller's `const pf_bar_t*` unchanged,
@@ -62,10 +70,11 @@ The `pineforge_hpo_window_plan` CTest test reads the real engine helper from
 condition fails when `PFH_REQUIRE_WINDOW_PLAN=1`. Non-PR native CI builds the engine target
 `pineforge_window_plan`, requires its exact `build/lib/libpineforge_window_plan.so` (Linux) or
 `.dylib` (macOS) output, and enables the required mode for CTest. PR core CI does not compile
-the adapter. Real helper vectors cover the golden fixture, request and boundary refusals,
-unordered direct arrays, feed range, clock/pairing, pending pre-roll completion, source swaps,
-in-place growth and shrinkage, snapshot replacement and writable-mode refusal, directory swaps,
-and loaded symbol origin. Loader refusal rows also cover unsafe ancestry and FIFO sources.
+the adapter. Real helper vectors cover the golden fixture, a start inside an hour, request and
+boundary refusals, unordered direct arrays, feed range, clock/pairing, pending pre-roll
+completion, source swaps, in-place growth and shrinkage, snapshot replacement and writable-mode
+refusal, directory swaps, and loaded symbol origin. Loader refusal rows also cover unsafe
+ancestry and FIFO sources.
 Separately labeled unit seams cover exact pointer forwarding, descriptor validation and the
 second missing-export binder on the default fake.
 
@@ -87,6 +96,12 @@ the helper unchanged; no boundary is snapped. An empty cut is passed to the plan
 a possibly null pointer with zero count. An invalid F/E relationship also reaches request
 admission without unsigned range underflow.
 
+E and F must be nominal script opens. T may lie inside a script bar: since engine 2.0.0 that
+bar is the last pre-roll bar and the window's script bars start with the next one, while each
+input row counts by its own time, before T as pre-roll and from T on as window. With a pre-roll
+of 0 the cut bar is not run at all: the tail starts with the next one. T itself is not moved.
+The planners of engines up to 1.16.0 refused such a start.
+
 Binary search relies on Dataset's existing strict timestamp ordering: the
 `Dataset(std::vector<pf_bar_t>)` constructor checks it, CSV loading uses that constructor, and
 mapped loading calls `check_binary_records`. Preserve the owner's immutability, including mapped
@@ -101,10 +116,11 @@ T/E/F word, previous/next boundaries, and relevant request strings. Helper load/
 propagate unchanged. A successful result with inconsistent counts, masks, timestamp ranges
 or row endpoints throws `hpo_invariant` naming the field.
 
-Validation checks supplied count against the bounded view, the retained-tail equality, the
+Validation checks supplied count against the bounded view, the retained-tail bound, the
 input and script partitions, supplied script groups, used/trimmed pre-roll groups, shortfall,
 both Boolean words and optional timestamp presence/order/ranges. It also independently
-searches the first row at/after T and checks the exact supplied/fed/window row endpoints.
+searches the first row at/after T: the pre-roll must end before it and the window must not
+start before it. The exact supplied/fed/window row endpoints are checked too.
 The helper already admits descriptor size/version/reserved, status/bound/mask encoding,
 option encoding and zero absent timestamps. Planning repeats Boolean and absent-timestamp
 checks for its separately testable raw-result seam; it adds the semantic checks above.
@@ -124,11 +140,14 @@ assumed.
 | `window_input_bars` | `window_input_bars` |
 | `window_script_bars` | `window_script_bars` |
 
-`retained` is exactly the tail beginning at `trim_index` of the bounded cut, with
-`fed_input_bars == supplied_input_bars - trim_index`. Its pointer is the bounded pointer plus
-that offset (preserving a possibly null empty-owner pointer at offset zero). Bars are never
-copied or repacked, and the view retains the original owner. Index additions are bounded by
-DatasetView's constructor checks, and count identities use guarded subtraction.
+`retained` is exactly the tail beginning at `trim_index` of the bounded cut, so it holds
+`supplied_input_bars - trim_index` rows. The planner of engine 2.0.0 counts every one of them
+in `fed_input_bars`, also the rows of a script bar that T cuts; the validation accepts a smaller
+count, never a larger one. Always hand over the whole tail. Its
+pointer is the bounded pointer plus that offset (preserving a possibly null empty-owner pointer
+at offset zero). Bars are never copied or repacked, and the view retains the original owner.
+Index additions are bounded by DatasetView's constructor checks, and count identities use
+guarded subtraction.
 Cutting and endpoint checking take O(log n) time with constant auxiliary storage; the engine
 planner still walks the bounded rows. Calls are thread-compatible with immutable input and a
 helper whose lifetime spans every call.
@@ -144,17 +163,18 @@ The `pineforge_hpo_selected_planning` test uses the real helper with the same
 `PFH_WINDOW_PLAN_LIB` / `PFH_REQUIRE_WINDOW_PLAN=1` convention and private run directories
 as `pineforge_hpo_window_plan`. Missing helpers report `UNAVAILABLE` and fail in required
 mode. Hand-derived five-minute fixtures cover two folds, bounded-view equivalence, exact
-pointer offsets and owner lifetime, empty input, zero pre-roll, shortfall, pending pre-roll
-and an unsealed window tail. Direct real-helper arrays establish out-of-range and unordered
-refusals, with conversion through a labeled internal seam. Separate hand-built results
-exercise validation failures and internal-error vocabulary. These are predictions; real-plugin
-execution and native count/trade parity remain separate gates.
+pointer offsets and owner lifetime, empty input, zero pre-roll, shortfall, pending pre-roll,
+starts inside a script bar and an unsealed window tail. Direct real-helper arrays establish
+out-of-range and unordered refusals, with conversion through a labeled internal seam. Separate
+hand-built results exercise validation failures and internal-error vocabulary. These are
+predictions; real-plugin execution and native count/trade parity remain separate gates.
 
 ## Selected-window plugin binding and OOS evaluation
 
-`StrategyPlugin` optionally binds the engine's six selected-window and execution-observer
-exports. Ordinary execution requires none of them. Selected execution refuses the first missing
-export in protocol order and lists all missing exports in its diagnostic, then checks both wire
+After checking `pf_abi_version()`, `StrategyPlugin` optionally binds the engine's six
+selected-window and execution-observer exports. Ordinary execution requires none of them.
+Selected execution refuses the first missing export in protocol order and lists all
+missing exports in its diagnostic, then checks both wire
 versions are 1. It next reads `pf_version_get` and `pf_version_string` from the loaded plugin:
 numeric components must agree, the engine version must be stable and at least 1.6.2, and any
 supplied expected manifest version must exactly match the full embedded version. Release
@@ -164,10 +184,11 @@ including an exactly tagged dirty tree such as `1.7.0-dirty`. The exact full str
 attribution recorded in the manifest and compared by `engine_identity`. This release gate does
 not attest a custom build's provenance or replace real-plugin parity evidence.
 
-The six exports, in admission order, are `pf_selected_window_version`,
+The six ABI 10 exports, in admission order, are `pf_selected_window_version`,
 `strategy_set_selected_window_v1`, `strategy_selected_window_counts_v1`,
 `pf_execution_observer_version`, `strategy_set_execution_observer_v1`, and
-`strategy_execution_observation_v1`. Missing exports, incompatible wire versions, contract
+`strategy_execution_observation_v1`. The engine version probes are `pf_version_get` and
+`pf_version_string`. Missing exports, incompatible wire versions, contract
 refusals and engine-identity refusals use `hpo_walkforward_unavailable` with distinct reasons.
 Setter allocation refusal (-4) is engine `out_of_memory`. Other setter refusals, getter
 refusals, mutated headers and post-run correlation failures use `hpo_invariant`; a setter's -2

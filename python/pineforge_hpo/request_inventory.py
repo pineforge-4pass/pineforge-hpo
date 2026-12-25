@@ -17,13 +17,14 @@ from .error import HpoError
 from .study_spec import ParameterSpec
 from .transpile import REQUEST_FEED_INVENTORY_SCHEMA
 
-# report-v2.md section 2 [SOURCE]: E/docker/selected_window_report.py:78-90.
+# report-v2.md section 2 [SOURCE]: E/docker/selected_window_report.py, support_policy().
 # These candidate implementation constants are checked again by the engine,
-# which remains authoritative. Lane 5 re-proves them against its support_policy().
+# which remains authoritative. The engine's own support_policy() is the reference.
+# "all": a range works on every chart timeframe and with every request timeframe.
 SUPPORT_POLICY = {
-    "primary_chart_timeframes": ("1", "3", "5", "15", "30", "60", "120", "240"),
+    "primary_chart_timeframes": "all",
     "preroll": "supported",
-    "request_feed_timeframes": ("1", "D"),
+    "request_feed_timeframes": "all",
 }
 
 RequestInventoryReason = Literal[
@@ -285,8 +286,13 @@ def admit_request_feed_inventory(
     chart_timeframe: str,
     fixed_inputs: Mapping[str, Any],
     input_domains: Mapping[str, ParameterSpec],
-) -> tuple[str, ...]:
+    support_policy: Mapping[str, Any] = SUPPORT_POLICY,
+) -> tuple[str, ...] | None:
     """Return every reachable request token, sorted, unique and canonical.
+
+    Where the policy says "all" for request feeds, the engine does not read the
+    inventory, so nothing in it refuses here either: the result is then None, not
+    an empty set.
 
     Rules from report-v2 section 2 [SOURCE], E/docker/request_feed_inventory.py:
     :190-221 requires exactly five schema keys and exact token/input/unknown
@@ -330,12 +336,16 @@ def admit_request_feed_inventory(
         ) from error
 
     chart = canonical_wire_timeframe(chart_timeframe)
-    if chart not in SUPPORT_POLICY["primary_chart_timeframes"]:
+    charts = support_policy["primary_chart_timeframes"]
+    if chart is None or (charts != "all" and chart not in charts):
         raise RequestTimeframeError(
             "selected_window_chart_timeframe",
             f"selected-window chart timeframe {chart_timeframe!r} "
             f"(canonical {chart!r}) is unsupported",
         )
+    feeds = support_policy["request_feed_timeframes"]
+    if feeds == "all":
+        return None
     if inventory is None:
         raise RequestInventoryError(
             "missing", "selected execution requires request_feed_inventory"
@@ -380,7 +390,7 @@ def admit_request_feed_inventory(
                     f"{entry['key']!r} cannot resolve timeframe value {value!r}",
                 )
             tokens.add(token)
-    unsupported = sorted(tokens - set(SUPPORT_POLICY["request_feed_timeframes"]))
+    unsupported = sorted(tokens - set(feeds))
     if unsupported:
         raise RequestTimeframeError(
             "selected_window_request_feed_timeframe",

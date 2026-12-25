@@ -26,6 +26,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 CONTRACT = "pineforge-hpo-return-stats/v1"
@@ -662,6 +663,20 @@ def outputs(build, build_type=CONFIGURATION):
     return build / GENERATED / build_type
 
 
+def write_after_build(path, text, build):
+    """Write a source in a later whole second than every file its build has made.
+
+    The make of macOS (GNU Make 3.81) compares whole seconds: what is written within the second
+    of the last build is not newer than that build, and nothing is made again.
+    """
+    built = max((int(made.stat().st_mtime) for made in build.rglob("*") if made.is_file()),
+                default=0)
+    path.write_text(text)
+    while int(path.stat().st_mtime) <= built:
+        time.sleep(0.05)
+        path.write_text(text)
+
+
 def generate_and_check(source, build, *definitions, generator=None, build_type=CONFIGURATION,
                        target_name="x_reducer"):
     configure(source, build, *definitions, generator=generator, build_type=build_type)
@@ -756,6 +771,30 @@ def scenario_executed_command(repository, base, generator):
         "the executed command differs from the compilation database entry",
     )
     print(f"PASS [{generator}]: the executed compile command equals the database entry")
+
+
+def scenario_rebuild(repository, base, generator):
+    """One build after a change of the reducer is enough for its consumer to name the new one."""
+    tag = generator.replace(" ", "-")
+    source = base / f"rebuild-{tag}"
+    write_fixture(source, repository)
+    build = base / f"rb-{tag}"
+    configure(source, build, generator=generator)
+    identities = []
+    for text in (REDUCER_CPP, REDUCER_CPP.replace("total = 0.0", "total = -0.0"), REDUCER_CPP):
+        write_after_build(source / "reducer.cpp", text, build)
+        build_target(build, "x_probe")
+        identity = (outputs(build) / "return_stats_identity.txt").read_text().strip()
+        reported = run([build / "x_probe"]).stdout
+        require(f"\nidentity={identity}\n" in reported,
+                f"[{generator}] the consumer does not name this build, {identity}:\n{reported}")
+        identities.append(identity)
+    require(identities[0] == identities[2] != identities[1],
+            f"[{generator}] the identity does not follow the reducer: {identities}")
+    unchanged = build_target(build, "x_probe")
+    require("Building CXX" not in unchanged.stdout + unchanged.stderr,
+            f"[{generator}] an unchanged build compiles the consumer again:\n{unchanged.stdout}")
+    print(f"PASS [{generator}]: the consumer names the reducer of its own build")
 
 
 def scenario_not_circular(repository, base, generator):
@@ -1016,8 +1055,8 @@ def scenario_real_core(repository, dlib, base, generator):
 
     # An X source edit moves X and leaves the TPE bytes alone.
     reducer = base / "core-x-only/src/core/return_stats.cpp"
-    reducer.write_text(reducer.read_text() + "// edited\n")
     build, build_type = builds["x-only"]
+    write_after_build(reducer, reducer.read_text() + "// edited\n", build)
     build_target(build, "pineforge_hpo_numeric_flags")
     build_target(build, "pineforge_hpo_core_return_stats_identity")
     require(outputs(build, build_type).joinpath("return_stats_identity.txt").read_text().strip()
@@ -1055,6 +1094,8 @@ def scenario_plan(dlib, generators):
                       lambda base, g=generator: scenario_fixture(REPOSITORY, base, g)))
         steps.append((f"executed:{label}",
                       lambda base, g=generator: scenario_executed_command(REPOSITORY, base, g)))
+        steps.append((f"rebuild:{label}",
+                      lambda base, g=generator: scenario_rebuild(REPOSITORY, base, g)))
     steps.append(("not_circular",
                   lambda base: scenario_not_circular(REPOSITORY, base, generators[0])))
     steps.append(("api", lambda base: scenario_api(REPOSITORY, base, generators[0])))

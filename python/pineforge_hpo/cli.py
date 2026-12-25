@@ -26,6 +26,7 @@ from .artifact import (
     ArtifactBuildError,
     ArtifactBuilder,
     StrategyArtifact,
+    _plugin_abi_version,
     _require_wrapper_codegen_identity,
     _wrapper_bypass_error,
 )
@@ -600,6 +601,7 @@ def _artifact_input_metadata(path: Path) -> tuple[str | None, bool]:
         return None, False
 
 
+_SETTINGS_ABI = 10
 _SETTINGS_OK = 0
 _SETTINGS_BUFFER_TOO_SMALL = 4
 
@@ -620,11 +622,13 @@ def _plugin_option_values(plugin: Path) -> dict[str, tuple[str, ...]] | None:
         library = ctypes.CDLL(str(plugin), mode=getattr(ctypes, "RTLD_LOCAL", 0))
     except OSError:
         return None
-    if not hasattr(library, "strategy_create_checked") or not hasattr(
-        library, "strategy_get_effective_settings"
-    ):
+    if _plugin_abi_version(library) != _SETTINGS_ABI:
         return None
-    create = library.strategy_create_checked
+
+    create = getattr(library, "strategy_create_checked", None)
+    read = getattr(library, "strategy_get_effective_settings", None)
+    if create is None or read is None:
+        return None
     create.argtypes = [
         ctypes.c_char_p,
         ctypes.POINTER(ctypes.c_void_p),
@@ -632,7 +636,6 @@ def _plugin_option_values(plugin: Path) -> dict[str, tuple[str, ...]] | None:
         ctypes.c_size_t,
     ]
     create.restype = ctypes.c_int
-    read = library.strategy_get_effective_settings
     read.argtypes = [
         ctypes.c_void_p,
         ctypes.c_char_p,
@@ -922,13 +925,6 @@ def _native_command(
     plugin: Path,
     artifact_key: str,
 ) -> list[str]:
-    if study.objective.kind != "expression" or not study.objective.expression:
-        raise _cli_error(
-            "hpo_study_spec_invalid",
-            {"reason": "objective"},
-            "the executable MVP supports objective.kind=expression; custom C++ "
-            "objectives use the ObjectiveFn API",
-        )
     if study.sampler.kind not in {
         "grid",
         "random",
@@ -948,24 +944,6 @@ def _native_command(
             "hpo_study_spec_invalid",
             {"reason": "sampler"},
             "sampler.seed must be <= 2147483647 for portable dlib_global seeding",
-        )
-    if study.execution.isolation == "processes":
-        raise _cli_error(
-            "hpo_study_spec_invalid",
-            {"reason": "study"},
-            "process isolation is reserved for the portfolio milestone",
-        )
-    if study.execution.timeout_seconds is not None:
-        raise _cli_error(
-            "hpo_study_spec_invalid",
-            {"reason": "study"},
-            "execution.timeout_seconds is not implemented in the MVP",
-        )
-    if study.execution.fail_fast:
-        raise _cli_error(
-            "hpo_study_spec_invalid",
-            {"reason": "study"},
-            "execution.fail_fast is not implemented in the MVP",
         )
     if len(study.strategy.dataset_ids) != 1:
         raise _cli_error(
@@ -1019,6 +997,17 @@ def _native_command(
     ]
     if dataset.ohlcv_bin is not None:
         command.extend(("--verify-bin", dataset.verify_bin))
+    if dataset.trade_start_ms is not None:
+        command.extend(("--trade-start-ms", str(dataset.trade_start_ms)))
+    if dataset.aux_security_feed is not None:
+        command.extend(
+            (
+                "--aux-security-feed",
+                str(dataset.aux_security_feed),
+                "--aux-security-input-tf",
+                str(dataset.aux_security_input_tf),
+            )
+        )
     if isinstance(study.symbol_feeds, Path):
         command.extend(("--symbol-feeds", str(study.symbol_feeds)))
     elif study.symbol_feeds is not None:
@@ -1029,6 +1018,10 @@ def _native_command(
         command.extend(("--batch-size", str(study.execution.batch_size)))
     if study.execution.batch_lag:
         command.extend(("--batch-lag", str(study.execution.batch_lag)))
+    if study.execution.timeout_seconds is not None:
+        command.extend(("--max-wall-seconds", str(study.execution.timeout_seconds)))
+    if study.execution.fail_fast:
+        command.append("--fail-fast")
     if study.execution.pruner != "none":
         command.extend(
             (
@@ -1268,7 +1261,11 @@ def _symbol_options(
                 f"syminfo {syminfo_path} is not an object",
             )
         members = document
-        if any(key.startswith(_SESSION_CALENDAR_KEY_PREFIX) for key in members):
+        numbers = members.get("syminfo_metadata")
+        if any(
+            key.startswith(_SESSION_CALENDAR_KEY_PREFIX)
+            for key in (*members, *(numbers if isinstance(numbers, dict) else ()))
+        ):
             raise _cli_error(
                 "hpo_cli_usage",
                 {},
@@ -1806,6 +1803,15 @@ def _write_run_output(path: Path, source: BinaryIO, *, chunk_bytes: int) -> None
         raise _cli_error("hpo_output_io_failed", {}, str(error)) from error
 
 
+# Signal 9: Linux ends a program with it when the memory is used up, and the program
+# can't say anything then.
+_KILLED_EXIT = -9
+_KILLED_DETAIL = (
+    "the system ended the search, most often because memory ran out. Use fewer "
+    "workers; with --trials-file the finished trials are kept."
+)
+
+
 def _native_run_error(
     completed: subprocess.CompletedProcess,
     source: BinaryIO,
@@ -1816,7 +1822,9 @@ def _native_run_error(
     detail = (
         completed.stderr.strip()
         or _stdout_diagnostic(source, diagnostic_bytes=diagnostic_bytes)
-        or "no diagnostics"
+        or (
+            _KILLED_DETAIL if completed.returncode == _KILLED_EXIT else "no diagnostics"
+        )
     )
     error = CliError(f"native runner failed with exit {completed.returncode}: {detail}")
     try:
@@ -1854,6 +1862,32 @@ def _native_run_error(
     except (ValueError, KeyError, TypeError):
         error.with_failure("hpo_unclassified_error", {})
     return error
+
+
+# Exit 3 of the native runner: a trial ended the study. It ran out of time, or it failed
+# in a study with fail_fast.
+_ENDED_BY_TRIAL_EXIT = 3
+
+
+def _is_study_result(
+    source: BinaryIO, *, chunk_bytes: int, diagnostic_bytes: int
+) -> bool:
+    """Whether a runner that did not exit 0 or 2 still printed a study's result.
+
+    Every result says why the study stopped. A ``failure`` beside it means that the
+    run itself failed, for example because its progress could not be written.
+    """
+    reader = _ResultJson(
+        source, chunk_bytes=chunk_bytes, diagnostic_bytes=diagnostic_bytes
+    )
+    try:
+        reader.seek(0)
+        reader.whitespace()
+        members = reader.members()
+        reader.finish()
+    except ValueError:
+        return False
+    return "stop_reason" in members and "failure" not in members
 
 
 def _run_byte_bound(value: str | int, option: str, minimum: int) -> int:
@@ -2004,7 +2038,12 @@ def _run(
                     publication_state=publication_state,
                 )
             return completed.returncode
-        if completed.returncode not in {0, 2}:
+        if completed.returncode not in {0, 2} and not (
+            completed.returncode == _ENDED_BY_TRIAL_EXIT
+            and _is_study_result(
+                stdout, chunk_bytes=chunk_bytes, diagnostic_bytes=diagnostic_bytes
+            )
+        ):
             raise _native_run_error(
                 completed,
                 stdout,
@@ -2073,6 +2112,10 @@ def _run(
                 chunk_bytes=chunk_bytes,
                 publication_state=publication_state,
             )
+            for line in completed.stderr.splitlines():
+                # The strategy library writes there too; these lines are the runner's own.
+                if line.startswith("pineforge-hpo-native: "):
+                    print(line, file=sys.stderr, flush=True)
             return completed.returncode
         finally:
             rendered.close()
@@ -2199,7 +2242,8 @@ def _parser() -> argparse.ArgumentParser:
     )
     run_parser.add_argument(
         "--symbol-feeds",
-        help="other-symbol CSV index (overrides work.json symbol_feeds)",
+        help="index of other symbols' bars and the chart's own bars of higher "
+        "timeframes (overrides work.json symbol_feeds)",
     )
     run_parser.add_argument(
         "--syminfo",

@@ -48,6 +48,7 @@ struct WindowPlanTestAccess {
         return helper;
     }
     static PlanFn raw_bridge(const WindowPlanHelper& helper) { return helper.plan_; }
+    static void self_test(const WindowPlanHelper& helper) { helper.self_test(); }
     static void require_plan_export(void* library) { (void)WindowPlanHelper::bind_plan(library); }
 };
 
@@ -145,6 +146,47 @@ fs::path private_directory(const fs::path& base, const char* label) {
     return fs::path(name.data());
 }
 
+// The loader refuses a run directory below a folder that somebody else owns or may write to.
+bool fit_for_run_directories(fs::path folder) {
+    while (true) {
+        struct stat identity {};
+        require(::stat(folder.c_str(), &identity) == 0, "cannot inspect " + folder.string());
+        if ((identity.st_uid != 0 && identity.st_uid != ::geteuid()) ||
+            ((identity.st_mode & 0022) != 0 && (identity.st_mode & S_ISVTX) == 0))
+            return false;
+        if (folder == folder.parent_path())
+            return true;
+        folder = folder.parent_path();
+    }
+}
+
+// Where the rows write: the assigned folder, or a folder of their own in the system's temporary
+// folder where the assigned one is not fit. With umask 0002, the usual one of a login on Ubuntu,
+// no folder of a build is. The refusal has a row of its own, which makes such a folder itself.
+struct RunRoot {
+    explicit RunRoot(const fs::path& assigned) : path(assigned) {
+        fs::create_directories(assigned);
+        if (fit_for_run_directories(assigned))
+            return;
+        const auto temporary = checked_path(fs::temp_directory_path(), "temporary run root write");
+        require(fit_for_run_directories(temporary),
+                "others may write to a folder above " + assigned.string() + " and above " +
+                    temporary.string() + ": set TMPDIR to a folder below which only you may write");
+        path = private_directory(temporary, "window-plan-runs");
+        own = true;
+    }
+    ~RunRoot() {
+        std::error_code ignored;
+        if (own)
+            fs::remove_all(path, ignored);
+    }
+    RunRoot(const RunRoot&) = delete;
+    RunRoot& operator=(const RunRoot&) = delete;
+
+    fs::path path;
+    bool own = false;
+};
+
 std::string read_bytes(const fs::path& path) {
     const auto checked = checked_path(path, "read");
     std::ifstream input(checked, std::ios::binary);
@@ -238,6 +280,40 @@ pf_selected_plan_result_v1 golden() {
     return result;
 }
 
+pf_selected_plan_result_v1 cut_hour_plan() {
+    // T=03:01 lies inside the hour from 03:00, so that hour is the last pre-roll bar: hours 02 and
+    // 03 are the pre-roll and the window's bars start at 04:00. An input row counts by its own
+    // time, 61 before T and 179 from T on. Independent literals from engine
+    // tests/test_selected_primary_plan.cpp:793-816.
+    auto result = golden();
+    result.available_script_bars = 4;
+    result.trimmed_script_bars = 2;
+    result.trim_index = 120;
+    result.fed_input_bars = 240;
+    result.fed_script_bars = 4;
+    result.preroll_input_bars = 61;
+    result.window_input_bars = 179;
+    result.window_script_bars = 2;
+    result.trim_start_ms = 1704074400000LL;
+    result.preroll_first_bar_ms = 1704074400000LL;
+    result.preroll_last_bar_ms = 1704078000000LL;
+    result.fed_first_data_ms = 1704074400000LL;
+    result.window_first_data_ms = 1704078060000LL;
+    return result;
+}
+
+pf_selected_plan_result_v1 skipped_hour_plan() {
+    // What a planner answers that leaves the cut hour out of the pre-roll and of the window.
+    auto result = golden();
+    result.supplied_script_bars = 5;
+    result.fed_input_bars = 240;
+    result.fed_script_bars = 4;
+    result.window_input_bars = 120;
+    result.window_script_bars = 2;
+    result.window_first_data_ms = 1704081600000LL;
+    return result;
+}
+
 void expect_exact(const pfh::PlanResult& actual, const pf_selected_plan_result_v1& expected) {
     // Every byte is a declared field in this pinned 248-byte layout, including the option.
     require(std::memcmp(&actual.raw, &expected, sizeof(expected)) == 0,
@@ -291,7 +367,40 @@ int unit_bridge(const pf_selected_plan_request_v1* descriptor, const pf_bar_t* r
     return probe.bridge_return;
 }
 
+// Answers the loader's two self-test requests. The older planner refuses a start inside an hour.
+int current_planner(const pf_selected_plan_request_v1* descriptor, const pf_bar_t*,
+                    std::uint64_t, pf_selected_plan_result_v1* out) {
+    *out = descriptor->start_ms == 1704078060000LL ? cut_hour_plan() : golden();
+    return 0;
+}
+
+int older_planner(const pf_selected_plan_request_v1* descriptor, const pf_bar_t*,
+                  std::uint64_t, pf_selected_plan_result_v1* out) {
+    *out = descriptor->start_ms == 1704078060000LL
+               ? refusal(3, "start_ms", 0, 1704078060000LL, 1704078000000LL, 1704081600000LL)
+               : golden();
+    return 0;
+}
+
+int skipping_planner(const pf_selected_plan_request_v1* descriptor, const pf_bar_t*,
+                     std::uint64_t, pf_selected_plan_result_v1* out) {
+    *out = descriptor->start_ms == 1704078060000LL ? skipped_hour_plan() : golden();
+    return 0;
+}
+
 void unit_rows() {
+    row("unit-self-test-asks-for-a-start-inside-an-hour", [] {
+        // False pass: only the whole-hour start is checked, so a helper of an older engine loads
+        // and answers differently later.
+        Access::self_test(Access::unit_bridge(current_planner));
+        expect_reason("window_plan_self_test",
+                      [] { Access::self_test(Access::unit_bridge(older_planner)); },
+                      "selected-plan-utc-six-hours/v3 differs");
+        // A planner that takes such a start but leaves the cut bar out is refused too.
+        expect_reason("window_plan_self_test",
+                      [] { Access::self_test(Access::unit_bridge(skipping_planner)); },
+                      "selected-plan-utc-six-hours/v3 differs");
+    });
     row("unit-no-copy-and-request-descriptors", [] {
         // Unit seam only: no library, version compatibility or self-test claim.
         auto helper = Access::unit_bridge(unit_bridge);
@@ -476,7 +585,7 @@ void real_vectors(const pfh::WindowPlanHelper& helper) {
     const auto input = bars();
     row("real-golden-and-snapshot-symbol-origin", [&] {
         require(helper.version() == 1, "real helper version differs");
-        require(std::string(helper.self_test_id()) == "selected-plan-utc-six-hours/v1",
+        require(std::string(helper.self_test_id()) == "selected-plan-utc-six-hours/v3",
                 "self-test ID differs");
         require(helper.snapshot_path().is_absolute() &&
                     helper.snapshot_path() != helper.source_path(),
@@ -499,16 +608,33 @@ void real_vectors(const pfh::WindowPlanHelper& helper) {
         require(std::memcmp(input.data(), before.data(), input.size() * sizeof(pf_bar_t)) == 0,
                 "real planner changed immutable rows");
     });
-    row("real-boundary-T-E-F-plus-one-minute", [&] {
-        const std::array<pf_selected_plan_result_v1, 3> expected{{
-            refusal(3, "start_ms", 0, 1704078060000LL, 1704078000000LL, 1704081600000LL),
-            refusal(3, "end_ms", 1, 1704088860000LL, 1704088800000LL, 1704092400000LL),
-            refusal(3, "fed_start_ms", 2, 1704067260000LL, 1704067200000LL, 1704070800000LL)}};
-        for (unsigned boundary = 0; boundary < 3; ++boundary) {
+    row("real-start-one-minute-inside-an-hour", [&] {
+        // Engine 2.0.0 accepts T=03:01; up to 1.16.0 this was a refusal of start_ms.
+        auto wanted = request();
+        wanted.start_ms += 60000;
+        expect_exact(helper.plan_selected_primary(input.data(), input.size(), wanted),
+                     cut_hour_plan());
+    });
+    row("real-boundary-E-F-plus-one-minute", [&] {
+        // A bound inside a bar is taken, and the answer names the openings around it. No row lies
+        // at or after the old end, so a later end changes no count.
+        const auto inside = [](std::int32_t bound, std::int64_t value, std::int64_t previous,
+                               std::int64_t next) {
+            auto result = golden();
+            result.bound = bound;
+            result.value_ms = value;
+            result.previous_boundary_ms = previous;
+            result.next_boundary_ms = next;
+            return result;
+        };
+        // A row below F is refused as such, with F and E around it.
+        const std::array<pf_selected_plan_result_v1, 2> expected{{
+            inside(1, 1704088860000LL, 1704088800000LL, 1704092400000LL),
+            refusal(4, "rows", 2, 1704067200000LL, 1704067260000LL, 1704088800000LL)}};
+        for (unsigned boundary = 0; boundary < 2; ++boundary) {
             auto changed = request();
-            if (boundary == 0) changed.start_ms += 60000;
-            if (boundary == 1) changed.end_ms += 60000;
-            if (boundary == 2) changed.fed_start_ms += 60000;
+            if (boundary == 0) changed.end_ms += 60000;
+            if (boundary == 1) changed.fed_start_ms += 60000;
             expect_exact(helper.plan_selected_primary(input.data(), input.size(), changed),
                          expected[boundary]);
         }
@@ -566,8 +692,8 @@ void real_vectors(const pfh::WindowPlanHelper& helper) {
     row("real-clock-and-timeframe-pairing-refusals", [&] {
         auto changed = request();
         changed.engine_timezone = "America/New_York";
-        expect_exact(helper.plan_selected_primary(input.data(), input.size(), changed),
-                     refusal(2, "timezone"));
+        // The chart's zone may differ from the exchange's; whole hours fall alike in both.
+        expect_exact(helper.plan_selected_primary(input.data(), input.size(), changed), golden());
         changed = request();
         changed.input_tf = "60";
         changed.script_tf = "15";
@@ -576,11 +702,22 @@ void real_vectors(const pfh::WindowPlanHelper& helper) {
     });
     row("real-request-refusals-and-unsigned-negative-N", [&] {
         auto changed = request();
-        // N is uint32_t in BOTH engine request declarations. The C representation of -1 is
-        // 4294967295, which is refused as a planner request, not as a bridge header failure.
+        // N is uint32_t in BOTH engine request declarations, and engine 2.0.0 sets no lower limit:
+        // the C representation of -1, 4294967295, keeps every bar before T and reports the
+        // shortfall. Engine 1.16.0 refused more than 5000.
         changed.preroll_bars = static_cast<std::uint32_t>(-1);
-        expect_exact(helper.plan_selected_primary(input.data(), input.size(), changed),
-                     refusal(1, "preroll_bars", -1, 4294967295LL));
+        auto every = golden();
+        every.used_script_bars = 3;
+        every.trimmed_script_bars = 0;
+        every.trim_index = 0;
+        every.fed_input_bars = 360;
+        every.fed_script_bars = 6;
+        every.preroll_input_bars = 180;
+        every.trim_start_ms = 1704067200000LL;
+        every.preroll_first_bar_ms = 1704067200000LL;
+        every.fed_first_data_ms = 1704067200000LL;
+        every.shortfall = 1;
+        expect_exact(helper.plan_selected_primary(input.data(), input.size(), changed), every);
         changed = request();
         changed.start_ms = changed.end_ms;
         expect_exact(helper.plan_selected_primary(input.data(), input.size(), changed),
@@ -852,7 +989,8 @@ int main(int argc, char** argv) {
     try {
         require(argc == 3, "usage: test_window_plan FAKE_STRATEGY ASSIGNED_RUN_DIRECTORY");
         const auto fake = checked_path(argv[1], "built fake library");
-        const auto base = checked_path(argv[2], "assigned run root write");
+        const RunRoot run_root(checked_path(argv[2], "assigned run root write"));
+        const auto& base = run_root.path;
         const char* helper_env = std::getenv("PFH_WINDOW_PLAN_LIB");
         const char* required_env = std::getenv("PFH_REQUIRE_WINDOW_PLAN");
         const bool required = required_env != nullptr && std::string(required_env) == "1";
@@ -861,7 +999,6 @@ int main(int argc, char** argv) {
             require(fs::path(helper_env).is_absolute(), "PFH_WINDOW_PLAN_LIB must be absolute");
             helper_path = checked_path(helper_env, "real planner helper");
         }
-        fs::create_directories(base);
         unit_rows();
         loader_failure_rows(fake, base);
         scenario = "real-helper-availability";

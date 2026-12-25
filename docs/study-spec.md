@@ -107,7 +107,7 @@ pineforge-hpo run path/to/study.json \
 | `objective` | Must use `kind="expression"`. |
 | `sampler` | `grid`, `random`, `dlib_global`, `tpe`, `candidates`, or `sobol`, plus its candidate policy. |
 | `execution` | Sequential or threaded native execution. |
-| `symbol_feeds` | Optional index path or inline index; fixed other-symbol reads only. |
+| `symbol_feeds` | Optional index path or inline index: fixed bars of other symbols, and the chart's own bars of higher timeframes. |
 
 Unknown fields, duplicate JSON keys, and JSON `NaN`/`Infinity` constants are
 rejected.
@@ -128,23 +128,38 @@ or an inline index:
         },
         "feeds": {"240": "data/eth-240.csv", "1D": "data/eth-1D.csv"}
       }
-    }
+    },
+    "own_feeds": {"1D": "data/btc-1D.csv"}
   }
 }
 ```
+
+`symbols` is required but may be empty. `own_feeds` is optional: bars of higher timeframes
+from the chart symbol's own exchange. When the script requests its own symbol at such a
+timeframe, a completed period has the open, high, low, close and volume of the matching bar;
+without one, it is the aggregate of the chart's bars. Weekly and monthly requests without
+their own feed can use the supplied daily bars.
 
 Resolve index paths against work.json, CSVs against the index directory, and inline CSVs
 against work.json. CLI `--symbol-feeds FILE` overrides either form (FILE relative to cwd).
 Keys are exact script request strings, including exchange prefixes/suffixes. No alias
 resolution, aggregation or network fetching occurs. `D/W/M/S` fold to `1D/1W/1M/1S`;
 other timeframes are 1–5 digits of whole minutes or 1–4 digits followed by `D/W/M/S`,
-without leading zeros. Caps: 256 symbols and 256 feeds globally.
+without leading zeros. Caps: 256 symbols and 256 feeds globally, `own_feeds` included.
 
-Entries contain only `syminfo` and/or `feeds`. Installed facts: `tickerid` (as `canonical`),
-`type`, `timezone`, `session`, `currency`, `mintick`; unknown fact keys are ignored.
-Absent/null/empty facts set nothing. Text must be nonempty valid UTF-8, at most 256 Unicode
-characters, without U+0000–U+001F controls. `mintick` is a positive finite JSON number, not
-a boolean. Nested `syminfo` catalog objects are supported.
+Entries contain only `syminfo` and/or `feeds`. Installed facts, the ones that the engine's own
+report reads: `tickerid` (as `canonical`), `type`, `timezone`, `country`, `session`, `currency`,
+`regular_hours`, `extended_hours`, `pro_name`, `mintick`, `pointvalue`, `session_corrections`
+and `session_holidays`, then every other text and number of the record and of its
+`syminfo_metadata` table as a fact of its name. `session` names trading hours.
+Absent/null/empty facts set nothing, and neither do `true`, `false`, lists and objects under
+other names. Text of the listed facts must be nonempty valid UTF-8, at most 256 Unicode
+characters (65536 for `session`, `regular_hours` and `extended_hours`), without U+0000–U+001F
+controls.
+`mintick` and `pointvalue` are positive finite JSON numbers, not booleans.
+`session_corrections` is a list of `[yyyymmdd, hours]` pairs, days with other trading hours;
+`session_holidays` is a list of `yyyymmdd` numbers, days without trading. A fact that the
+engine refuses fails initialization. Nested `syminfo` catalog objects are supported.
 
 CSV requires `timestamp,open,high,low,close`; optional `volume` and `time_close`; other
 columns are ignored. UTF-8/BOM, Unicode decimal digits and whitespace follow the release
@@ -158,7 +173,8 @@ Header-only empty feeds are allowed.
 Native initialization checks/hashes once, including engine setter validation. Every fresh
 strategy receives identical immutable facts/bars/closes before running. Index/CSV/setter
 errors use `--symbol-feeds:` and identify the symbol/timeframe before terminal trial output.
-Use chart-native bars (`input_tf == script_tf`, with bare unit aliases accepted).
+With bars of another symbol, use chart-native bars (`input_tf == script_tf`, with bare unit
+aliases accepted); `own_feeds` alone has no such limit.
 `input.symbol` dimensions remain refused (D7); fixed symbol inputs are supported.
 When a future manifest supplies symbol options, the HPO-side preflight contract
 requires a non-empty list of unique strings and preserves its declaration order.
@@ -191,11 +207,21 @@ of the work file's path/inline index, using the same relative CSV resolution rul
 
 Results expose `applied_runtime.symbol_feeds` and `runtime_sha256`; terminal rows retain
 the record in `space.symbol_feeds`. Its canonicalization is `pf-symbol-feed-barc-close-le-v1`;
-the `symbols` object records each symbol's `facts` and `feeds`. Each feed records `bars`,
-`first_ts`, `last_ts` and `source_values_sha256` (empty feeds omit bounds). Value hash:
+the `symbols` object records each symbol's `facts` and `feeds`, and `own_feeds`, present only
+when the index holds such feeds, the chart's own ones. The days of `session_corrections`
+(`yyyymmdd=hours`) and `session_holidays` (`yyyymmdd`) are recorded as lists of texts. Each
+feed records `bars`, `first_ts`, `last_ts` and `source_values_sha256` (empty feeds omit
+bounds). Value hash:
 SHA-256 of `pineforge:symbol-feed:barc-close-le:v1` plus NUL, then rows packed little-endian
 as five binary64 OHLCV values and two int64 open/close times (`<5dqq`). Paths do not affect
-identity. Warm continuation refuses changed/added/removed feeds/facts before any new trial.
+identity. Warm continuation refuses changed/added/removed feeds/facts before any new trial, so
+results of an earlier version can't be continued once the index holds facts or `own_feeds` that
+it didn't read.
+The finer bars of a dataset (`aux_security_feed`, see [Dataset](#dataset)) stand in the same record
+under that name: `input_tf`, `bars`, `first_ts`, `last_ts` and `source_values_sha256`, here the value
+hash of the engine's own report (SHA-256 of `pineforge:ohlcv:barc-le:v1` plus NUL, then rows packed
+as `<5dq`). A dataset's `trade_start_ms` is recorded as `applied_runtime.trade_start_ms`; warm
+continuation doesn't compare it.
 `space_hash` remains parameters/objective-only; feed identity is separate. No feeds add no
 feed-specific fields; TPE's numeric-identity provenance is independent of symbol feeds.
 
@@ -259,6 +285,10 @@ to change per study without retranspiling the Pine source.
 
 The engine validates the final string representation. Invalid values produce a
 trial error; they must not silently fall back to Pine defaults.
+
+A study file has no key for the bar magnifier: trials follow the script's
+`use_bar_magnifier`, as the engine's own reports do. Only the native command's
+`--bar-magnifier true|false` decides otherwise.
 
 ## Search dimensions
 
@@ -381,7 +411,8 @@ requests participate in duplicate prevention.
 ```
 
 The current run command accepts one dataset. The CSV loader expects normalized
-OHLCV rows with timestamps compatible with PineForge's public bar contract.
+OHLCV rows with timestamps compatible with PineForge's public bar contract. A volume
+may be `nan`.
 
 - `id`: unique non-empty ID referenced by the strategy;
 - `ohlcv`: CSV path relative to the StudySpec;
@@ -391,7 +422,15 @@ OHLCV rows with timestamps compatible with PineForge's public bar contract.
   `--verify-bin`;
 - `input_tf`: chart/input timeframe passed to `run_backtest_full()`;
 - `script_tf`: script timeframe; defaults to `input_tf` in the loader;
-- `chart_timezone`: chart timezone; defaults to `UTC`.
+- `chart_timezone`: chart timezone; defaults to `UTC`. A name of the machine's time-zone database
+  (`America/New_York`), an offset (`UTC+8`, `GMT-0530`; plus is east) or a POSIX TZ string;
+- `trade_start_ms`: optional Unix milliseconds. The script runs and warms up on earlier bars,
+  but its order commands have no effect there. Forwarded as `--trade-start-ms`;
+- `aux_security_feed` and `aux_security_input_tf`: optional, both or neither. A CSV path relative
+  to the StudySpec with finer bars of the chart's own symbol, which only the script's
+  `request.security` calls read, and their timeframe, which must divide the chart's evenly. The
+  engine's contract for such bars is a run with `input_tf` equal to `script_tf` and without the
+  bar magnifier. Forwarded as `--aux-security-feed` and `--aux-security-input-tf`.
 
 `ohlcv_bin` is forwarded as `--ohlcv-bin` to the native runner. It maps a regular file
 read-only (`PROT_READ`, `MAP_PRIVATE`) and passes the mapped records directly to the engine.
@@ -519,9 +558,8 @@ division by zero and non-finite operands; a non-finite final objective is never
 feasible or rankable even when non-finite intermediate objective evaluation is
 enabled.
 
-The JSON loader recognizes a future `kind="registered"` shape, and the C++
-library exposes `ObjectiveFn<Observation>` for custom functions. The executable
-CLI does not resolve registered objective names yet.
+The objective of a study file is always an expression. An application that embeds the
+C++ library can score its trials with a function of its own, `ObjectiveFn<Observation>`.
 
 ### Return statistics (legacy mode)
 
@@ -536,7 +574,7 @@ curve is used as the engine produced it; no anchor is added).
 | Series | Returns | Period basis P |
 | --- | --- | --- |
 | `bar` | simple returns between adjacent curve points | `(n - 1) / span_years` for `n >= 3` and a positive span, `span_years = (last_time - first_time) / (365.25 * 86400 * 1000)` |
-| `monthly` | simple returns between the last points of consecutive UTC calendar-month buckets | `12` whenever the series can be formed |
+| `monthly` | simple returns between the last points of consecutive calendar-month buckets in the chart timezone | `12` whenever the series can be formed |
 
 A return is `current / prior - 1` in binary64 when the prior equity is positive; a prior at or
 below zero increments `skipped`. `count` is the number of valid returns and does not depend on P.
@@ -549,13 +587,15 @@ positive span for bars, at least two returns and a positive deviation), within f
 summation order.
 
 An undefined field is JSON `null`. `status` is one number per series: `4` an input equity is not
-finite, `7` monthly for a chart timezone other than UTC (bar is unaffected; every monthly field is
-null), `8` a derived return, sum, moment or ratio is not finite, `6` the period or time basis is
+finite, `7` monthly for a chart timezone whose rules are not known (bar is unaffected; every
+monthly field is null), `8` a derived return, sum, moment or ratio is not finite, `6` the period
+or time basis is
 unavailable, `1` fewer than four valid returns, `2` zero variance, `0` otherwise. **`status` is 0
 if and only if every other field of the series is finite**, so a fully finite series with skipped
 returns or a tiny variance has status 0 and a consumer decides what to do with it. A trial
 without a report (an engine error) has every requested metric null, status included. The chart
-timezone is the request's own `--chart-timezone`; nothing changes process timezone state.
+timezone is the request's own `--chart-timezone`; the statistics neither use nor change process
+timezone state. Its rules come from the machine's time-zone database, as the engine's do.
 
 When any series is requested the result carries one object:
 
@@ -712,7 +752,8 @@ deduplicated, cached or fanned out.
   `hpo_warm_start_rejected`). There is no resume for a candidate list in this release and no
   Python-side rewriting or merging of histories.
 - **Rows** are ordinary rows. Constraint violations and engine errors on admitted vectors are
-  terminal rows, not admission errors, and the run continues past them. Cancellation, deadline,
+  terminal rows, not admission errors, and the run continues past them unless `--fail-fast` is
+  given, which leaves the rest of the list unevaluated. Cancellation, deadline,
   trial timeout and output errors behave as for every sampler. A list that ends normally reports
   `stop_reason: "trial_budget_reached"` at N, even when it happens to cover a whole finite space.
 - **`candidate_list`** is a top-level object present only for this sampler:
@@ -916,11 +957,30 @@ Sequential execution:
 ```
 
 Every worker shares the immutable dataset and loaded plugin function table, but
-every trial creates and destroys its own strategy handle and report. A
-`processes` value is reserved in the schema for future cross-plugin portfolio
-execution; the current single-strategy CLI does not launch process workers.
-`timeout_seconds` and `fail_fast` are also reserved and currently rejected so
-they cannot appear to take effect without real cancellation semantics.
+every trial creates and destroys its own strategy handle and report. The runner starts
+no worker processes.
+
+### Time limit and stop at a failed trial
+
+```json
+{"workers": 8, "isolation": "threads", "timeout_seconds": 3600, "fail_fast": true}
+```
+
+Both fields are optional.
+
+`timeout_seconds` is the wall limit of the whole study: a positive number of seconds, counted
+from the start of the native run, so without the time that compiling the strategy takes. It is
+passed on as `--max-wall-seconds`. At the limit no further trial starts, and `stop_reason` is
+`deadline`. Trials that are running then may finish. One that still runs 30 seconds later is
+recorded as `trial_timeout`, and the study ends with exit 3 and the result of its finished
+trials. Without the field, or with `null`, there is no limit.
+
+`fail_fast: true` ends the study at its first failed trial. It is passed on as `--fail-fast`. A
+trial has failed when its status is `engine_error`, `objective_error`, `constraint_error`, or
+`trial_error`; a trial that breaks a constraint or is pruned has not. Trials that were already
+proposed are finished. `stop_reason` is `trial_failed` and the exit code 3, even when there is a
+best trial; see [Stopping at a failed trial](batching.md). The default is `false`: a failed trial
+is an ordinary row, and the study goes on.
 
 ### Logical batches and prefix pruning
 
@@ -1066,17 +1126,15 @@ rolling-schedule section of [batching](batching.md).
 
 The native executable accepts additional flags without extending StudySpec v1:
 
-- `--syminfo FILE`: optional positive finite `mincontract` (since 0.3.1), `mintick`
-  and `pointvalue`, optional integer `series_origin_ms` (for engines that have the
-  run option of that name), plus NUL-free string `timezone` and `session`, in flat JSON or
-  `{"syminfo": {...}}`. Apply after inputs/overrides, in
-  mincontract/series_origin_ms/mintick/pointvalue/timezone/session order. `mincontract` is the
-  instrument lot-size grid (TradingView `syminfo.mincontract`): a number reaches
-  the engine as the metadata keys `qty_step` (order quantities are floored to the
-  grid) and `mincontract`; `null` or absent means no grid. In the object that is
-  read, any other value (zero, negative, string, boolean, array, object, or a number
-  outside the double range such as `1e999`) is an initialization error (exit 1,
-  `syminfo.mincontract must be a positive finite number`); bare `NaN` and `Infinity`
+- `--syminfo FILE`: the chart symbol's facts, in flat JSON or `{"syminfo": {...}}`, applied
+  after inputs/overrides. The members and their order are those of the engine's own report;
+  [API](api.md) lists them with their forms. `qty_step` and `mincontract` are the
+  instrument's lot sizes: a number reaches the engine as the metadata key of its own name,
+  and the engine cuts order quantities to `qty_step`, or to `mincontract` (TradingView
+  `syminfo.mincontract`) when there is no `qty_step`; `null` or absent means no value. In the
+  object that is read, any other value (zero, negative, string, boolean, array, object, or a
+  number outside the double range such as `1e999`) is an initialization error (exit 1, for
+  example `syminfo.mincontract must be a positive finite number`); bare `NaN` and `Infinity`
   are not JSON and fail earlier (exit 1, `invalid JSON at byte N`, which does not name
   the key). `series_origin_ms` is the epoch milliseconds of the first bar of the
   TradingView reference series, enabling range-start EMA warm-up and starting
@@ -1087,18 +1145,18 @@ The native executable accepts additional flags without extending StudySpec v1:
   and unchanged runs; any other value fails initialization (exit 1, failure code
   `hpo_study_spec_invalid`, arguments `{"reason":"study"}`, message
   `syminfo.series_origin_ms must be a positive integer`). A plugin without
-  `strategy_set_syminfo_metadata` keeps working when neither metadata key is declared;
-  with `mincontract` or `series_origin_ms`, each trial fails with a `trial_error` naming
-  the key, and the run exits 2 because no trial is feasible.
-  Missing fields and empty strings keep engine defaults; other catalog keys are ignored.
+  the `strategy_set_syminfo_metadata` export keeps working while no member that needs it is
+  declared; with a lot size, `series_origin_ms` or `syminfo_metadata`, each trial fails with a
+  `trial_error` naming the key, and the run exits 2 because no trial is feasible.
+  Missing fields keep engine defaults; other catalog keys are ignored.
   Symbol and chart timezones are distinct.
 - `--session-calendar FILE`: an engine session calendar file
   (`pineforge-symbol-calendar/v1`), applied as `symbol_calendar_days`, then
   `symbol_calendar_open:I` and `symbol_calendar_close:I` for each day I, after
   `series_origin_ms` and before `mintick` (rules in [API](api.md)). It works with or
   without `--syminfo`, but not beside a `--syminfo` file that already holds
-  `symbol_calendar_` keys (exit 1, `hpo_cli_usage`). Without this flag such keys in a
-  `--syminfo` file are ignored like the other catalog keys.
+  `symbol_calendar_` keys (exit 1, `hpo_cli_usage`). Without this flag such keys are applied
+  when they stand in the file's `syminfo_metadata`, and ignored elsewhere.
 - `--progress-fd N`: inherited writable descriptor for one flushed terminal-trial
   JSON object per line. One writer prevents interleaving. Each object equals its
   final `trials[]` entry; drain pipes concurrently and do not assume completion
@@ -1120,6 +1178,8 @@ The native executable accepts additional flags without extending StudySpec v1:
   Behavior change: a study with a wall cap whose in-flight trials outlast the default grace
   of 30 seconds now exits 3 with those trials recorded as timeouts; users with long trials
   must pass a larger `--wall-grace-seconds`.
+- `--fail-fast`: end the study at its first failed trial, with `stop_reason: "trial_failed"` and
+  exit 3; see [Stopping at a failed trial](batching.md).
 - `--record-metric PATH`: repeatable extra report metric, validated before
   execution and recorded under the exact path spelling in every trial's `metrics`.
   Unavailable values are `null`; extra metrics do not affect scoring or feasibility.
@@ -1140,15 +1200,16 @@ All terminal trials expose `backtest.magnifier_sample_ticks_total` (zero when
 unavailable). The status set is `ok`, `constraint_violation`, `objective_error`,
 `constraint_error`, `engine_error`, `trial_error`, and `trial_timeout`. Stop reasons
 are `trial_budget_reached`, `search_space_exhausted`, `sampler_stopped`,
-`no_improvement`, `cancelled`, `deadline`, and `trial_timeout`; cooperative stops
-and a latched patience stop override the usual budget/coverage reason without
-fabricating pending records.
+`no_improvement`, `trial_failed`, `cancelled`, `deadline`, and `trial_timeout`; cooperative
+stops, a latched patience stop and a stop at a failed trial override the usual budget/coverage
+reason without fabricating pending records.
 When a progress pipe is full, the writer can observe cancellation or a deadline during
 the final drain with patience enabled or disabled, and the result reports that observed stop.
 
 Exit codes are 0 if a feasible best trial exists, 1 for initialization/I/O failure,
-2 if no feasible trial exists, and 3 on a trial timeout or study wall grace expiry
-even if an earlier trial was feasible. Cooperative stops can write an empty trial table and exit 2.
+2 if no feasible trial exists, and 3 on a trial timeout, on study wall grace expiry, on a
+failed trial with `--fail-fast`, or with trials that ended because memory or disk space ran out,
+even if another trial was feasible. Cooperative stops can write an empty trial table and exit 2.
 Final JSON is emitted to stdout and to native `--output FILE`, including stop
 paths. `trials_completed` includes timeout terminal records; coverage and best
 selection use only the terminal table. Timeout records cannot be feasible and
@@ -1202,15 +1263,16 @@ finalization or reading failures report `hpo_output_io_failed`; an incomplete sp
 instead of being published as a complete trial array. `best-k` and `none` continue to retain
 only the bounded best-k heap.
 
-The wall and per-trial timeout controls are not forwarded by the Python CLI.
-The Python `run` wrapper does forward `--no-improvement-trials` when nonzero.
-The public Python preparation
+The Python `run` wrapper takes the study's wall limit and `--fail-fast` from the study file's
+`execution`, and forwards `--no-improvement-trials` when nonzero. The wall grace and the per-trial
+timeout are native-only. The wrapper publishes the result of a study that ended with exit 3 like
+any other and returns 3. The public Python preparation
 API `prepare_run(study_path, engine_root, cache_dir)` returns native argv and
 artifact JSON without launching, so callers may append the controls and execute
 the native process directly. Optional `native`, `compiler`, and `eigen_include`
 keywords preserve CLI overrides; `syminfo` and `session_calendar` match the Python
-`run --syminfo` and `--session-calendar` options. `timeout_seconds` remains a rejected reserved
-StudySpec field; it is not an alias for either native wall cap.
+`run --syminfo` and `--session-calendar` options. An appended `--max-wall-seconds` replaces the
+one that comes from `timeout_seconds`.
 
 ## Coverage and result provenance
 
@@ -1226,6 +1288,7 @@ key, and search-space definition:
 | `search_space_cardinality` | Exact Cartesian cardinality for a finite space; absent/null when no finite value exists. |
 | `trials_requested` | Positive trial budget from StudySpec. |
 | `trials_completed` | Number of terminal trial records emitted. |
+| `trials_out_of_room`, `out_of_room_trial_ids` | How many of them ended because memory or disk space ran out, and the first 100 of their ids. Absent when there is none. |
 | `unique_candidates_attempted` | Distinct complete parameter vectors represented by terminal trials. |
 | `duplicate_proposals_skipped` | Internal duplicate proposals rejected before trial execution; they do not consume trial budget. |
 | `remaining_candidates` | Finite cardinality minus unique attempted vectors; absent/null for a non-finite space. |
@@ -1234,7 +1297,7 @@ key, and search-space definition:
 | `replay_contract` | `ordered_batches_v1` for the default `batches` schedule. `rolling_completion_v1` for `rolling`, whose result is NOT byte-replayable. |
 | `completion_order` | Present only when `execution.schedule` is `"rolling"`: the finished trial ids, each once, in the order they were fed back. See [Rolling schedule](#rolling-schedule). |
 | `completed_before` | Present only when `execution.schedule` is `"rolling"`: a STUDY-LEVEL array indexed by trial id; `completed_before[i]` is the number of `completion_order` entries the proposal for trial `i` had seen. No per-trial record carries either key. |
-| `early_stop` | Present only when `--no-improvement-trials` is enabled; see the [patience and drain fields](batching.md). |
+| `early_stop` | Present only with `--no-improvement-trials` or `--fail-fast`; see [the fields of both stops](batching.md). |
 | `sobol` | Present only for `sampler: "sobol"`; descriptor, identity and this part's index range, see [Sobol](#sobol). |
 | `candidate_list` | Present only for `sampler: "candidates"`; list identity and terminal-position coverage, see [Candidate list](#candidate-list). |
 | `full_parameter_coverage` | Every vector in the declared finite domain has a terminal trial record. |
@@ -1263,6 +1326,8 @@ objective expression, direction and constraints. Changing the trial budget, seed
 workers, batch size, HPO version or engine/codegen pins does not change its space hash.
 This identity does **not** certify unchanged market data, fixed inputs or strategy
 behavior: the caller is responsible for keeping observations semantically comparable.
+Engine 2.0.0 gives some strategies other trades than 1.16.0, so start a new study after
+that upgrade instead of continuing an old one.
 
 The input is auto-detected as binary v2 blocks (0.6.0), terminal-trial JSONL,
 a standalone trial array, or a complete result object. Result objects combine
@@ -1625,7 +1690,7 @@ binary plus independently encoded new-trial chunks for subsequent continuation.
 
 - portfolio mode and multiple strategies/datasets;
 - account-equity aggregation and allocation optimization;
-- registered custom-objective lookup from JSON;
+- custom C++ objectives in study files;
 - persistence, resume, and worker recovery;
 - continuation or resume of a `candidates` list (its results can seed TPE history only);
 - conditional/hierarchical spaces;

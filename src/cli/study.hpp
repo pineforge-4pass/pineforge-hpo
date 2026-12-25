@@ -106,6 +106,9 @@ struct Options {
     std::filesystem::path symbol_feeds_path;
     std::filesystem::path symbol_feeds_spec;
     std::shared_ptr<const SymbolFeeds> symbol_feeds;
+    // The chart symbol's own finer bars; the record below names them beside the symbol feeds.
+    std::filesystem::path aux_security_path;
+    detail::AuxSecurityFeed aux_security_feed;
     std::optional<detail::Json> symbol_feeds_record;
     // Supplied only by internal callers; no public parser constructs a selector.
     std::shared_ptr<const ContextSelector> context_selector = nullptr;
@@ -123,6 +126,7 @@ struct Options {
     std::string input_timeframe;
     std::string script_timeframe;
     std::string chart_timezone;
+    std::optional<std::int64_t> trade_start_ms;
     std::uint64_t seed = 0;
     std::uint64_t max_trials = 0;
     // Presence of --max-trials, kept apart from the zero that means "not given" elsewhere.
@@ -144,7 +148,11 @@ struct Options {
     std::shared_ptr<ProofCurveWriter> proof_curve_writer;
 #endif
     std::uint64_t no_improvement_trials = 0;
+    bool fail_fast = false;
     unsigned workers = 1;
+    // PINEFORGE_MEMORY_LIMIT_BYTES, for the stores of each run. Without it the runs share what
+    // is free when not all of them can have the engine's usual sizes.
+    std::optional<std::uint64_t> memory_limit;
     bool seccomp = false;
     int progress_fd = -1;
     double max_wall_seconds = 0.0;
@@ -164,7 +172,7 @@ struct Options {
     std::string pruner_name = "none";
     std::vector<double> pruner_rungs{0.25, 0.5};
     unsigned pruner_eta = 2;
-    bool bar_magnifier = false;
+    std::optional<bool> bar_magnifier;
     int magnifier_samples = 4;
     pf_magnifier_distribution_t magnifier_distribution = PF_MAGNIFIER_ENDPOINTS;
     Direction direction = Direction::kMaximize;
@@ -229,6 +237,8 @@ struct StudyResult {
     std::optional<Candidate> best_candidate;
     std::optional<double> best_value;
     std::uint64_t trials_completed = 0;
+    // Those of them that ended because memory or disk space ran out.
+    std::uint64_t trials_out_of_room = 0;
     std::exception_ptr progress_failure;
     int exit_code = 2;
 };

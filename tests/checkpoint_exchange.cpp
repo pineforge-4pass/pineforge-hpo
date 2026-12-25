@@ -35,7 +35,7 @@ int main(int argc, char** argv) {
             if (!input)
                 throw std::runtime_error("checkpoint read failed");
             const std::string state(std::istreambuf_iterator<char>(input), {});
-            const bool restored = sampler.warm_start(warm, 5, state);
+            const bool restored = sampler.warm_start(warm, state);
             if (!sampler.ask())
                 throw std::runtime_error("restored/rebuilt sampler produced no proposal");
             std::cout << (restored ? "restored_sampler_state" : "rebuilt_history") << '\n';

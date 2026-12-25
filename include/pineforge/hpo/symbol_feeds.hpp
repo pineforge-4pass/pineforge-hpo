@@ -11,9 +11,13 @@ namespace pineforge::hpo {
 
 /// One catalog fact installed through strategy_set_symbol_facts.
 struct SymbolFact {
-    /// Engine fact name: canonical, type, timezone, session, currency, or mintick.
+    /// Engine fact name: canonical, type, timezone, country, session, currency, regular_hours,
+    /// extended_hours, pro_name, mintick, pointvalue, session_corrections or session_holidays,
+    /// or any other name of the symbol's record that a script reads. session_corrections and
+    /// session_holidays name one day each and may repeat.
     std::string field;
-    /// Textual facts or the positive finite mintick value.
+    /// A text, or a number. A session correction is written `YYYYMMDD=hours`, a holiday
+    /// `YYYYMMDD`; mintick and pointvalue are positive finite numbers.
     std::variant<std::string, double> value;
 };
 
@@ -29,11 +33,13 @@ struct SymbolFeed {
     std::string source_values_sha256;
 };
 
-/// Fixed other-symbol data installed into every fresh trial strategy.
+/// Fixed request data installed into every fresh trial strategy.
 struct SymbolData {
-    /// Exact request.security symbol string, including exchange prefix and suffix.
+    /// Exact request.security symbol string, including exchange prefix and suffix. Empty means
+    /// the chart's own symbol: its feeds are the exchange's own bars of other timeframes, which
+    /// answer the script's requests for the chart's symbol in place of aggregated chart bars.
     std::string symbol;
-    /// Catalog facts, installed before any of this symbol's feeds.
+    /// Catalog facts, installed before any of this symbol's feeds; the chart's own symbol has none.
     std::vector<SymbolFact> facts;
     /// One independently supplied feed per requested timeframe; no aggregation.
     std::vector<SymbolFeed> feeds;

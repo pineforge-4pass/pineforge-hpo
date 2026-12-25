@@ -33,6 +33,7 @@ def require(condition, message):
 
 def main():
     from pineforge_hpo import ArtifactBuilder
+    from pineforge_hpo.artifact import _plugin_abi_version
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--native", type=Path, required=True)
@@ -55,9 +56,10 @@ def main():
     builder = ArtifactBuilder(engine_root=args.engine_root, cache_dir=output / "cache")
     valid = builder.build(SOURCE)
     silent = builder.build(SOURCE + "if bar_index >= 3\n    runtime.error()\n")
-    engine_codes = hasattr(
-        ctypes.CDLL(str(valid.plugin_path)), "strategy_get_last_error_code"
-    )
+    library = ctypes.CDLL(str(valid.plugin_path))
+    abi = _plugin_abi_version(library)
+    require(abi is not None, "compiled plugin lacks pf_abi_version")
+    engine_codes = hasattr(library, "strategy_get_last_error_code")
     require(
         engine_codes == (args.engine_codes == "present"),
         "compiled plugin failure getters differ from the selected engine",

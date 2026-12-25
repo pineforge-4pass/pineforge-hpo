@@ -147,10 +147,12 @@ The flags used are part of the cache identity.
 
 The engine static library is linked with GNU whole-archive on Linux or
 `force_load` on macOS. By default (`plugin_load="build"`), before publication the
-builder loads the plugin, requires `pf_abi_version`, `strategy_create`, `strategy_free`,
-`strategy_set_input`, `strategy_set_override`, `strategy_get_last_error`,
-`run_backtest_full`, and `report_free`, then checks that `pf_abi_version()`
-matches the selected engine ABI.
+builder loads the plugin and checks `pf_abi_version()` against the selected engine
+ABI before looking up strategy entries. For engine 2.0.0 the eight required exports
+recorded in `required_symbols` are `pf_abi_version`, `strategy_create`,
+`strategy_free`, `strategy_set_input`, `strategy_set_override`,
+`strategy_get_last_error`, `run_backtest_full`, and `report_free`.
+The version probes `pf_version_get` and `pf_version_string` are optional.
 
 For callers that separate compilation from execution, construct
 `ArtifactBuilder(..., plugin_load="deferred")` or pass the same option to
@@ -351,7 +353,9 @@ domain if normalized double precision cannot keep every bin distinct.
 
 ### Strategy plugin and trial executor
 
-One `StrategyPlugin` loads the dynamic library and resolves its function table.
+One `StrategyPlugin` loads the dynamic library, checks `pf_abi_version()` against
+the engine header's `PF_ABI_VERSION`, then resolves required and optional entries
+by their public C names.
 One immutable `Dataset` loads the OHLCV CSV or maps a binary `.bin` chart.
 Each trial independently performs:
 
@@ -450,7 +454,8 @@ policy layer also persists `candidate_policy`,
 `search_space_cardinality`, `trials_requested`, `trials_completed`,
 `unique_candidates_attempted`, `duplicate_proposals_skipped`,
 `remaining_candidates`, `search_space_exhausted`, `stop_reason`,
-`full_parameter_coverage`, and `exhaustive_equivalent`.
+`full_parameter_coverage`, and `exhaustive_equivalent`. When trials ended because memory
+or disk space ran out, it adds `trials_out_of_room` and `out_of_room_trial_ids`.
 
 `full_parameter_coverage` is a parameter-set statement and may remain true when
 a terminal trial failed. `exhaustive_equivalent` additionally requires every
@@ -496,7 +501,7 @@ The following are not implemented:
 - portfolio accounting and allocation search;
 - strategy/market assignment;
 - process-worker orchestration across separate plugins;
-- registered-objective lookup from StudySpec;
+- custom C++ objectives in a StudySpec;
 - portfolio CLI output.
 
 Completed independent reports also cannot reconstruct a true shared account.
@@ -543,7 +548,7 @@ objective, and constraint inputs.
 - walk-forward and multi-dataset executable studies (a post hoc analysis of finished per-window
   studies exists outside the runner: v1 analyses finished studies; native in-loop walk-forward comes
   later);
-- StudySpec timeout/fail-fast settings and process-worker recovery.
+- process-worker recovery.
 
 ## Licensing boundary
 

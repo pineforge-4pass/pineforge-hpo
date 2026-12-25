@@ -34,15 +34,15 @@ metrics, and objectives.
 
 ## Optional engine extensions
 
-`strategy_get_last_error_code`, `strategy_get_last_error_args`, and
-`strategy_last_run_status` are optional dynamic symbols. Missing extensions do not
-prevent loading an older plugin. Exact `pf_abi_version` matching is still required;
-this extension does not relax the ABI check.
+The adapter checks the public `pf_abi_version` probe first. For ABI 10 the optional
+dynamic symbols are `strategy_get_last_error_code`,
+`strategy_get_last_error_args`, and `strategy_last_run_status`.
+Missing extensions do not prevent loading a plugin with a matching ABI.
 
-The adapter prefers `strategy_create_checked`, `strategy_set_input_checked`, and
-`strategy_set_override_checked` when each symbol is available. An absent symbol
-uses its legacy counterpart. Checked failures throw rather than silently dropping
-an unknown title, override key, invalid enum, or unparseable value. Setter refusals
+The adapter prefers `strategy_create_checked`, `strategy_set_input_checked`,
+and `strategy_set_override_checked` when each symbol is available. An absent
+checked entry uses its unchecked counterpart. Checked failures throw rather than
+silently dropping an unknown title, override key, invalid enum, or unparseable value. Setter refusals
 carry engine-owned `setting_rejected` metadata, using the engine's closed
 `entrypoint` and `reason` vocabularies. When the engine supplies a more specific
 code/argument object, HPO forwards it unchanged apart from argument normalization.
@@ -93,7 +93,11 @@ Total result size has separate costs.
 
 Trial failures still appear in ordinary study results. Exit 2 still denotes no
 feasible best trial; ordinary watchdog timeout results still use exit 3 and include
-the timeout terminal record. A progress-I/O failure still publishes completed trials
+the timeout terminal record. A study with `--fail-fast` that a failed trial ended also uses
+exit 3; the failed trial's own row says why. So does a study with trials that ended because memory
+or disk space ran out (`out_of_memory`, `scratch_io_failed`, `report_sink_failed`,
+`run_resource_quota_exceeded`), after a second run alone; `trials_out_of_room` counts them.
+A progress-I/O failure still publishes completed trials
 to stdout and `--output` when writable, adding a top-level `failure` object with
 `origin`, `code`, `args`, and `exit_code` to the ordinary result document. It exits 1;
 the watchdog preserves the timeout terminal record and exits 3. The result's `ok`
@@ -181,7 +185,7 @@ is `window_plan_load`.
 | `window_plan_missing_pf_selected_plan_version` | The loaded library lacks the `pf_selected_plan_version` export. |
 | `window_plan_missing_pf_plan_selected_primary_v1` | The loaded library lacks the `pf_plan_selected_primary_v1` export. |
 | `window_plan_version` | The helper does not report bridge version 1. |
-| `window_plan_self_test` | The load-time golden self-test (`selected-plan-utc-six-hours/v1`) failed. |
+| `window_plan_self_test` | The load-time golden self-test (`selected-plan-utc-six-hours/v3`) failed. |
 
 The selected-window plugin binding (`StrategyPlugin::require_selected_window` and
 `SelectedEvaluation`, see `docs/native-walkforward.md`) adds these reasons; the setter
@@ -215,7 +219,7 @@ an empty engine option.
 
 | Status | Planner refusal |
 | --- | --- |
-| `boundary_unaligned` | T, E or F is not a nominal script open; boundaries are never snapped. |
+| `boundary_unaligned` | E or F is not a nominal script open; neither is ever snapped. A start T inside a script bar is not refused since `2.0.0`: that bar is the last pre-roll bar, and the window's script bars start with the next one. |
 | `calendar_unsupported` | The clock, session, native calendar or timeframe pairing cannot serve the request. |
 | `feed_range_invalid` | A supplied row is below F or at/after E; the bounded DatasetView route excludes these rows before calling the planner. |
 | `internal_error` | The engine planner reports an internal exception or disagreement. |
@@ -311,13 +315,14 @@ when reviewing compiler custody or wrapper admission.
 (stage `plugin_validation`, also `HpoError` and `RuntimeError`). A refusal that the
 builder or its default validator raises itself has the non-retryable code
 `hpo_plugin_invalid` and one closed string argument, `reason`. The reason is taken from
-the step that actually failed, never from diagnostic text. The default validator runs
-three steps in order, load, then symbols, then ABI, and reports the first that fails:
+the step that actually failed, never from diagnostic text. The default validator loads
+the library, checks `pf_abi_version()` and only then looks up the strategy entries.
+An ABI mismatch takes precedence over missing strategy entries.
 
 | Reason | Where the Python code reports it |
 | --- | --- |
 | `load` | `ctypes.CDLL` raised `OSError` for the plugin file. That `OSError` is the exception's cause and the diagnostic keeps its text. |
-| `symbols` | The loaded library lacks one or more of the eight required exports; the diagnostic lists the missing names in required order. |
+| `symbols` | The library lacks `pf_abi_version` or, after a matching probe, one or more required entries. The diagnostic lists missing public exports in required order. |
 | `abi` | The default validator read `pf_abi_version()` from the loaded library and it differs from the engine ABI; the diagnostic carries both numbers. |
 | `validation` | Any other `plugin_validation` refusal, for example an untyped exception raised by a supplied validator, a result of a supplied validator that `dict()` rejects or whose `abi_version` does not confirm the expected engine ABI, a validated plugin that differs from its cache metadata or lacks required-symbol confirmation on revalidation, or enrichment of an artifact whose validation is still pending. |
 
@@ -340,13 +345,11 @@ observed. A result that `dict()` rejects (the conversion error is the cause), or
 `validation`: the builder does not infer an `abi` mismatch from missing or differing
 data, and only the default validator's own ABI step reports `abi`.
 
-Required-symbol confirmation is not part of that result check; it belongs to the cache
-metadata check that follows. When a pending artifact is revalidated
-(`validate_built_plugin`, or a cache hit under `plugin_load="build"`), a result that
-confirms the ABI but does not list all eight required exports is refused as
-`validation`. A fresh `plugin_load="build"` compile publishes the artifact first and
-fails the existing publication check instead, at stage `cache` with
-`hpo_output_io_failed`, which has no plugin `reason`.
+For ABI 10 and later, a supplied validator must also list the required public exports.
+An incomplete list fails as `validation` before publication. Cache reads check both
+the recorded engine ABI and the public symbol list. For earlier ABIs the symbol check
+runs only on the cache metadata: missing names fail as `validation` on revalidation and at stage
+`cache` with `hpo_output_io_failed` on a fresh build.
 
 ## Catalog and release diff
 

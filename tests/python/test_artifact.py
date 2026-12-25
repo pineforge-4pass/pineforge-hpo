@@ -2251,7 +2251,7 @@ class WindowPlanArtifactTests(unittest.TestCase):
             "engine_static_library_sha256": hashlib.sha256(b"fake archive").hexdigest(),
             "platform_system": "Linux",
             "platform_machine": "x86_64",
-            "self_test_id": "selected-plan-utc-six-hours/v1",
+            "self_test_id": "selected-plan-utc-six-hours/v3",
         }
 
     def documents(self, artifact) -> tuple[dict, dict]:

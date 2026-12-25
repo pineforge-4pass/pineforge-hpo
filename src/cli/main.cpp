@@ -15,18 +15,23 @@
 #include "batch_executor.hpp"
 #include "candidate_list.hpp"
 #include "continuation.hpp"
+#include "early_stop.hpp"
 #include "failure_json.hpp"
 #include "json.hpp"
-#include "no_improvement.hpp"
+#include "run_memory.hpp"
 #include "runner_seccomp.hpp"
 #include "sobol_continuation.hpp"
 #include "symbol_feeds.hpp"
 #include "trial_spool.hpp"
+#include "trial_turns.hpp"
 #include "study.hpp"
+
+#include <pineforge/hpo/jailed_profile.hpp>
 
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <climits>
 #include <cmath>
@@ -60,6 +65,9 @@
 #include <cstring>
 #endif
 
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <poll.h>
@@ -183,6 +191,8 @@ struct TrialRecord {
     std::string status = "pending";
     std::string error;
     pfh::detail::FailureDetails failure;
+    // The trial ended because memory or disk space ran out.
+    bool out_of_room = false;
     bool feasible = false;
     std::optional<double> objective;
     std::vector<std::optional<double>> constraint_values;
@@ -350,7 +360,8 @@ void print_help() {
               << "  --categorical-real-choice NAME VALUE     real choice\n"
               << "  --categorical-bool-choice NAME VALUE     boolean choice\n"
               << "  --fixed-input NAME VALUE\n"
-              << "  --symbol-feeds FILE        fixed other-symbol feed index (loaded once)\n"
+              << "  --symbol-feeds FILE        fixed bars of other symbols and the chart's own bars\n"
+              << "                              of higher timeframes: feed index (loaded once)\n"
               << "  --strategy-override NAME VALUE\n\n"
               << "Study options:\n"
               << "  --sampler grid|random|tpe|dlib_global|candidates|sobol  default: grid\n"
@@ -362,6 +373,7 @@ void print_help() {
               << "  --candidate-policy sampler_default|without_replacement|exhaustive\n"
               << "  --max-trials N              0: grid exhaustive; adaptive deadline only\n"
               << "  --no-improvement-trials N   ordered patience; 0 disables (default)\n"
+              << "  --fail-fast                 end the study at its first failed trial; exits 3\n"
               << "  --seed N                    sampler seed; dlib max 2147483647\n"
               << "  --workers N                 execution threads\n"
               << "  --seccomp                   Linux process/exec denylist before plugin load;\n"
@@ -418,7 +430,12 @@ void print_help() {
               << "  --syminfo FILE              flat or wrapped instrument JSON\n"
               << "  --session-calendar FILE     engine session calendar JSON\n"
               << "  --input-tf TF --script-tf TF --chart-timezone TZ\n"
-              << "  --bar-magnifier true|false --magnifier-samples N\n"
+              << "  --trade-start-ms MS         orders only on bars from this Unix time on\n"
+              << "  --aux-security-feed FILE    the chart symbol's finer CSV bars for"
+                 " request.security\n"
+              << "  --aux-security-input-tf TF  timeframe of these bars; both or neither\n"
+              << "  --bar-magnifier true|false  default: use_bar_magnifier of the script\n"
+              << "  --magnifier-samples N\n"
               << "  --magnifier-distribution "
                  "uniform|cosine|triangle|endpoints|front_loaded|back_loaded\n\n"
               << "Output options:\n"
@@ -430,11 +447,14 @@ void print_help() {
               << "Study wall cap: stop_reason deadline. "
                  "Trial cap: status/stop_reason trial_timeout.\n"
               << "Wall grace expiry records every unfinished trial as trial_timeout.\n"
+              << "PINEFORGE_MEMORY_LIMIT_BYTES limits what the stores of each run hold in memory;\n"
+              << "without it the runs share what is free when they could need more.\n"
               << "Stop reasons: trial_budget_reached, search_space_exhausted, sampler_stopped,\n"
-              << "              no_improvement, cancelled, deadline, trial_timeout.\n"
+              << "              no_improvement, trial_failed, cancelled, deadline, trial_timeout.\n"
               << "Exit codes: 0 best feasible trial; 1 initialization/I/O error;\n"
               << "            2 no feasible trial; 3 trial timeout or wall grace expiry\n"
-              << "            (no worker join);\n"
+              << "            (no worker join), a failed trial with --fail-fast, or trials that\n"
+              << "            ended because memory or disk space ran out;\n"
               << "            4 warm-start incompatible; 5 space exhausted.\n";
 }
 
@@ -540,6 +560,8 @@ Options parse_options(int argc, char** argv) {
             if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos)
                 usage_error(option + " requires an unsigned 64-bit integer");
             out.no_improvement_trials = parse_u64(value, option);
+        } else if (option == "--fail-fast") {
+            out.fail_fast = true;
         } else if (option == "--trials-out") {
             out.trials_out = require_value(argc, argv, i, option);
             if (out.trials_out != "all" && out.trials_out != "best-k" && out.trials_out != "none")
@@ -670,6 +692,12 @@ Options parse_options(int argc, char** argv) {
             out.script_timeframe = require_value(argc, argv, i, option);
         } else if (option == "--chart-timezone") {
             out.chart_timezone = require_value(argc, argv, i, option);
+        } else if (option == "--trade-start-ms") {
+            out.trade_start_ms = parse_i64(require_value(argc, argv, i, option), option);
+        } else if (option == "--aux-security-feed") {
+            out.aux_security_path = require_value(argc, argv, i, option);
+        } else if (option == "--aux-security-input-tf") {
+            out.aux_security_feed.input_tf = require_value(argc, argv, i, option);
         } else if (option == "--bar-magnifier") {
             out.bar_magnifier = parse_bool(require_value(argc, argv, i, option), option);
         } else if (option == "--magnifier-samples") {
@@ -769,6 +797,8 @@ Options parse_options(int argc, char** argv) {
         usage_error("one of --ohlcv or --ohlcv-bin is required");
     if (verify_bin_given && !ohlcv_bin_given)
         usage_error("--verify-bin requires --ohlcv-bin");
+    if (out.aux_security_path.empty() != out.aux_security_feed.input_tf.empty())
+        usage_error("--aux-security-feed and --aux-security-input-tf must be set together");
     if (out.objective.empty())
         usage_error("--objective is required");
     pfh::detail::require_candidate_list_settings(
@@ -817,6 +847,9 @@ Options parse_options(int argc, char** argv) {
         out.dimensions.emplace_back(
             pfh::CategoricalDimension(name, out.categorical_choices.at(name)));
     }
+    constexpr auto limit_name = "PINEFORGE_MEMORY_LIMIT_BYTES";
+    if (const char* limit = std::getenv(limit_name); limit && *limit)
+        out.memory_limit = parse_u64(limit, limit_name);
     return out;
 }
 
@@ -945,20 +978,62 @@ std::shared_ptr<const pfh::PriceTickTable> parse_variable_tick_size(const pfh::d
     return std::make_shared<const pfh::PriceTickTable>(std::move(thresholds), std::move(ticks));
 }
 
-// The integer a JSON number spells without a fraction or an exponent, below 2^53 in magnitude:
-// the numbers a JSON reader takes as integers. nullopt for any other value.
-std::optional<std::int64_t> plain_json_integer(const pfh::detail::Json& value) {
-    if (value.kind != pfh::detail::Json::Kind::Number ||
-        value.value.find_first_of(".eE") != std::string::npos)
-        return std::nullopt;
-    // The parser admits only -?(0|[1-9][0-9]*) here, and 2^53 has sixteen digits.
-    const std::size_t sign = value.value.front() == '-' ? 1 : 0;
-    if (value.value.size() - sign > 16)
-        return std::nullopt;
-    const auto parsed = std::stoll(value.value);
-    if (parsed <= -9007199254740992LL || parsed >= 9007199254740992LL)
-        return std::nullopt;
-    return parsed;
+// `syminfo.currency_rates`, as the engine's own report reads it: a list of
+// {"from": "EUR", "to": "JPY", "times": [unix ms, ...], "rates": [number, ...]} with one rate for
+// each time. Absent and null give nothing.
+std::vector<pfh::CurrencyRateSeries> parse_currency_rates(const pfh::detail::Json* raw) {
+    using Kind = pfh::detail::Json::Kind;
+    std::vector<pfh::CurrencyRateSeries> result;
+    if (!raw || raw->kind == Kind::Null)
+        return result;
+    const auto invalid = [] {
+        return pfh::TypedHpoError<std::invalid_argument>(
+            "hpo_study_spec_invalid", {{"reason", "study"}},
+            "syminfo.currency_rates must be a list of pairs, each {\"from\": \"EUR\", \"to\": "
+            "\"JPY\", \"times\": [unix ms, ...], \"rates\": [number, ...]} with one rate for each "
+            "time");
+    };
+    const auto code = [&](const pfh::detail::Json& pair, const char* side) {
+        const auto* value = pair.find(side);
+        if (!value || value->kind != Kind::String || value->value.find('\0') != std::string::npos)
+            throw invalid();
+        return value->value;
+    };
+    const auto list = [&](const pfh::detail::Json& pair, const char* name) -> const auto& {
+        const auto* value = pair.find(name);
+        if (!value || value->kind != Kind::Array)
+            throw invalid();
+        return value->items;
+    };
+    if (raw->kind != Kind::Array)
+        throw invalid();
+    for (const auto& row : raw->items) {
+        if (row.kind != Kind::Object)
+            throw invalid();
+        pfh::CurrencyRateSeries pair{code(row, "from"), code(row, "to"), {}, {}};
+        const auto& times = list(row, "times");
+        const auto& rates = list(row, "rates");
+        if (times.size() != rates.size())
+            throw invalid();
+        for (const auto& time : times) {
+            std::int64_t ms = 0;
+            const char* end = time.value.data() + time.value.size();
+            const auto [stop, error] = std::from_chars(time.value.data(), end, ms);
+            // A fraction or an exponent stops the reading before the end.
+            if (time.kind != Kind::Number || error != std::errc{} || stop != end)
+                throw invalid();
+            pair.times.push_back(ms);
+        }
+        for (const auto& rate : rates) {
+            try {
+                pair.rates.push_back(rate.real());
+            } catch (const std::exception&) {
+                throw invalid();
+            }
+        }
+        result.push_back(std::move(pair));
+    }
+    return result;
 }
 
 // The engine's session calendar file (schema `pineforge-symbol-calendar/v1`): a non-empty
@@ -1004,8 +1079,8 @@ std::vector<std::pair<std::int64_t, std::int64_t>> read_session_calendar(
         std::optional<std::int64_t> open;
         std::optional<std::int64_t> close;
         if (day.kind == Kind::Array && day.items.size() == 2) {
-            open = plain_json_integer(day.items[0]);
-            close = plain_json_integer(day.items[1]);
+            open = pfh::detail::plain_json_integer(day.items[0]);
+            close = pfh::detail::plain_json_integer(day.items[1]);
         }
         if (!open || !close)
             throw invalid(at + " must hold two integers below 2^53");
@@ -1038,16 +1113,22 @@ pfh::SymbolInfo read_symbol_info(const std::filesystem::path& file, bool calenda
     const auto document = pfh::detail::JsonParser(content).run(&member_order);
     const auto* wrapped = document.find("syminfo");
     const auto& symbol = wrapped ? *wrapped : document;
-    // The engine's `symbol_calendar_` members are not read from this file: without
-    // --session-calendar they are ignored, and beside it they would be a second calendar.
+    using Kind = pfh::detail::Json::Kind;
+    const auto* numbers = symbol.find("syminfo_metadata");
+    // Beside --session-calendar the engine's `symbol_calendar_` members would be a second
+    // calendar. Without it they are applied like the other numbers.
     if (calendar_named) {
         const std::string family = "symbol_calendar_";
-        for (const auto& member : symbol.members)
-            if (member.first.compare(0, family.size(), family) == 0)
-                throw pfh::TypedHpoError<std::invalid_argument>(
-                    "hpo_cli_usage", {},
-                    "--session-calendar cannot be combined with --syminfo " + file.string() +
-                        ", which already holds symbol_calendar_ keys");
+        for (const auto* object : {&symbol, numbers}) {
+            if (!object)
+                continue;
+            for (const auto& member : object->members)
+                if (member.first.compare(0, family.size(), family) == 0)
+                    throw pfh::TypedHpoError<std::invalid_argument>(
+                        "hpo_cli_usage", {},
+                        "--session-calendar cannot be combined with --syminfo " + file.string() +
+                            ", which already holds symbol_calendar_ keys");
+        }
     }
     pfh::SymbolInfo info;
     const auto number = [&](const char* name) -> std::optional<double> {
@@ -1061,27 +1142,24 @@ pfh::SymbolInfo read_symbol_info(const std::filesystem::path& file, bool calenda
                 std::string("syminfo.") + name + " must be positive");
         return parsed;
     };
-    // The catalog carries `"mincontract": null` when the lot size is unknown: absent, no grid.
+    const auto bad_fact = [](const std::string& why) {
+        return pfh::TypedHpoError<std::invalid_argument>(
+            "hpo_study_spec_invalid", {{"reason", "study"}}, "syminfo." + why);
+    };
+    // The catalog carries `"mincontract": null` when the lot size is unknown: absent, no value.
     // Anything else in the object that is read must be a positive finite JSON number, or the
     // parse fails.
-    const auto lot_grid = [&]() -> std::optional<double> {
-        const auto* value = symbol.find("mincontract");
-        if (!value || value->kind == pfh::detail::Json::Kind::Null)
+    const auto lot_size = [&](const std::string& name) -> std::optional<double> {
+        const auto* value = symbol.find(name);
+        if (!value || value->kind == Kind::Null)
             return std::nullopt;
-        const char* const message = "syminfo.mincontract must be a positive finite number";
-        if (value->kind != pfh::detail::Json::Kind::Number)
-            throw pfh::TypedHpoError<std::invalid_argument>("hpo_study_spec_invalid",
-                                                            {{"reason", "study"}}, message);
         double parsed = 0.0;
         try {
             parsed = value->real();
         } catch (const std::exception&) {
-            throw pfh::TypedHpoError<std::invalid_argument>("hpo_study_spec_invalid",
-                                                            {{"reason", "study"}}, message);
         }
         if (!(parsed > 0.0))
-            throw pfh::TypedHpoError<std::invalid_argument>("hpo_study_spec_invalid",
-                                                            {{"reason", "study"}}, message);
+            throw bad_fact(name + " must be a positive finite number");
         return parsed;
     };
     const auto series_origin = [&]() -> std::optional<std::int64_t> {
@@ -1130,7 +1208,7 @@ pfh::SymbolInfo read_symbol_info(const std::filesystem::path& file, bool calenda
     };
     const auto text = [&](const char* name) -> std::string {
         const auto* value = symbol.find(name);
-        if (!value)
+        if (!value || value->kind == Kind::Null)
             return {};
         auto parsed = value->text();
         if (parsed.find('\0') != std::string::npos)
@@ -1141,12 +1219,69 @@ pfh::SymbolInfo read_symbol_info(const std::filesystem::path& file, bool calenda
     };
     info.mintick = number("mintick");
     info.pointvalue = number("pointvalue");
-    info.mincontract = lot_grid();
+    info.qty_step = lot_size("qty_step");
+    info.mincontract = lot_size("mincontract");
     info.series_origin_ms = series_origin();
     info.timezone = text("timezone");
     info.session = text("session");
     info.variable_tick_size = parse_variable_tick_size(symbol.find("variable_tick_size"));
-    pfh::detail::report_syminfo_overrides(symbol.find("_pineforge_runner_syminfo"), member_order);
+    info.currency_rates = parse_currency_rates(symbol.find("currency_rates"));
+    // The members below, and their order, are the ones that the engine's own report reads: a trial
+    // and the report of its settings trade the same market.
+    info.other_fields = pfh::detail::other_fields(
+        symbol, member_order,
+        {"qty_step", "mincontract", "series_origin_ms", "variable_tick_size", "country",
+         "session_kind", "regular_hours", "extended_hours", "tickerid", "pro_name", "mintick",
+         "pointvalue", "timezone", "session"});
+    const auto add_string = [&](const std::string& name, const std::string& value) {
+        if ((name + value).find('\0') != std::string::npos)
+            throw bad_fact(name + " contains NUL");
+        info.strings.emplace_back(name, value);
+    };
+    for (const std::string name : {"country", "session_kind", "regular_hours", "extended_hours",
+                                   "tickerid", "pro_name"}) {
+        const auto* value = symbol.find(name);
+        if (!value || value->kind == Kind::Null ||
+            (name != "session_kind" && !pfh::detail::syminfo_value_given(value)))
+            continue;
+        if (value->kind != Kind::String)
+            throw bad_fact(name + " must be text");
+        if (name == "session_kind" && value->value != "regular" && value->value != "extended")
+            throw bad_fact("session_kind must be regular or extended");
+        add_string(name, value->value);
+    }
+    const auto* runner = symbol.find("_pineforge_runner_syminfo");
+    if (runner && runner->kind == Kind::Object) {
+        const auto add_member = [&](const std::string& name, const pfh::detail::Json& value) {
+            if (value.kind == Kind::Array || value.kind == Kind::Object)
+                throw bad_fact("_pineforge_runner_syminfo: " + name + " must be text");
+            if (value.kind == Kind::Bool)
+                add_string(name, value.value == "true" ? "True" : "False");
+            else if (!value.value.empty())
+                add_string(name, value.value);
+        };
+        if (const auto* type = runner->find("type"); pfh::detail::syminfo_value_given(type))
+            add_member("type", *type);
+        if (const auto* strings = runner->find("strings"); strings && strings->kind == Kind::Object)
+            for (const auto* member : member_order)
+                if (strings->find(member->first) == &member->second)
+                    add_member(member->first, member->second);
+    }
+    // qty_step and mincontract are read above. A value that is no number is left out.
+    if (numbers && numbers->kind == Kind::Object)
+        for (const auto* member : member_order) {
+            const auto& [key, value] = *member;
+            if (numbers->find(key) != &value || key == "qty_step" || key == "mincontract")
+                continue;
+            if (key.find('\0') != std::string::npos)
+                throw bad_fact("syminfo_metadata: a key contains NUL");
+            if (const auto parsed = pfh::detail::syminfo_number(value))
+                info.metadata.emplace_back(key, *parsed);
+        }
+    auto dates = pfh::detail::read_session_dates(
+        symbol, [&](const std::string& why) { throw bad_fact(why); });
+    info.session_corrections = std::move(dates.corrections);
+    info.session_holidays = std::move(dates.holidays);
     return info;
 }
 
@@ -1198,6 +1333,11 @@ void reset_pruning_report(TrialRecord& record) {
 
 bool completed_trial(const TrialRecord& trial) {
     return trial.status == "ok" || trial.status == "constraint_violation";
+}
+
+// The strategy, the objective or a constraint of this trial ended in an error.
+bool failed_trial(const TrialRecord& trial) {
+    return !completed_trial(trial) && trial.status != "pruned";
 }
 
 void validate_trial_return_blocks(const TrialRecord& trial,
@@ -1360,6 +1500,11 @@ public:
                                                    record.status == "constraint_violation");
         ++completed;
         ++counts[record.status];
+        if (record.out_of_room) {
+            ++out_of_room;
+            if (out_of_room_ids.size() < max_out_of_room_ids)
+                out_of_room_ids.push_back(record.trial_id);
+        }
         objective_coverage = objective_coverage &&
             (record.status == "ok" || record.status == "constraint_violation");
         if (finite_ && (options_.warm_history || (options_.sampler != "grid" &&
@@ -1440,6 +1585,10 @@ public:
 
     std::uint64_t completed = 0;
     std::map<std::string, std::uint64_t> counts;
+    // The trials that ended because memory or disk space ran out, and the ids of the first ones.
+    static constexpr std::size_t max_out_of_room_ids = 100;
+    std::uint64_t out_of_room = 0;
+    std::vector<std::uint64_t> out_of_room_ids;
     bool objective_coverage = true;
     std::optional<std::uint64_t> best_trial_id;
     std::optional<double> best_value;
@@ -1562,6 +1711,17 @@ public:
         return true;
     }
 
+    // A trial that runs once more alone waits for that first, and the wait is not its time.
+    void wait_to_repeat(std::uint64_t trial_id) {
+        restart(trial_id, Clock::time_point::max());
+    }
+
+    // False once the study has stopped: the trial keeps its first end then.
+    bool repeat(std::uint64_t trial_id) {
+        restart(trial_id, Clock::now());
+        return !stopped();
+    }
+
     // Counts a finisher from the moment it leaves active_ until its record is archived and
     // queued; the watch thread publishes a timeout result only when no finisher is counted.
     // Constructed and destroyed with mutex_ held.
@@ -1668,6 +1828,13 @@ private:
 
     static double seconds_since(Clock::time_point started) {
         return std::chrono::duration<double>(Clock::now() - started).count();
+    }
+
+    void restart(std::uint64_t trial_id, Clock::time_point started) {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        const auto active = active_.find(trial_id);
+        if (active != active_.end())
+            active->second.started = started;
     }
 
     bool streaming() const {
@@ -1899,6 +2066,12 @@ void validate_metric_identifiers(const std::vector<const pfh::MetricExpression*>
     }
 }
 
+// The codes with which the engine ends a run when memory or the room for its files runs out.
+bool ended_for_room(const pfh::detail::FailureDetails& failure) {
+    return failure.code == "out_of_memory" || failure.code == "scratch_io_failed" ||
+           failure.code == "report_sink_failed" || failure.code == "run_resource_quota_exceeded";
+}
+
 TrialRecord evaluate_candidate(TrialRecord record,
                                const pfh::SearchSpace& space,
                                const Options& options,
@@ -1930,6 +2103,7 @@ TrialRecord evaluate_candidate(TrialRecord record,
                 record.status = "engine_error";
                 record.error = execution.error;
                 record.failure = {execution.error_code, execution.error_args, "engine"};
+                record.out_of_room = ended_for_room(record.failure);
                 reset_pruning_report(record);
                 return record;
             }
@@ -2006,6 +2180,8 @@ TrialRecord evaluate_candidate(TrialRecord record,
         record.status = "trial_error";
         record.error = error.what();
         record.failure = pfh::detail::exception_failure(error);
+        record.out_of_room = ended_for_room(record.failure) ||
+                             dynamic_cast<const std::bad_alloc*>(&error) != nullptr;
     }
     return record;
 }
@@ -2076,7 +2252,7 @@ pfh::detail::ResultDocument render_results(
     TrialArchive& archive,
     std::uint64_t duplicate_proposals_skipped,
     const std::string& requested_stop_reason = {},
-    const pfh::detail::NoImprovementSnapshot& early_stop = {},
+    const pfh::detail::EarlyStopSnapshot& early_stop = {},
     const CompletionLog* rolling_log = nullptr) {
     const auto* block_layout = options.pbo_blocks != 0 ? archive.return_block_layout() : nullptr;
     if (block_layout) {
@@ -2134,6 +2310,10 @@ pfh::detail::ResultDocument render_results(
         << "  \"space\": " << *options.space_json << ",\n"
         << "  \"pineforge_hpo_version\": \"" << PINEFORGE_HPO_VERSION << "\",\n"
         << "  \"sampler_implementation\": \"" << sampler_implementation << "\",\n";
+    std::string runtime;
+    const auto applied_runtime = [&runtime](const std::string& name, const std::string& json) {
+        runtime += (runtime.empty() ? "\"" : ", \"") + name + "\": " + json;
+    };
     if (options.context_selector) {
         const auto& catalogue = options.context_selector->catalogue();
         out << "  \"dataset_id\": null,\n  \"dataset_ids\": [";
@@ -2143,22 +2323,18 @@ pfh::detail::ResultDocument render_results(
                 out << ", ";
             out << '"' << json_escape(context.identity.id) << '"';
         }
-        out << "],\n  \"data_context_sha256\": \"" << catalogue.data_context_sha256()
-            << "\",\n  \"applied_runtime\": {\"data_context\": "
-            << catalogue.canonical_descriptor();
-        if (options.symbol_feeds_record)
-            out << ", \"symbol_feeds\": "
-                << pfh::detail::dump_json(*options.symbol_feeds_record);
-        out << "},\n";
-        if (options.symbol_feeds_record)
-            out << "  \"runtime_sha256\": \""
-                << pfh::detail::symbol_feeds_identity(&*options.symbol_feeds_record) << "\",\n";
-    } else if (options.symbol_feeds_record) {
-        out << "  \"applied_runtime\": {\"symbol_feeds\": "
-            << pfh::detail::dump_json(*options.symbol_feeds_record) << "},\n"
-            << "  \"runtime_sha256\": \""
-            << pfh::detail::symbol_feeds_identity(&*options.symbol_feeds_record) << "\",\n";
+        out << "],\n  \"data_context_sha256\": \"" << catalogue.data_context_sha256() << "\",\n";
+        applied_runtime("data_context", catalogue.canonical_descriptor());
     }
+    if (options.symbol_feeds_record)
+        applied_runtime("symbol_feeds", pfh::detail::dump_json(*options.symbol_feeds_record));
+    if (options.trade_start_ms)
+        applied_runtime("trade_start_ms", std::to_string(*options.trade_start_ms));
+    if (!runtime.empty())
+        out << "  \"applied_runtime\": {" << runtime << "},\n";
+    if (options.symbol_feeds_record)
+        out << "  \"runtime_sha256\": \""
+            << pfh::detail::symbol_feeds_identity(&*options.symbol_feeds_record) << "\",\n";
     out
         << "  \"ok\": " << (archive.best_trial_id ? "true" : "false") << ",\n"
         << "  \"artifact_key\": \"" << json_escape(options.artifact_key) << "\",\n"
@@ -2245,8 +2421,20 @@ pfh::detail::ResultDocument render_results(
     else
         out << "null";
     out << ",\n  \"trials_requested\": " << trials_requested << ",\n"
-        << "  \"trials_completed\": " << trials_completed << ",\n"
-        << "  \"unique_candidates_attempted\": ";
+        << "  \"trials_completed\": " << trials_completed << ",\n";
+    if (archive.out_of_room) {
+        out << "  \"trials_out_of_room\": " << archive.out_of_room << ",\n"
+            << "  \"out_of_room_trial_ids\": ";
+        auto ids = archive.out_of_room_ids;
+        std::sort(ids.begin(), ids.end());
+        const char* separator = "[";
+        for (const auto id : ids) {
+            out << separator << id;
+            separator = ", ";
+        }
+        out << "],\n";
+    }
+    out << "  \"unique_candidates_attempted\": ";
     if (unique_candidates)
         out << *unique_candidates;
     else
@@ -2371,14 +2559,17 @@ pfh::detail::ResultDocument render_results(
     }
     out << ",\n  \"trials_out\":\"" << options.trials_out << "\",\n"
         << "  \"best_k\":" << options.best_k;
-    if (early_stop.patience_trials) {
+    if (early_stop.enabled()) {
+        const auto id = [](const std::optional<std::uint64_t>& trial_id) {
+            return trial_id ? std::to_string(*trial_id) : std::string("null");
+        };
         out << ",\n  \"early_stop\": {\"patience_trials\": " << early_stop.patience_trials
-            << ", \"trigger_trial_id\": "
-            << (early_stop.trigger_trial_id ? std::to_string(*early_stop.trigger_trial_id) : "null")
-            << ", \"drained_through_trial_id\": "
-            << (early_stop.drained_through_trial_id
-                    ? std::to_string(*early_stop.drained_through_trial_id) : "null")
-            << ", \"reference_scope\": \"part\"}";
+            << ", \"trigger_trial_id\": " << id(early_stop.trigger_trial_id)
+            << ", \"drained_through_trial_id\": " << id(early_stop.drained_through_trial_id)
+            << ", \"reference_scope\": \"part\"";
+        if (early_stop.fail_fast)
+            out << ", \"failed_trial_id\": " << id(early_stop.failed_trial_id);
+        out << '}';
     }
     if (options.return_stats_bar || options.return_stats_monthly) {
         // An empty identity is never a valid return_stats result. Admission refuses an unbound
@@ -2719,7 +2910,7 @@ void validate_study_outputs(const StudyOutputs& outputs, const Options& admitted
         admitted.trials_file, admitted.output, admitted.scheduler_stats, admitted.strategy,
         admitted.ohlcv, admitted.ohlcv_bin, admitted.warm_start, admitted.candidates,
         admitted.syminfo, admitted.session_calendar, admitted.symbol_feeds_path,
-        admitted.symbol_feeds_spec,
+        admitted.symbol_feeds_spec, admitted.aux_security_path,
 #ifdef PINEFORGE_HPO_PROOF_CURVES
         admitted.proof_curves,
 #endif
@@ -2878,10 +3069,16 @@ PreparedStudy prepare(Options options) {
             !options.symbol_feeds_spec.empty() ?
                 pfh::detail::load_symbol_feeds_spec(options.symbol_feeds_spec) :
                 pfh::detail::load_symbol_feeds(options.symbol_feeds_path));
-        if (!feeds->empty()) {
-            options.symbol_feeds_record = pfh::detail::symbol_feeds_record(*feeds);
+        if (!feeds->empty())
             options.symbol_feeds = std::move(feeds);
-        }
+    }
+    if (!options.aux_security_path.empty())
+        options.aux_security_feed.bars = std::make_shared<const pfh::Dataset>(
+            pfh::Dataset::load_csv(options.aux_security_path));
+    if (options.symbol_feeds || options.aux_security_feed.bars) {
+        const pfh::SymbolFeeds none;
+        options.symbol_feeds_record = pfh::detail::symbol_feeds_record(
+            options.symbol_feeds ? *options.symbol_feeds : none, options.aux_security_feed);
     }
     auto recorded = pfh::detail::recorded_space(space, options.objective,
         options.direction == Direction::kMaximize ? "maximize" : "minimize", options.constraints);
@@ -3040,6 +3237,9 @@ PreparedStudy prepare(Options options) {
     configuration.return_stats_monthly = options.return_stats_monthly;
     configuration.pbo_blocks = options.pbo_blocks;
     configuration.symbol_feeds = options.symbol_feeds;
+    configuration.trade_start_ms = options.trade_start_ms;
+    configuration.aux_security_feed = options.aux_security_feed.bars;
+    configuration.aux_security_input_timeframe = options.aux_security_feed.input_tf;
     if (!options.syminfo.empty())
         configuration.symbol_info =
             read_symbol_info(options.syminfo, !options.session_calendar.empty());
@@ -3056,22 +3256,24 @@ PreparedStudy prepare(Options options) {
 }
 
 struct TrialContextPlan {
-    TrialContextPlan(std::shared_ptr<const pfh::StrategyPlugin> plugin, pfh::DatasetView view,
-                     pfh::BacktestConfiguration configuration, const pfh::Pruner& pruner)
-        : executor(std::move(plugin), std::move(view), std::move(configuration)),
+    TrialContextPlan(pfh::TrialExecutor beside_others, pfh::TrialExecutor alone_there,
+                     const pfh::Pruner& pruner)
+        : executor(std::move(beside_others)), alone(std::move(alone_there)),
           bar_counts(pruner.bar_counts(executor.view().size())) {}
 
     const pfh::TrialExecutor executor;
+    // The same runs with the memory of all workers for each.
+    const pfh::TrialExecutor alone;
     const std::vector<std::size_t> bar_counts;
 };
 
 bool restore_context_tpe_history(
     pfh::TpeSampler& sampler, const pfh::detail::WarmHistory& history,
     const pfh::SearchSpace& space, const pfh::detail::ContinuationDataContext& context,
-    std::uint64_t replay_batch, const std::string& checkpoint) {
+    const std::string& checkpoint) {
     pfh::detail::validate_warm_history_context(history, space, &context);
-    return history.binary ? sampler.warm_start(history.binary, replay_batch, checkpoint)
-                          : sampler.warm_start(history.observations, replay_batch, checkpoint);
+    return history.binary ? sampler.warm_start(history.binary, checkpoint)
+                          : sampler.warm_start(history.observations, checkpoint);
 }
 
 // Internal prepared studies can bypass prepare(), so admission belongs before even the
@@ -3172,23 +3374,59 @@ StudyResult run_study_contexts(
 #endif
         return configuration;
     };
+    const auto worker_count = static_cast<unsigned>(std::min<std::uint64_t>(
+        options.workers, options.max_trials ? options.max_trials :
+            (options.sampler == "sobol" ? options.workers :
+                finite_cardinality.value_or(options.workers))));
+    // Runs at the engine's usual sizes can need more memory together than there is. Each gets an
+    // equal part of what is free then, unless the user set a limit. A jail has its own share.
+    const auto free_bytes = options.memory_limit || pfh::detail::jailed_profile_requested()
+        ? std::nullopt : pfh::detail::free_memory();
     // All executors and their validation handles are prepared on the coordinator thread.
     // Workers only borrow const plans; no shared configuration changes between trials.
     std::vector<std::unique_ptr<const TrialContextPlan>> contexts;
+    const auto add_context = [&](pfh::DatasetView view, pfh::BacktestConfiguration configuration) {
+        const pfh::TrialExecutor executor(prepared.plugin, std::move(view),
+                                          study_configuration(std::move(configuration)));
+        const auto plan = free_bytes ? executor.memory_plan(options.strategy_overrides)
+                                     : std::nullopt;
+        const auto for_runs = [&](unsigned runs) {
+            auto limit = options.memory_limit;
+            if (limit) {  // for a run beside those of all other workers; alone it has their parts
+                const std::uint64_t parts = worker_count / runs;
+                limit = std::min(*limit, std::numeric_limits<std::uint64_t>::max() / parts) * parts;
+            } else if (plan) {
+                limit = pfh::detail::store_share(*free_bytes, runs, *plan);
+            }
+            if (!limit)
+                return executor;
+            try {
+                return executor.with_memory_limit(*limit);
+            } catch (const std::exception&) {
+                return executor;  // a library of an older engine: its runs stay as they were
+            }
+        };
+        contexts.push_back(std::make_unique<const TrialContextPlan>(
+            for_runs(worker_count), for_runs(1), pruner));
+    };
     if (options.context_selector) {
         const auto& catalogue = options.context_selector->catalogue();
         refuse_mapped_output_aliases(options, catalogue.binary_inputs());
         catalogue.verify_unchanged();
         contexts.reserve(catalogue.contexts().size());
-        for (const auto& context : catalogue.contexts()) {
-            contexts.push_back(std::make_unique<const TrialContextPlan>(
-                prepared.plugin, context.view,
-                study_configuration(options.context_selector->configuration(context.id)), pruner));
-        }
+        for (const auto& context : catalogue.contexts())
+            add_context(context.view, options.context_selector->configuration(context.id));
     } else {
-        contexts.push_back(std::make_unique<const TrialContextPlan>(
-            prepared.plugin, *single_view, study_configuration(prepared.configuration), pruner));
+        add_context(*single_view, prepared.configuration);
     }
+    const auto memory_limit = contexts.front()->executor.configuration().memory_limit;
+    if (options.memory_limit && !memory_limit)
+        std::cerr << "pineforge-hpo-native: PINEFORGE_MEMORY_LIMIT_BYTES has no effect: the engine "
+                     "of this strategy library can't limit the memory of a run\n";
+    else if (options.memory_limit && memory_limit != options.memory_limit)
+        std::cerr << "pineforge-hpo-native: PINEFORGE_MEMORY_LIMIT_BYTES is "
+                  << *options.memory_limit << ", and the smallest limit of a run is "
+                  << *memory_limit << " bytes: that one holds\n";
 #ifdef PINEFORGE_HPO_PROOF_CURVES
     if (outputs && !options.proof_curves.empty())
         options.proof_curve_writer = std::make_shared<ProofCurveWriter>(options.proof_curves, true);
@@ -3207,8 +3445,12 @@ StudyResult run_study_contexts(
     constraint_policy.non_finite_result = pfh::NonFinitePolicy::Reject;
 
     TrialArchive archive(options, space, finite_cardinality.has_value());
-    pfh::detail::NoImprovementStop no_improvement(
-        options.no_improvement_trials, options.direction == Direction::kMinimize);
+    pfh::detail::EarlyStop early_stop(options.no_improvement_trials, options.fail_fast,
+                                      options.direction == Direction::kMinimize);
+    const auto ends_study = [&](const TrialRecord& trial) {
+        return early_stop.observe(trial.trial_id, failed_trial(trial),
+                                  trial.status == "ok" && trial.feasible, trial.objective);
+    };
     std::atomic<std::uint64_t> duplicate_proposals_skipped{0};
     // Completion log of the rolling schedule. The watchdog thread only reads it, under the log's
     // own mutex, while the rolling loop appends.
@@ -3232,7 +3474,7 @@ StudyResult run_study_contexts(
         const auto document = append_process_failure(
             render_results(options, space, finite_cardinality, completed, archive,
                            duplicate_proposals_skipped.load(),
-                           stop_reason, no_improvement.snapshot(),
+                           stop_reason, early_stop.snapshot(),
                            rolling_log_ptr()), failure, 3);
         verify_bound_inputs();
         callbacks.timeout_publish(document);
@@ -3246,10 +3488,49 @@ StudyResult run_study_contexts(
     const auto batch_size = options.batch_size ? options.batch_size : options.workers;
     const auto available_ids = std::numeric_limits<std::uint64_t>::max() -
         (options.warm_history ? options.warm_history->next_id : 0);
-    const auto worker_count = static_cast<unsigned>(std::min<std::uint64_t>(
-        options.workers, options.max_trials ? options.max_trials :
-            (options.sampler == "sobol" ? options.workers :
-                finite_cardinality.value_or(options.workers))));
+    pfh::detail::TrialTurns turns;
+    // Runs one trial, or skips it once the study has stopped. One that ended because memory or
+    // disk space ran out runs once more when no other trial does, with the room of all of them. A
+    // limit on the files of each single run stays the same then, so that failure stands.
+    const auto run_trial = [&](const TrialRecord& record,
+                               const std::vector<std::optional<double>>& cuts) {
+        const auto& context = context_for(record);
+        const auto evaluate = [&](const pfh::TrialExecutor& executor) {
+            return evaluate_candidate(record, space, options, executor, objective, constraints,
+                                      expressions, constraint_policy, pruner, context.bar_counts,
+                                      cuts);
+        };
+        // The trial begins with its turn: the wait for another one that runs alone is not its time.
+        std::optional<pfh::detail::TrialTurns::Turn> turn;
+        turn.emplace(turns, false);
+        if (!state.begin(record)) {
+            state.skip(record.trial_id);
+            return record;
+        }
+        auto trial = evaluate(context.executor);
+        turn.reset();
+        if (trial.out_of_room && worker_count > 1 &&
+            trial.failure.code != "run_resource_quota_exceeded") {
+            state.wait_to_repeat(record.trial_id);
+            turn.emplace(turns, true);
+#ifdef __GLIBC__
+            malloc_trim(0);  // what the other runs gave back goes to the system, so it is free now
+#endif
+            if (state.repeat(record.trial_id))
+                trial = evaluate(context.alone);
+            turn.reset();
+        }
+        // Without a turn: finish() can wait for a trial that still waits for its own.
+        state.finish(trial);
+        return trial;
+    };
+#ifdef __GLIBC__
+    // Where the process's own limit is small for all runs, the workers share one heap: what one run
+    // gives back, another can take. With a heap for each thread a run alone would get none of it.
+    if (!pfh::detail::jailed_profile_requested() &&
+        pfh::detail::short_of_memory(pfh::detail::left_by_own_limit(), worker_count))
+        mallopt(M_ARENA_MAX, 1);
+#endif
     pfh::BatchExecutor<TrialRecord> workers(worker_count);
     double proposal_seconds = 0.0;
     double barrier_seconds = 0.0;
@@ -3281,16 +3562,7 @@ StudyResult run_study_contexts(
                 ++proposed;
                 auto record = make_trial_record(*candidate, options);
                 batch.push_back(workers.submit([&, record = std::move(record), cuts] {
-                    if (!state.begin(record)) {
-                        state.skip(record.trial_id);
-                        return record;
-                    }
-                    const auto& context = context_for(record);
-                    auto trial = evaluate_candidate(
-                        record, space, options, context.executor, objective, constraints,
-                        expressions, constraint_policy, pruner, context.bar_counts, cuts);
-                    state.finish(trial);
-                    return trial;
+                    return run_trial(record, cuts);
                 }));
             }
             if (!batch.empty())
@@ -3318,11 +3590,9 @@ StudyResult run_study_contexts(
                 feedback(trial);
                 if (trial.status == "pending")
                     continue;
-                if (options.no_improvement_trials && no_improvement.observe(
-                        trial.trial_id, trial.status == "ok" && trial.feasible,
-                        trial.objective)) {
+                if (ends_study(trial)) {
                     // Keep worker claims and all queued feedback through the latched
-                    // frontier. Patience must never set RunState's cancellation flag.
+                    // frontier. An early stop must never set RunState's cancellation flag.
                     exhausted = true;
                 }
                 pruner.observe(trial.rung_scores);
@@ -3336,8 +3606,8 @@ StudyResult run_study_contexts(
     };
     // The rolling schedule keeps every worker busy. It proposes up to one trial per worker with
     // nothing finished, then repeats one pass until nothing is in flight: collect every trial that
-    // is ready in this pass, feed all of them back (the sampler, the completion log, the patience
-    // counter and the pruner see each trial once, in the order the trials finished: every task
+    // is ready in this pass, feed all of them back (the sampler, the completion log, the early
+    // stop and the pruner see each trial once, in the order the trials finished: every task
     // takes a number from a shared counter as its last step and the pass sorts by it), and only
     // then fill each free slot with one new proposal. No proposal is made between two feeds of one
     // pass, so all proposals of a pass see the same prefix of the completion log. There is no
@@ -3349,7 +3619,7 @@ StudyResult run_study_contexts(
         std::vector<std::future<TrialRecord>> inflight;
         std::uint64_t proposed = 0;
         bool exhausted = false;  // budget, space or sampler exhausted, or a stop: drain running
-        bool latched = false;    // patience latched: no further proposal, running trials finish
+        bool latched = false;    // early stop: no further proposal, running trials finish
 
         // Proposes one trial into a free worker slot; false when no further proposal may be made.
         const auto propose_one = [&]() -> bool {
@@ -3383,16 +3653,7 @@ StudyResult run_study_contexts(
             auto record = make_trial_record(*candidate, options);
             // Every task takes its finish number as its last step, whichever way it returns.
             inflight.push_back(workers.submit([&, record = std::move(record), cuts] {
-                if (!state.begin(record)) {
-                    state.skip(record.trial_id);
-                    rolling_finish.stamp(record.trial_id);
-                    return record;
-                }
-                const auto& context = context_for(record);
-                auto trial = evaluate_candidate(
-                    record, space, options, context.executor, objective, constraints,
-                    expressions, constraint_policy, pruner, context.bar_counts, cuts);
-                state.finish(trial);
+                auto trial = run_trial(record, cuts);
                 rolling_finish.stamp(trial.trial_id);
                 return trial;
             }));
@@ -3436,10 +3697,8 @@ StudyResult run_study_contexts(
                 rolling_log.note_completion(trial.trial_id);
                 if (!rolling_drained_through_id || trial.trial_id > *rolling_drained_through_id)
                     rolling_drained_through_id = trial.trial_id;
-                if (options.no_improvement_trials && no_improvement.observe(
-                        trial.trial_id, trial.status == "ok" && trial.feasible,
-                        trial.objective)) {
-                    // Patience latches: no further proposal. Trials that are still running
+                if (ends_study(trial)) {
+                    // An early stop latches: no further proposal. Trials that are still running
                     // finish and are fed back, at most one fewer than the worker count.
                     latched = true;
                 }
@@ -3490,9 +3749,8 @@ StudyResult run_study_contexts(
             pfh::detail::sampler_checkpoint_numeric_identity(sampler.sampler_state());
         if (options.warm_history) {
             // A rolling study never restores a checkpoint, so it rebuilds the trainable history
-            // from the parent's rows in id order (replay batch 0 and an empty checkpoint, exactly
-            // as a lag-one continuation does).
-            const auto replay_batch = (rolling || options.batch_lag != 0) ? 0 : batch_size;
+            // from the parent's rows in id order (an empty checkpoint, exactly as a lag-one
+            // continuation does).
             const auto state = (rolling || options.batch_lag != 0)
                 ? std::string{} : options.warm_history->sampler_state;
             try {
@@ -3502,11 +3760,11 @@ StudyResult run_study_contexts(
                     const pfh::detail::ContinuationDataContext context(
                         options.context_selector->catalogue().canonical_descriptor());
                     options.tpe_warm_restored = restore_context_tpe_history(
-                        sampler, *options.warm_history, space, context, replay_batch, state);
+                        sampler, *options.warm_history, space, context, state);
                 } else {
                     options.tpe_warm_restored = options.warm_history->binary
-                        ? sampler.warm_start(options.warm_history->binary, replay_batch, state)
-                        : sampler.warm_start(options.warm_history->observations, replay_batch, state);
+                        ? sampler.warm_start(options.warm_history->binary, state)
+                        : sampler.warm_start(options.warm_history->observations, state);
                 }
             } catch (const std::exception& error) {
                 throw pfh::detail::WarmStartError(error.what());
@@ -3584,29 +3842,35 @@ StudyResult run_study_contexts(
 
     const auto render_start = RunState::Clock::now();
     const auto progress_failure = state.progress_error();
-    auto early_stop = no_improvement.snapshot();
+    auto stop = early_stop.snapshot();
     // observe() records the id of the last trial fed back, which in completion order need not be
     // the highest id. Under the rolling schedule the stop drains every running trial, so report
-    // the highest terminal trial id instead. After a patience stop that is the highest proposed
+    // the highest terminal trial id instead. After an early stop that is the highest proposed
     // id; a trial that was proposed but never started because of a deadline or signal is never
     // named.
-    if (rolling && early_stop.patience_trials && rolling_drained_through_id)
-        early_stop.drained_through_trial_id = rolling_drained_through_id;
+    if (rolling && stop.enabled() && rolling_drained_through_id)
+        stop.drained_through_trial_id = rolling_drained_through_id;
     std::string stop_reason = state.stop_reason();
-    if (stop_reason.empty() && early_stop.trigger_trial_id)
+    if (stop.failed_trial_id)
+        stop_reason = "trial_failed";
+    else if (stop_reason.empty() && stop.trigger_trial_id)
         stop_reason = "no_improvement";
     StudyResult result;
     result.best_candidate = archive.selected_candidate();
     result.best_value = archive.best_value;
     result.trials_completed = archive.completed;
+    result.trials_out_of_room = archive.out_of_room;
     result.progress_failure = progress_failure;
-    result.exit_code = progress_failure ? 1 : (archive.best_trial_id ? 0 : 2);
+    result.exit_code = progress_failure ? 1
+                       : stop.failed_trial_id || archive.out_of_room ? 3
+                       : archive.best_trial_id ? 0
+                                               : 2;
     if (callbacks.before_publish)
         callbacks.before_publish();
     verify_bound_inputs();
     const auto json = append_process_failure(
         render_results(options, space, finite_cardinality, trials, archive,
-                       duplicate_proposals_skipped.load(), stop_reason, early_stop,
+                       duplicate_proposals_skipped.load(), stop_reason, stop,
                        rolling_log_ptr()),
         progress_failure, 1);
     const StudyStatistics statistics{
@@ -3703,6 +3967,10 @@ int run(Options options) {
     const auto result = run_study(prepared, pfh::DatasetView(prepared.dataset), callbacks, started);
     if (result.progress_failure)
         print_process_failure(result.progress_failure);
+    if (result.trials_out_of_room)
+        std::cerr << "pineforge-hpo-native: " << result.trials_out_of_room << " of "
+                  << result.trials_completed
+                  << " trials ended because memory or disk space ran out; they are not ranked\n";
     return result.exit_code;
 }
 
