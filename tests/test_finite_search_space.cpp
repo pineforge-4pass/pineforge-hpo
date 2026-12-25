@@ -134,6 +134,42 @@ void test_real_grid_endpoint_semantics() {
             "overflow-safe symmetric DBL_MAX endpoint did not validate and round-trip");
 }
 
+// Every point that a stepped range makes belongs to it and keeps its number, also where the range
+// begins many steps away from zero, as prices do. A value half a step beside a point does not.
+void test_real_grid_points_belong_to_their_range() {
+    using namespace pineforge::hpo;
+
+    struct Range {
+        double low, high, step;
+    };
+    std::vector<Range> ranges{{90.0, 110.0, 0.01},    {2.0, 2.4, 0.01},      {500.0, 600.0, 0.01},
+                              {100.0, 200.0, 0.1},    {0.5, 0.6, 0.0001},    {1.05, 1.15, 0.0001},
+                              {0.001, 0.1, 0.001},    {0.5, 5.0, 0.1},       {1.0, 4.0, 0.05},
+                              {-110.0, -90.0, 0.01},  {-20.0, 20.0, 0.1},    {-0.3, 0.3, 0.00001},
+                              {30000.0, 60000.0, 0.01}, {1000.0, 2000.0, 0.25}};
+    for (const double low : {-60000.0, -1.15, 0.0, 0.3, 1.05, 90.0, 1999.5, 60000.0})
+        for (const double step : {0.00001, 0.0001, 0.001, 0.01, 0.1, 0.25, 1.0 / 3.0})
+            ranges.push_back({low, low + 400.0 * step, step});
+    for (const auto& [low, high, step] : ranges) {
+        const std::string range = std::to_string(low) + " to " + std::to_string(high) +
+                                  " in steps of " + std::to_string(step);
+        const SearchSpace space({RealDimension("price", low, high, step)});
+        const auto count = space.finite_cardinality();
+        require(count.has_value() && *count > 1, range + " has no points");
+        for (std::uint64_t ordinal = 0; ordinal < *count; ++ordinal) {
+            if (ordinal == 2000 && *count > 4000)
+                ordinal = *count - 2000;  // both ends of a long range
+            Candidate candidate = space.candidate_at(ordinal);
+            const std::string point = " its own point " + std::to_string(ordinal);
+            require(space.is_valid(candidate), range + " refused" + point);
+            require(space.candidate_ordinal(candidate) == ordinal,
+                    range + " gave another number to" + point);
+            candidate.values["price"] = std::get<double>(*candidate.find("price")) + step / 2;
+            require(!space.is_valid(candidate), range + " took a value half a step behind" + point);
+        }
+    }
+}
+
 void test_fixed_and_continuous_real_semantics() {
     using namespace pineforge::hpo;
 
@@ -380,6 +416,7 @@ int main() {
     try {
         test_mixed_radix_rank_round_trip();
         test_real_grid_endpoint_semantics();
+        test_real_grid_points_belong_to_their_range();
         test_fixed_and_continuous_real_semantics();
         test_cardinality_and_abi_rejections();
         test_exhaustive_tpe_matches_grid_before_tell();
