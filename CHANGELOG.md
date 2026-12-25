@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-## 2.0.0 (unreleased)
+## 2.0.0 (2026-12-25)
 
 - Targets engine v2.0.0 and codegen v2.0.0; engine ABI version moved from 7 to 10.
   Modules built against the earlier ABI must be rebuilt.
@@ -13,8 +13,8 @@
   engine 2.0.0; with 1.16.0 they followed the band.
 - The plugin loader checks for engine 2.0.0's ABI 10 before resolving public strategy
   entries. It refuses libraries built for another ABI.
-  Pins: `external/pineforge-engine` (`1c957fec6320b712bfb7f6329eabbdcf7dc5e717`)
-  and `external/pineforge-codegen-oss` (`f2bf223aa6e44977f29686038af308b51a034efc`).
+  Pins: `external/pineforge-engine` (`442bd7608f2921b8138213ea15e5c9d03843e359`)
+  and `external/pineforge-codegen-oss` (`a58dc62326cd85cdced83403c2f937473701af70`).
 - `pineforge-hpo run` gains `--syminfo FILE`, forwarded unread to the native run, and
   `--session-calendar FILE`, an engine session calendar (`pineforge-symbol-calendar/v1`)
   whose trading days are sent as the engine's `symbol_calendar_days`,
