@@ -209,6 +209,7 @@ struct TrialRecord {
     std::int32_t script_tf_seconds = 0;
     std::int32_t script_tf_ratio = 0;
     bool needs_aggregation = false;
+    bool aggregation_known = true;  // Only an imported trial can lack the flag.
     std::map<std::string, double> metrics;
     std::vector<std::optional<double>> rung_scores;
     std::int64_t bars_processed_total = 0;
@@ -1452,16 +1453,33 @@ std::string render_trial(const TrialRecord& trial) {
         out << json_number(*trial.objective);
     else
         out << "null";
-    out << ", \"total_trades\": " << trial.total_trades
-        << ", \"net_profit\": " << json_number(trial.net_profit)
-        << ", \"backtest\": {\"input_bars_processed\": " << trial.input_bars_processed
-        << ", \"script_bars_processed\": " << trial.script_bars_processed
-        << ", \"input_tf_seconds\": " << trial.input_tf_seconds
-        << ", \"script_tf_seconds\": " << trial.script_tf_seconds
-        << ", \"script_tf_ratio\": " << trial.script_tf_ratio
-        << ", \"needs_aggregation\": " << (trial.needs_aggregation ? "true" : "false")
-        << ", \"magnifier_sample_ticks_total\": " << trial.magnifier_sample_ticks_total << "}"
-        << ", \"parameters\": {";
+    const auto count = [&](const char* label, std::int64_t value) {
+        out << label;
+        if (value == study::kMissingCount)
+            out << "null";
+        else
+            out << value;
+    };
+    count(", \"total_trades\": ", trial.total_trades);
+    out << ", \"net_profit\": " << json_number(trial.net_profit);
+    // A binary history has no backtest object. Don't create one for readers comparing bars.
+    if (trial.aggregation_known || trial.input_bars_processed != study::kMissingCount ||
+        trial.script_bars_processed != study::kMissingCount ||
+        trial.input_tf_seconds != study::kMissingCount ||
+        trial.script_tf_seconds != study::kMissingCount ||
+        trial.script_tf_ratio != study::kMissingCount ||
+        trial.magnifier_sample_ticks_total != study::kMissingCount) {
+        count(", \"backtest\": {\"input_bars_processed\": ", trial.input_bars_processed);
+        count(", \"script_bars_processed\": ", trial.script_bars_processed);
+        count(", \"input_tf_seconds\": ", trial.input_tf_seconds);
+        count(", \"script_tf_seconds\": ", trial.script_tf_seconds);
+        count(", \"script_tf_ratio\": ", trial.script_tf_ratio);
+        out << ", \"needs_aggregation\": "
+            << (!trial.aggregation_known ? "null" : trial.needs_aggregation ? "true" : "false");
+        count(", \"magnifier_sample_ticks_total\": ", trial.magnifier_sample_ticks_total);
+        out << '}';
+    }
+    out << ", \"parameters\": {";
     std::size_t parameter_index = 0;
     for (const auto& [name, value] : trial.candidate.values) {
         if (parameter_index++)
@@ -1491,11 +1509,11 @@ std::string render_trial(const TrialRecord& trial) {
         << (trial.failure.origin.empty() ? "null" : "\"" + trial.failure.origin + "\"");
     if (trial.pruning_enabled) {
         out << ", \"pruning\": {\"method\": \"prefix_rerun\", \"rungs_completed\": "
-            << trial.rung_scores.size()
-            << ", \"bars_processed_total\": " << trial.bars_processed_total
-            << ", \"script_bars_processed_total\": " << trial.script_bars_processed_total
-            << ", \"magnifier_sample_ticks_total\": " << trial.magnifier_ticks_total
-            << ", \"cut\": "
+            << trial.rung_scores.size();
+        count(", \"bars_processed_total\": ", trial.bars_processed_total);
+        count(", \"script_bars_processed_total\": ", trial.script_bars_processed_total);
+        count(", \"magnifier_sample_ticks_total\": ", trial.magnifier_ticks_total);
+        out << ", \"cut\": "
             << (trial.pruning_cut ? json_number(*trial.pruning_cut) : "null")
             << ", \"rung_scores\": [";
         for (std::size_t index = 0; index < trial.rung_scores.size(); ++index) {

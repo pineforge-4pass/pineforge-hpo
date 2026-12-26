@@ -621,9 +621,28 @@ Trial older_trial(const TrialLayout& layout, const std::vector<std::string>& con
         const auto* value = find(owner, name, Kind::Number);
         return value ? maybe(*value) : std::nullopt;
     };
-    const auto whole = [&](const Json* owner, const char* name) -> std::int64_t {
-        const auto* value = find(owner, name, Kind::Number);
-        return value ? detail::json_integer(*value) : 0;
+    // A binary history has no report. JSON can have a partial one, including real zeros.
+    const auto count = [&](const Json* owner, const char* name,
+                           std::int64_t limit = std::numeric_limits<std::int64_t>::max()) {
+        const auto* value = owner ? owner->find(name) : nullptr;
+        if (!value || value->kind == Kind::Null)
+            return kMissingCount;
+        std::int64_t number;
+        try {
+            number = detail::json_integer(*value);
+        } catch (const HpoError&) {
+            throw detail::WarmStartError("trial " + std::to_string(trial.trial_id) + ": " +
+                                         name + " must be a signed 64-bit integer or null");
+        }
+        if (number < 0 || number > limit)
+            throw detail::WarmStartError(
+                "trial " + std::to_string(trial.trial_id) + ": " + name +
+                " must be between 0 and " + std::to_string(limit));
+        return number;
+    };
+    const auto count32 = [&](const Json* owner, const char* name) {
+        constexpr auto limit = std::numeric_limits<std::int32_t>::max();
+        return static_cast<std::int32_t>(count(owner, name, limit));
     };
     const auto flag = [&](const Json* owner, const char* name) {
         const auto* value = find(owner, name, Kind::Bool);
@@ -638,16 +657,21 @@ Trial older_trial(const TrialLayout& layout, const std::vector<std::string>& con
     trial.status = detail::field(line, "status").text();
     trial.feasible = flag(&line, "feasible");
     trial.objective = real(&line, "objective");
-    trial.total_trades = static_cast<int>(whole(&line, "total_trades"));
+    trial.total_trades = count32(&line, "total_trades");
     trial.net_profit = real(&line, "net_profit").value_or(kNone);
     const auto* backtest = find(&line, "backtest", Kind::Object);
-    trial.input_bars_processed = whole(backtest, "input_bars_processed");
-    trial.script_bars_processed = whole(backtest, "script_bars_processed");
-    trial.input_tf_seconds = static_cast<std::int32_t>(whole(backtest, "input_tf_seconds"));
-    trial.script_tf_seconds = static_cast<std::int32_t>(whole(backtest, "script_tf_seconds"));
-    trial.script_tf_ratio = static_cast<std::int32_t>(whole(backtest, "script_tf_ratio"));
-    trial.needs_aggregation = flag(backtest, "needs_aggregation");
-    trial.magnifier_sample_ticks_total = whole(backtest, "magnifier_sample_ticks_total");
+    trial.input_bars_processed = count(backtest, "input_bars_processed");
+    trial.script_bars_processed = count(backtest, "script_bars_processed");
+    trial.input_tf_seconds = count32(backtest, "input_tf_seconds");
+    trial.script_tf_seconds = count32(backtest, "script_tf_seconds");
+    trial.script_tf_ratio = count32(backtest, "script_tf_ratio");
+    const auto* aggregation = backtest ? backtest->find("needs_aggregation") : nullptr;
+    trial.aggregation_known = aggregation && aggregation->kind != Kind::Null;
+    if (trial.aggregation_known && aggregation->kind != Kind::Bool)
+        throw detail::WarmStartError("trial " + std::to_string(trial.trial_id) +
+                                     ": needs_aggregation must be boolean or null");
+    trial.needs_aggregation = trial.aggregation_known && aggregation->value == "true";
+    trial.magnifier_sample_ticks_total = count(backtest, "magnifier_sample_ticks_total");
 
     if (const auto* own = find(find(find(&line, "space", Kind::Object), "objective",
                                     Kind::Object), "constraints", Kind::Array)) {
@@ -676,10 +700,11 @@ Trial older_trial(const TrialLayout& layout, const std::vector<std::string>& con
         trial.failure.args = detail::dump_json(*args);
     trial.failure.origin = text(&line, "failure_origin").value_or("");
 
-    if (const auto* pruning = find(&line, "pruning", Kind::Object); pruning && layout.rungs) {
-        trial.bars_processed_total = whole(pruning, "bars_processed_total");
-        trial.script_bars_processed_total = whole(pruning, "script_bars_processed_total");
-        trial.magnifier_ticks_total = whole(pruning, "magnifier_sample_ticks_total");
+    if (layout.rungs) {
+        const auto* pruning = find(&line, "pruning", Kind::Object);
+        trial.bars_processed_total = count(pruning, "bars_processed_total");
+        trial.script_bars_processed_total = count(pruning, "script_bars_processed_total");
+        trial.magnifier_ticks_total = count(pruning, "magnifier_sample_ticks_total");
         trial.pruning_cut = real(pruning, "cut");
         if (const auto* scores = find(pruning, "rung_scores", Kind::Array))
             for (const auto& score : scores->items)

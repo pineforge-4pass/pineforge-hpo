@@ -50,6 +50,16 @@ inline std::uint64_t decimal_number(const detail::Json& value) {
     return whole_number(value.text());
 }
 
+// Counts in a report are nonnegative. A history may have kept the score but not the report.
+inline constexpr std::int64_t kMissingCount = -1;
+
+// The boolean column has no third value. Use the spare range in the signed ratio column
+// when the flag is missing: -2 for a missing ratio, -3 for zero, -4 for one, and so on.
+// The same operation decodes it. A known flag leaves the ratio (including -1) alone.
+inline constexpr std::int64_t ratio_without_flag(std::int64_t value) {
+    return -3 - value;
+}
+
 // What is the same for all trials of a study. It stands once in study.json, not in the rows.
 struct TrialLayout {
     struct Parameter {
@@ -374,7 +384,8 @@ void add_trial(const TrialLayout& layout, const Trial& trial, RowBlock& block) {
     number(trial.script_bars_processed);
     number(trial.input_tf_seconds);
     number(trial.script_tf_seconds);
-    number(trial.script_tf_ratio);
+    number(trial.aggregation_known ? trial.script_tf_ratio
+                                   : ratio_without_flag(trial.script_tf_ratio));
     flag(trial.needs_aggregation);
     number(trial.magnifier_sample_ticks_total);
     for (const auto& parameter : layout.parameters) {
@@ -478,7 +489,10 @@ Trial trial_at(const TrialLayout& layout, const RowBlock& block, std::size_t row
     trial.script_bars_processed = number();
     trial.input_tf_seconds = static_cast<std::int32_t>(number());
     trial.script_tf_seconds = static_cast<std::int32_t>(number());
-    trial.script_tf_ratio = static_cast<std::int32_t>(number());
+    const auto ratio = number();
+    trial.aggregation_known = ratio >= kMissingCount;
+    trial.script_tf_ratio = static_cast<std::int32_t>(
+        trial.aggregation_known ? ratio : ratio_without_flag(ratio));
     trial.needs_aggregation = flag();
     trial.magnifier_sample_ticks_total = number();
     for (const auto& parameter : layout.parameters)

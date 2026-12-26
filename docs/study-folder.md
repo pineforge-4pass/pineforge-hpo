@@ -288,6 +288,17 @@ hold what a line of `--trials-file` holds:
   isn't valid UTF-8; then each byte of it stands as one character.
 - `pruning.<name>` with a pruner, `block_returns.<name>` with return blocks.
 
+A binary warm history keeps scores but no backtest reports. For these trials the best rows,
+`study info` and `study export` show `total_trades` as `null` and omit `backtest`. If a JSON
+history supplies only part of a report, the fields it gives keep their values, including `0`
+and `false`. Missing counts and flags in a partial report are `null`. An older folder that
+already recorded a zero keeps it: the row cannot say whether the original report had one.
+
+In the signed columns for trade, bar and tick counts, timeframe seconds and the timeframe
+ratio, `-1` means unknown. If `needs_aggregation` is unknown, ignore its boolean column and
+read `backtest.script_tf_ratio` as follows: `-2` means the ratio is also unknown, and a value
+of `-3` or less encodes the ratio as `-3` minus that value.
+
 `study export` makes the lines out of them again, byte for byte. Each line has the space as the
 first part was told with `--row-space`, also if later parts had another one for their own output.
 
