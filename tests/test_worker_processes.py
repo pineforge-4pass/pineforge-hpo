@@ -30,6 +30,7 @@ subprocess.run(sys.argv[1:], env=environment)
 # A program that starts the runner and stays between it and the command.
 BETWEEN = ("/bin/sh", "-c", '"$@"; exit $?', "between")
 PR_SET_CHILD_SUBREAPER = 36
+PR_SET_THP_DISABLE = 41
 
 
 class Studies:
@@ -146,6 +147,23 @@ def places(studies):
     in_process = [trial["net_profit"] for trial in trials]
     require(in_process == [1.0] * 16, f"long runs in processes: {in_process}")
     require(errors + more == "", f"standard error: {errors}{more}")
+
+
+def kept(studies):
+    """A short run on a thread finds the memory of the one before it, and asks for no new pages."""
+
+    def faults(trials):
+        before = resource.getrusage(resource.RUSAGE_CHILDREN).ru_minflt
+        studies.run("texts", trials)
+        return resource.getrusage(resource.RUSAGE_CHILDREN).ru_minflt - before
+
+    # A huge page would bring 2 MiB with one fault. The studies take this over.
+    prctl = ctypes.CDLL(None).prctl
+    prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0)
+    more = faults(120) - faults(20)
+    prctl(PR_SET_THP_DISABLE, 0, 0, 0, 0)
+    pages = 100 * (4 << 20) // resource.getpagesize()
+    require(more < pages // 8, f"{more} new pages for 100 runs that use {pages}")
 
 
 def later(studies):
@@ -268,7 +286,7 @@ def main():
     cases = {
         case.__name__: case
         for case in (
-            *(ends, places, later, quiet, gone, struck),
+            *(ends, places, kept, later, quiet, gone, struck),
             *(counted, limited, between, killed),
         )
     }

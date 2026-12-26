@@ -196,6 +196,25 @@ inline void share_heap_if_short(unsigned workers) {
 #endif
 }
 
+// A run gives its memory back at its end, and the next one on that thread takes the same pages
+// again, each with a fault: up to a fifth of the time of the shortest runs. So where there is
+// plenty for every worker, its thread keeps up to 64 MiB. To be called like the one above. The
+// processes have split off by then and go on as before: a run there is too long to feel it.
+inline void keep_heap_if_ample(const RunRoom& room, unsigned workers) {
+#ifdef __GLIBC__
+    constexpr int kKept = 64 << 20;
+    if (!room.known() || room.whole() / std::max(1U, workers) < std::uint64_t{4} * kKept)
+        return;
+    // Both are the most that glibc comes to by itself. It does so only behind a large block, and
+    // to set one of the two ends its own choice of the other.
+    mallopt(M_TRIM_THRESHOLD, kKept);
+    mallopt(M_MMAP_THRESHOLD, kKept / 2);
+#else
+    static_cast<void>(room);
+    static_cast<void>(workers);
+#endif
+}
+
 // What ended runs gave back goes to the system, so that it is free for the next one.
 inline void release_free_heap() {
 #ifdef __GLIBC__

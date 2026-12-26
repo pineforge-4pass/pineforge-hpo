@@ -416,7 +416,8 @@ trial: its row is an `engine_error` that names the signal or the exit code, and 
 
 A run that takes a few milliseconds or less is faster on a thread. When the first runs of a study
 are that short, and all of them would fit into memory four times over, it goes on with threads of
-one program, and returns to processes as soon as memory gets short. On threads the lists of a
+one program, and returns to processes as soon as memory gets short. Where each worker has at least
+256 MiB, its thread keeps up to 64 MiB from one run to the next. On threads the lists of a
 script stay in memory, and a strategy library that ends its process ends the study. That is so
 for every study on other systems, with `--seccomp`, in the jailed profile, and with a strategy
 library that keeps a thread of its own. Use fewer workers there when memory is short, and

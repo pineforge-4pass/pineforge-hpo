@@ -3609,6 +3609,7 @@ public:
                 [this](std::string_view request) { return serve(request); }, options.only_here);
         places_.emplace(room_, workers, processes_ != nullptr);
         share_heap_if_short(workers);
+        keep_heap_if_ample(room_, workers);
     }
 
     TrialEnd run(const TrialRecord& record, const Cuts& cuts, RunState& state) {

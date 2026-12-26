@@ -264,6 +264,10 @@ PF_API void run_backtest_full(pf_strategy_t handle, pf_bar_t*, int bars, const c
         end_the_process(length);
     } else if (test == "short") {
         report->net_profit = in_process;
+    } else if (test == "texts") {
+        // About 4 MiB, which the run gives back at its end.
+        for (int number = 0; number < 2'800; ++number)
+            strategy.texts.emplace_back(1'500, 'x');
     } else if (test == "long") {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         report->net_profit = in_process;
