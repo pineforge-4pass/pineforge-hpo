@@ -67,9 +67,12 @@
   row on `--progress-fd` for every commit, the member `study_folder` in the result, and eight
   failure codes. `prepare_run` accepts `study_dir=`. Without `--study-dir` a search gives what it
   gave before. See `docs/study-folder.md`.
-- `--warm-start` refuses a Sobol study of an earlier version with a real setting, or an integer one
-  with `log`, with exit 4. Finish it with that version or begin it again; the same study gives the
-  same trials. For every other study nothing changes.
+- `--warm-start` goes on with a Sobol study of an earlier version also when it has a real setting,
+  or an integer one with `log`. It checks that every recorded trial has the point that this version
+  gives it. One warning says that the build has changed, and the result names the builds and the
+  trial from which each of them counts (`sobol_builds`); a study in a folder does the same. Later
+  points may differ from those that the earlier version would have proposed. Before, such a study
+  was refused with exit 4.
 - C++: `RandomSampler`, `TpeSampler` and `Pruner` give their state out and go on from it
   (`state`/`restore`, `study_state`/`restore_study_state`), and `TpeSampler::reserve_in` keeps the
   tried points of a finite policy in a set of the caller's own (`ReservedPoints`).

@@ -2948,12 +2948,18 @@ pfh::detail::ResultDocument render_results(
         out << ", \"numeric_build_identity\": \""
             << json_escape(std::string(pfh::return_stats_numeric_build_identity())) << "\"}";
     }
-    if (options.sobol_descriptor && archive.sobol_part())
+    if (options.sobol_descriptor && archive.sobol_part()) {
         out << ",\n  \"sobol\": "
             << pfh::detail::render_sobol_block(
                    *options.sobol_descriptor,
                    archive.sobol_part()->summary(options.sobol_first_index,
                                                  options.sobol_parent_exact));
+        if (!options.sobol_builds.items.empty()) {
+            const auto builds = pfh::detail::dump_json(options.sobol_builds);
+            out << ",\n  \"sobol_builds\": " << builds
+                << ",\n  \"sobol_builds_sha256\": \"" << pfh::detail::sha256(builds) << "\"";
+        }
+    }
     if (options.candidate_list && archive.coverage())
         out << ",\n  \"candidate_list\": "
             << pfh::detail::candidate_list_json(*options.candidate_list, *archive.coverage());
@@ -3481,6 +3487,8 @@ PreparedStudy prepare(Options options) {
                 options.output);
             options.sobol_first_index = admission.next_id;
             options.sobol_parent_exact = admission.parent_exact;
+            options.sobol_builds = std::move(admission.builds);
+            options.sobol_build_changed = admission.build_changed;
             warm = std::make_shared<pfh::detail::WarmHistory>(std::move(admission.history));
         } else {
             warm = std::make_shared<pfh::detail::WarmHistory>(pfh::detail::load_warm_history(
@@ -3870,6 +3878,12 @@ void admit_context_continuation(Options& options, const pfh::SearchSpace& space,
     }
 }
 
+void warn_sobol_build(const Options& options) {
+    if (options.sobol_build_changed)
+        say("Sobol is continuing with a different numeric build. New points may differ from "
+            "what the earlier build would have proposed.");
+}
+
 StudyResult run_study_contexts(
     const PreparedStudy& prepared, std::optional<pfh::DatasetView> single_view,
     std::shared_ptr<const ContextSelector> selector,
@@ -3933,6 +3947,7 @@ StudyResult run_study_contexts(
             options.context_selector->catalogue().verify_unchanged();
     };
 
+    warn_sobol_build(options);
     TrialArchive archive(options, space, finite_cardinality.has_value());
     pfh::detail::EarlyStop early_stop(options.no_improvement_trials, options.fail_fast,
                                       options.direction == Direction::kMinimize);
@@ -4533,6 +4548,8 @@ StudyResult run_in_folder(PreparedStudy& prepared, pfh::study::StudyWriter& fold
          options.direction == Direction::kMinimize},
         part, points.proposer(), pruner, points.tried());
     study::note_strategy(session, strategy);
+    study::note_sobol_builds(session, options);
+    warn_sobol_build(options);
 
     auto committed = StudyClock::now();
     const auto commit = [&](bool last, bool may_join) {

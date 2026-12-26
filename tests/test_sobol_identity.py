@@ -1,8 +1,9 @@
 """Sobol numeric build identity: bound to the generated compile commands, fail-closed otherwise.
 
 Usage: test_sobol_identity.py REPOSITORY_ROOT DLIB_SOURCE_DIR [--list] [--only TOKEN[,TOKEN...]]
+       test_sobol_identity.py --resume WRITER READER PLUGIN [--both-current]
 
-Without options every scenario runs, in the same order as before. `--list` prints the scenario
+Without options every scenario runs. `--list` prints the scenario
 tokens of this host (one per line, nothing is run); `--only` runs just the named tokens, in plan
 order, and ends with PASS-PARTIAL instead of PASS.
 
@@ -11,15 +12,19 @@ C++ translation unit and each C translation unit of the portable-math target. Th
 independent implementation of the declared normalization rule (imported from the return-statistics
 identity test, which owns the rule's test copy) and compares it with the generator's output, on
 synthetic compilation databases (the generator is a pure function of its inputs), on configured
-fixture projects, and on copies of the real project. It checks the build binding only. It does not
-prove arithmetic, repeat or worker-count invariance, and it does not replace the reference-value
-proofs or the measured-pair qualification.
+fixture projects, and on copies of the real project. The resume scenario checks two bound native
+builds with the same plugin; --resume accepts an existing pair with study folders and the fake
+strategy with its adjacent manifest.json. Use --both-current when both binaries can read build
+histories, to test the return to the writer too. This does not prove arithmetic, repeat or
+worker-count invariance, and it does not replace the reference-value proofs or the measured-pair
+qualification.
 """
 
 from __future__ import annotations
 
 import importlib.util
 import json
+import math
 import os
 import re
 import shlex
@@ -1316,6 +1321,257 @@ def scenario_real_core(repository, dlib, base, generator):
           f"({'integrated' if integrated else 'snippet appended'} tree)")
 
 
+def scenario_resume(base, dlib, generator):
+    build = base / "native"
+    native = build / "bin/pineforge-hpo-native"
+    writer = base / "writer"
+    engine = os.environ.get("PINEFORGE_ENGINE_ROOT", REPOSITORY / "external/pineforge-engine")
+    configure(REPOSITORY, build, f"-DFETCHCONTENT_SOURCE_DIR_DLIB={dlib}",
+              f"-DPINEFORGE_ENGINE_ROOT={engine}", "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+              "-DCMAKE_C_COMPILER_LAUNCHER=", "-DCMAKE_CXX_COMPILER_LAUNCHER=",
+              "-DCMAKE_C_FLAGS=-fno-strict-aliasing", generator=generator)
+    run(["cmake", "--build", build, "-j4", "--target", "pineforge-hpo-native",
+         "pineforge_hpo_fake_strategy"])
+    shutil.copy2(native, writer)
+    configure(REPOSITORY, build, "-DCMAKE_C_FLAGS=", generator=generator)
+    run(["cmake", "--build", build, "-j4", "--target", "pineforge-hpo-native"])
+    suffix = "dylib" if sys.platform == "darwin" else "so"
+    plugin = build / "lib" / f"fake_strategy.{suffix}"
+    check_resume(base, writer, native, plugin, both_current=True)
+
+
+def check_resume(base, writer, reader, plugin, *, both_current=False):
+    manifest = plugin.with_name("manifest.json")
+    fixture = HERE / "fixtures/fake-input-manifest.json"
+    require(manifest.is_file() and
+            json.loads(manifest.read_bytes()) == json.loads(fixture.read_bytes()),
+            f"{plugin} needs the fake strategy's input manifest beside it")
+    bars = base / "bars.csv"
+    bars.write_text("timestamp,open,high,low,close,volume\n"
+                    "1700000000000,100,102,99,101,10\n1700000060000,101,103,100,102,11\n")
+    length = ("--int-dim", "Length", "1", "100", "1")
+    for name, space in (
+        ("integer", length),
+        ("real", (*length, "--real-dim", "Level", "1", "10", "continuous")),
+        ("stepped", (*length, "--real-dim", "Level", "1", "2", "0.25")),
+        ("log-real", (*length, "--log-real-dim", "Level", "0.001", "1000")),
+        ("log-integer", ("--log-int-dim", "Length", "1", "100")),
+    ):
+        directory = base / name
+        directory.mkdir()
+        check_history(directory, writer, reader, plugin, bars, space, name != "integer", both_current)
+        print(f"PASS: Sobol {name} continuation across builds")
+
+
+def descriptor_digest(result):
+    block = result["sobol"]
+    fields = {key: block[key] for key in ("contract", "columns", "numeric_build_identity",
+                                          "scramble", "seed", "word_bits")}
+    fields.update(implementation=result["sampler_implementation"], space_hash=result["space_hash"],
+                  mapper_contract=block["mapper"]["contract"],
+                  mapper_revision=block["mapper"]["revision"],
+                  table_subset_sha256=block["table"]["subset_sha256"])
+    return sha256_text(json.dumps(fields, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
+
+
+def check_history(directory, writer, reader, plugin, bars, space, numeric, both_current):
+    notice = ("pineforge-hpo-native: Sobol is continuing with a different numeric build. "
+              "New points may differ from what the earlier build would have proposed.")
+
+    def part(native, *options, count=2, warning=False, refused=False):
+        command = [native, "run", "--strategy", plugin, "--ohlcv", bars, "--input-tf", "1",
+                   "--script-tf", "5", "--bar-magnifier", "true", "--magnifier-samples", "6",
+                   "--magnifier-distribution", "triangle", "--objective", "metrics.all.net_profit",
+                   "--sampler", "sobol", "--seed", "9", "--workers", "1", "--batch-size", "1",
+                   "--max-trials", str(count), "--trials-out", "all", *space, *options]
+        done = run(command, check=False)
+        require(done.returncode == (4 if refused else 0),
+                f"{directory.name} {options}: exit {done.returncode}: {done.stderr}")
+        result = json.loads(done.stdout)
+        notices = [line for line in done.stderr.splitlines()
+                   if line.startswith("pineforge-hpo-native: ") and "numeric build" in line.lower()]
+        require(notices == ([notice] if warning else []),
+                f"{directory.name} {options}: expected {int(warning)} Sobol warning: {done.stderr!r}")
+        if refused:
+            require(not result["ok"] and "trials" not in result
+                    and result["failure"]["code"] == "hpo_warm_start_rejected", done.stdout)
+            return
+        require(result["ok"] and len(result["trials"]) == count
+                and all(row["status"] == "ok" for row in result["trials"]), done.stdout)
+        if "--study-dir" in options:
+            folder = options[options.index("--study-dir") + 1]
+            manifest = json.loads((folder / "study.json").read_bytes())
+            entry, = (item for item in manifest["files"] if item["kind"] == "state")
+            saved = folder / entry["name"]
+            state = json.loads(saved.read_bytes())
+            require(sha256_file(saved) == entry["sha256"]
+                    and state["study_id"] == manifest["study_id"]
+                    and state["next_id"] == result["sobol"]["next_index"]
+                    and state["sampler"] == (result["sobol"]["numeric_build_identity"] or "")
+                    and state["inexact_from"] == result["study_folder"]["inexact_from"]
+                    and state["notes"].get("sobol_builds") == result.get("sobol_builds"),
+                    f"{folder}: saved Sobol state differs from the reported history")
+        return result
+
+    first = directory / "first.json"
+    parent = directory / "parent.json"
+    part(writer, "--output", first)
+    prior = part(writer, "--warm-start", first, "--output", parent)
+    whole = part(reader, count=12)
+    old = prior["sobol"]["numeric_build_identity"]
+    new = whole["sobol"]["numeric_build_identity"]
+    if numeric:
+        pattern = r";build_sha256:[0-9a-f]{64};"
+        before, occurrences = re.subn(pattern, ";", old)
+        require(old != new and occurrences == 1 and re.subn(pattern, ";", new) == (before, 1),
+                "expected only the bound Sobol build digest to change")
+    else:
+        require(old is None and new is None, "ordinary integer acquired a numeric identity")
+    expected = whole["trials"]
+    columns = ["Length", "Level"] if "Level" in space else ["Length"]
+    require(whole["sobol"]["columns"] == columns, "unexpected Sobol dimensions")
+    for name in columns:
+        require(len({row["parameters"][name] for row in expected}) > 1,
+                f"the uninterrupted run never varied {name}")
+    require(len({row["objective"] for row in expected}) > 1
+            and all(row["total_trades"] == row["parameters"]["Length"] for row in expected),
+            "the fake strategy did not score the proposed lengths")
+    require(json.loads(parent.read_bytes()) == prior
+            and prior["sobol"]["identity"] == descriptor_digest(prior)
+            and whole["sobol"]["identity"] == descriptor_digest(whole)
+            and prior["space_hash"] == whole["space_hash"]
+            and [row["trial_id"] for row in expected] == list(range(12))
+            and prior["warm_start_trials"] + prior["trials"] == expected[:4],
+            "the two builds disagree on the history")
+    for result in (prior, whole):
+        require("sobol_builds" not in result and "sobol_builds_sha256" not in result,
+                "a single build acquired transition metadata")
+
+    def reject(document, label):
+        damaged = directory / f"{label}.json"
+        damaged.write_text(json.dumps(document))
+        part(reader, "--warm-start", damaged, refused=True)
+
+    broken = json.loads(parent.read_bytes())
+    broken["sobol"]["identity"] = whole["sobol"]["identity"] if numeric else "0" * 64
+    reject(broken, "wrong-digest")
+    broken = json.loads(parent.read_bytes())
+    broken["sobol"]["mapper"]["revision"] += 1
+    broken["sobol"]["identity"] = descriptor_digest(broken)
+    reject(broken, "other-mapper")
+    broken = json.loads(parent.read_bytes())
+    broken["seed"] += 1
+    broken["sobol"]["seed"] = str(broken["seed"])
+    broken["sobol"]["identity"] = descriptor_digest(broken)
+    reject(broken, "other-seed")
+    broken = json.loads(parent.read_bytes())
+    broken["sobol"]["next_index"] = str(int(broken["sobol"]["next_index"]) + 1)
+    reject(broken, "wrong-next-index")
+    if numeric:
+        broken = json.loads(parent.read_bytes())
+        require(";round:nearest;" in old, "missing rounding mode")
+        broken["sobol"]["numeric_build_identity"] = old.replace(";round:nearest;", ";round:down;")
+        broken["sobol"]["identity"] = descriptor_digest(broken)
+        reject(broken, "other-rounding")
+        broken = json.loads(parent.read_bytes())
+        broken["sobol"]["numeric_build_identity"] = re.sub(pattern, ";build_sha256:invalid;", old)
+        broken["sobol"]["identity"] = descriptor_digest(broken)
+        reject(broken, "invalid-build-digest")
+    broken = json.loads(parent.read_bytes())
+    broken["trials"].append(broken["trials"][0])
+    broken["trials_completed"] += 1
+    reject(broken, "repeated-id")
+    broken = json.loads(parent.read_bytes())
+    broken["trials"].pop(0)
+    broken["trials_completed"] -= 1
+    reject(broken, "gap-claimed-exact")
+    for section in ("warm_start_trials", "trials"):
+        broken = json.loads(parent.read_bytes())
+        point = broken[section][0]["parameters"]
+        if "Level" in point:
+            if "--real-dim" in space and space[-1] != "continuous":
+                grid = json.loads(parent.read_bytes())
+                grid[section][0]["parameters"]["Level"] = next(
+                    row["parameters"]["Level"] for row in expected
+                    if row["parameters"]["Level"] != point["Level"])
+                reject(grid, f"wrong-grid-point-{section}")
+            point["Level"] = math.nextafter(point["Level"], 0.0 if point["Level"] > 1 else 2.0)
+        else:
+            point["Length"] = point["Length"] % 100 + 1
+        reject(broken, f"wrong-point-{section}")
+
+    builds = [{"from_id": "0", "numeric_build_identity": old},
+              {"from_id": "4", "numeric_build_identity": new}] if numeric else []
+
+    def build_sum(entries):
+        return sha256_text(json.dumps(entries, sort_keys=True, separators=(",", ":")))
+
+    def check_part(result, start, *, in_folder=False, reference=whole, history=builds):
+        block = result["sobol"]
+        require(block["identity"] == reference["sobol"]["identity"] == descriptor_digest(result)
+                and block["numeric_build_identity"] == reference["sobol"]["numeric_build_identity"]
+                and (block["first_index"], block["next_index"]) == (str(start), str(start + 2))
+                and result["trials"] == expected[start:start + 2], f"wrong part at {start}")
+        if numeric:
+            require(result["sobol_builds"] == history, f"lost build history at {start}")
+            require(result["sobol_builds_sha256"] == build_sum(history), "wrong build checksum")
+        else:
+            require("sobol_builds" not in result and "sobol_builds_sha256" not in result,
+                    "integer continuation acquired build metadata")
+        if in_folder:
+            info = result["study_folder"]
+            require(info["all_trials"] == str(start + 2) and info["exact"] is (not numeric)
+                    and info["inexact_from"] == ("4" if numeric else None)
+                    and ("numeric build" in (info["inexact_reason"] or "")) == numeric
+                    and block["exact_stream"] is (not numeric), f"wrong folder history: {info}")
+        else:
+            require(result["warm_start_trials"] == expected[:start] and block["exact_stream"],
+                    f"wrong inherited stream at {start}")
+
+    original = parent
+    for start in (4, 6):
+        output = directory / f"child-{start}.json"
+        child = part(reader, "--warm-start", parent, "--output", output,
+                     warning=numeric and start == 4)
+        check_part(child, start)
+        require(json.loads(output.read_bytes()) == child, "the saved JSON differs from stdout")
+        parent = output
+    if numeric:
+        broken = json.loads(parent.read_bytes())
+        broken["sobol_builds"][1]["from_id"] = "3"
+        reject(broken, "damaged-build-boundary")
+        broken["sobol_builds"][1]["from_id"] = "0"
+        broken["sobol_builds_sha256"] = build_sum(broken["sobol_builds"])
+        reject(broken, "duplicate-build-boundary")
+        broken = json.loads(parent.read_bytes())
+        broken["sobol_builds"].pop(0)
+        broken["sobol_builds_sha256"] = build_sum(broken["sobol_builds"])
+        reject(broken, "missing-first-build")
+    for source, start in ((original, 4), (parent, 8)):
+        folder = directory / f"imported-{start}"
+        taken = part(reader, "--warm-start", source, "--study-dir", folder,
+                     warning=numeric and start == 4)
+        check_part(taken, start, in_folder=True)
+        check_part(part(reader, "--study-dir", folder), start + 2, in_folder=True)
+    existing = directory / "existing"
+    initial = part(writer, "--study-dir", existing, count=4)
+    require(initial["trials"] == expected[:4] and initial["study_folder"]["exact"]
+            and initial["sobol"]["identity"] == prior["sobol"]["identity"],
+            "the existing folder did not start with the writer's history")
+    check_part(part(reader, "--study-dir", existing, warning=numeric), 4, in_folder=True)
+    check_part(part(reader, "--study-dir", existing), 6, in_folder=True)
+    if both_current and numeric:
+        returned = builds + [dict(builds[0], from_id="8")]
+        back = part(writer, "--study-dir", existing, warning=True)
+        check_part(back, 8, in_folder=True, reference=prior, history=returned)
+        again = directory / "returned.json"
+        back = part(writer, "--warm-start", parent, "--output", again, warning=True)
+        check_part(back, 8, reference=prior, history=returned)
+        require(json.loads(again.read_bytes()) == back, "the saved return differs from stdout")
+        last = part(writer, "--warm-start", again)
+        check_part(last, 10, reference=prior, history=returned)
+
+
 def available_generators():
     found = []
     if shutil.which("make"):
@@ -1354,12 +1610,24 @@ def scenario_plan(dlib, generators):
         steps.append((f"real_core:{GENERATOR_TOKEN[generator]}",
                       lambda base, g=generator: scenario_real_core(
                           REPOSITORY, dlib, base / g.replace(" ", "-"), g)))
+    steps.append(("resume", lambda base: scenario_resume(base, dlib, generators[0])))
     return steps
 
 
 def main():
     global REPOSITORY
     arguments = sys.argv[1:]
+    if arguments and arguments[0] == "--resume":
+        both_current = arguments[-1] == "--both-current"
+        if both_current:
+            arguments.pop()
+        if len(arguments) != 4:
+            print(__doc__)
+            return 2
+        with tempfile.TemporaryDirectory(prefix="pfh-sobol-") as temporary:
+            check_resume(Path(temporary), *(Path(path).resolve() for path in arguments[1:]),
+                         both_current=both_current)
+        return 0
     listing = "--list" in arguments
     arguments = [argument for argument in arguments if argument != "--list"]
     only = None

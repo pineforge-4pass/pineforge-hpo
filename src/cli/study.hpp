@@ -142,6 +142,8 @@ struct Options {
     std::shared_ptr<const detail::SobolDescriptor> sobol_descriptor;
     std::uint64_t sobol_first_index = 0;
     bool sobol_parent_exact = true;
+    detail::Json sobol_builds = detail::array_json();
+    bool sobol_build_changed = false;
     // Return-statistics series named by an objective, constraint or recorded metric.
     bool return_stats_bar = false;
     bool return_stats_monthly = false;
