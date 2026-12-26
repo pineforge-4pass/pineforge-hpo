@@ -18,6 +18,7 @@ import math
 from pathlib import Path
 import sys
 import unittest
+import warnings
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "python"))
@@ -34,7 +35,9 @@ CONSTRAINED = "constrained_s2_n4.json"
 UNEVEN = "uneven_s2_n3.json"
 UNEVEN_S4 = "uneven_s4_n3.json"
 
-IDENTITY = "pineforge-hpo-return-blocks-build/v1:sha256:" + "0" * 64
+IDENTITY_PREFIX = "pineforge-hpo-return-stats-build/v2:sha256:"
+IDENTITY = IDENTITY_PREFIX + "0" * 64
+OTHER_IDENTITY = IDENTITY_PREFIX + "1" * 64
 DATASET = "dataset-identity-a"
 OTHER_DATASET = "dataset-identity-b"
 FIRST_BOUNDARY_MS = 1_600_000_000_000
@@ -781,12 +784,11 @@ class DeterminismTests(unittest.TestCase):
         in what order the parts come and whether a part holds no row do not move a number, so the
         result is byte for byte the result of the rows as one part.
 
-        Every part declares the same object here (a difference between parts refuses, tested in
-        the refusal tests). The tables are the S = 4 table and the table with ties, with the
-        lambda list requested so the whole result is compared.
+        Every part declares the same object here. The tables are the S = 4 table and the table
+        with ties, with the lambda list requested so the whole result is compared.
 
         Not a refusal test, so no mutation check is claimed: the independence is structural (the
-        rows are pooled by trial id and the declared objects must be equal), and this test guards
+        rows are pooled by trial id and the declared objects are equal), and this test guards
         it against a later rewrite.
         """
         for name, size in ((S4, 4), (TIE, 2)):
@@ -871,7 +873,7 @@ class DeterminismTests(unittest.TestCase):
         result = run_pbo(rows, 2, F4)
         self.assertEqual(result["return_blocks_sha256"], expected)
         other = block_object([2, 2])
-        other["numeric_build_identity"] = IDENTITY + "-other"
+        other["numeric_build_identity"] = OTHER_IDENTITY
         moved = run_pbo(rows, 2, F4, return_blocks=other)
         self.assertNotEqual(moved["return_blocks_sha256"], expected)
         self.assertEqual(moved["input_sha256"], result["input_sha256"])
@@ -1545,6 +1547,8 @@ class RefusalTests(unittest.TestCase):
             del result[key]
             return result
 
+        merged = without("numeric_build_identity")
+        merged["numeric_build_identities"] = [IDENTITY, OTHER_IDENTITY]
         times = block_object([2, 2])["boundary_time_ms"]
         cases = [
             ("not a mapping", ["x"], "pbo_input_invalid", ()),
@@ -1574,6 +1578,18 @@ class RefusalTests(unittest.TestCase):
                 changed(boundary_time_ms=[times[2], times[1], times[0]]),
                 "pbo_input_invalid",
                 (),
+            ),
+            (
+                "identity is missing",
+                without("numeric_build_identity"),
+                "pbo_input_invalid",
+                ("numeric_build_identity",),
+            ),
+            (
+                "a part declares multiple builds",
+                merged,
+                "pbo_input_invalid",
+                ("numeric_build_identity", "numeric_build_identities"),
             ),
             (
                 "identity is empty",
@@ -1776,44 +1792,63 @@ class RefusalTests(unittest.TestCase):
                 )
 
     def test_pbo_identity_mismatch(self) -> None:
-        """Controls clause 3.5 (the identity differs between parts) -> `pbo_identity_mismatch`.
+        """A different reducer build warrants a warning, even on a part with no rows.
 
-        The identity is `numeric_build_identity`: the build that reduced the rows. Two parts
-        declare objects that agree in K, n_b and the window and differ in the build: the call
-        refuses, naming the key `numeric_build_identity` and no trial, whichever part comes first
-        and when the part of the other build holds no row. The same two parts with equal objects
-        are the positive control, and their result is byte for byte the result of the rows as one
-        part.
-
-        Mutation: deleting the `("numeric_build_identity", "pbo_identity_mismatch")` entry of
-        `_CONTEXT_FIELDS` lets the parts be accepted and fails every refusal case.
+        The moments are unchanged, so both ordered splits must give the same results. Only
+        the digest of the declared object depends on the set of builds (clause 3.6).
         """
         rows = self.rows()
         shared = block_object([2, 2])
         other = block_object([2, 2])
-        other["numeric_build_identity"] = IDENTITY + "-other"
-        reference = canonical_bytes(run_pbo(self.rows(), 2, F4, with_lambdas=True))
+        other["numeric_build_identity"] = OTHER_IDENTITY
         equal = [(shared, rows[:2]), (block_object([2, 2]), rows[2:])]
-        self.assertEqual(
-            canonical_bytes(run_parts(equal, 2, F4, with_lambdas=True)), reference
-        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            reference = run_pbo(self.rows(), 2, F4, with_lambdas=True)
+            agreed = run_parts(equal, 2, F4, with_lambdas=True)
+        self.assertEqual(canonical_bytes(agreed), canonical_bytes(reference))
+        self.assertNotIn("numeric_build_identities", agreed)
+        third = dict(shared, numeric_build_identity=IDENTITY_PREFIX + "2" * 64)
+        split = [(shared, rows[:2]), (other, rows[2:])]
+        mixed = [(other, rows[2:]), (shared, rows[:1]), (third, rows[1:2]), (other, [])]
+        pair = [IDENTITY, OTHER_IDENTITY]
+        trio = [*pair, third["numeric_build_identity"]]
         cases = [
-            ("the other build is second", [(shared, rows[:2]), (other, rows[2:])]),
-            ("the other build is first", [(other, rows[2:]), (shared, rows[:2])]),
-            ("the other build holds no row", [(shared, rows), (other, [])]),
+            ("the other build is second", split, pair),
+            ("the other build is first", split[::-1], pair),
+            ("the other build holds no row", [(shared, rows), (other, [])], pair),
+            ("three builds, one repeated", mixed, trio),
+            ("the same builds in reverse", mixed[::-1], trio),
         ]
-        for name, parts in cases:
+        for name, parts, identities in cases:
             with self.subTest(case=name):
-                error = self.refused(
-                    "pbo_identity_mismatch",
-                    lambda parts=parts: run_parts(parts, 2, F4),
-                    (),
-                )
-                self.assertEqual(error.names, ("numeric_build_identity",))
-                self.assertIsNone(error.coverage)
+                provenance = block_object([2, 2])
+                del provenance["numeric_build_identity"]
+                provenance["numeric_build_identities"] = identities
+                expected = canonical_bytes(provenance)
+                with self.assertWarnsRegex(UserWarning, "numeric_build_identity"):
+                    table = pbo_module.load_moment_table(parts, S=2, roster=[0, 1, 2])
+                self.assertEqual(table.return_blocks_json.encode("ascii"), expected)
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    result = run_parts(parts, 2, F4, with_lambdas=True)
+                self.assertEqual(len(caught), 1)
+                self.assertIsInstance(caught[0].message, UserWarning)
+                message = str(caught[0].message)
+                self.assertIn("numeric_build_identity", message)
+                self.assertRegex(message, "(?i)differ|mismatch")
+                digest = hashlib.sha256(expected).hexdigest()
+                self.assertNotEqual(digest, reference["return_blocks_sha256"])
+                self.assertEqual(result.get("numeric_build_identities"), identities)
                 self.assertEqual(
-                    error.refusals,
-                    ({"code": "pbo_identity_mismatch", "count": 1, "ids": ()},),
+                    canonical_bytes(result),
+                    canonical_bytes(
+                        dict(
+                            reference,
+                            return_blocks_sha256=digest,
+                            numeric_build_identities=identities,
+                        )
+                    ),
                 )
 
     def test_pbo_return_blocks_mismatch(self) -> None:
@@ -1849,20 +1884,10 @@ class RefusalTests(unittest.TestCase):
         self.assertEqual(run_parts(agreeing, 2, UNEVEN)["status"], "ok")
 
     def test_every_key_of_the_declared_object_is_compared_between_parts(self) -> None:
-        """Controls clause 3.5 (no difference between parts may pass): each key of the declared
-        object is either fixed by the check that every object passes (the contract, the series
-        and S) or compared between parts, so a key that is added to `DECLARED_OBJECT_KEYS`
-        without a comparison is caught here.
+        """Controls clause 3.5: only a difference in reducer build can pass with a warning.
 
-        One variant of the base object (blocks of 2 and 3 intervals) for each key that two
-        objects that both pass the check can differ in: K (with the layout and the window that
-        follow from it), n_b (same K and window), the window, the build identity and the dataset
-        identity. Each pair refuses with the code of its key and names that key. The keys that
-        the variants name, with the three fixed ones, are exactly `DECLARED_OBJECT_KEYS`.
-
-        Mutation: deleting any one entry of `_CONTEXT_FIELDS` fails the variant of its key;
-        adding a key to `DECLARED_OBJECT_KEYS` (and a value for it to `block_object`) without a
-        variant here fails the last assertion.
+        A build difference must not hide a different contract, dataset, layout or window.
+        Together with the fixed contract, series and S, these comparisons cover every key.
         """
         rows = self.uneven_rows()
         base = block_object([2, 3])
@@ -1872,25 +1897,34 @@ class RefusalTests(unittest.TestCase):
         window["boundary_time_ms"] = [
             time + INTERVAL_MS for time in base["boundary_time_ms"]
         ]
-        build = block_object([2, 3])
-        build["numeric_build_identity"] = IDENTITY + "-other"
+        build = dict(base, numeric_build_identity=OTHER_IDENTITY)
+        incompatible = dict(build, contract="pineforge-hpo-return-blocks/v2")
+        self.refused(
+            "pbo_return_blocks_mismatch",
+            lambda: run_parts([(base, rows[:2]), (incompatible, rows[2:])], 2, UNEVEN),
+            (),
+        )
         dataset = block_object([2, 3])
         dataset["dataset_identity"] = OTHER_DATASET
         variants = [
             ("K", block_object([3, 3]), "pbo_dataset_mismatch"),
             ("n_b", layout, "pbo_return_blocks_mismatch"),
             ("boundary_time_ms", window, "pbo_window_mismatch"),
-            ("numeric_build_identity", build, "pbo_identity_mismatch"),
             ("dataset_identity", dataset, "pbo_dataset_mismatch"),
         ]
         for key, variant, code in variants:
-            with self.subTest(key=key):
-                parts = [(base, rows[:2]), (variant, rows[2:])]
-                error = self.refused(
-                    code, lambda parts=parts: run_parts(parts, 2, UNEVEN), ()
-                )
-                self.assertIn(key, error.names)
-        compared = {key for key, _, _ in variants}
+            for identity in (IDENTITY, OTHER_IDENTITY):
+                with self.subTest(key=key, identity=identity):
+                    changed = dict(variant, numeric_build_identity=identity)
+                    parts = [(base, rows[:2]), (changed, rows[2:])]
+                    error = self.refused(
+                        code, lambda parts=parts: run_parts(parts, 2, UNEVEN), ()
+                    )
+                    self.assertIn(key, error.names)
+        parts = [(base, rows[:2]), (build, rows[2:])]
+        with self.assertWarnsRegex(UserWarning, "numeric_build_identity"):
+            self.assertEqual(run_parts(parts, 2, UNEVEN)["status"], "ok")
+        compared = {key for key, _, _ in variants} | {"numeric_build_identity"}
         self.assertEqual(
             compared | {"contract", "series", "S"}, set(pbo_module.DECLARED_OBJECT_KEYS)
         )
@@ -2033,6 +2067,23 @@ class RefusalTests(unittest.TestCase):
         )
         sums = fields["sums"]
         m2s = fields["m2"]
+        context = json.loads(fields["return_blocks_json"])
+        del context["numeric_build_identity"]
+        for identities in (
+            [IDENTITY],
+            [IDENTITY, IDENTITY],
+            [OTHER_IDENTITY, IDENTITY],
+            ["", IDENTITY],
+            [IDENTITY, []],
+        ):
+            with self.subTest(identities=identities):
+                context["numeric_build_identities"] = identities
+                invalid = dict(fields, return_blocks_json=json.dumps(context))
+                self.refused(
+                    "pbo_input_invalid",
+                    lambda invalid=invalid: pbo_module.MomentTable(**invalid),
+                    (),
+                )
         cases = [
             ("no trials", dict(trial_ids=(), sums=(), m2=()), "pbo_too_few_trials", ()),
             (

@@ -1940,9 +1940,15 @@ class _ResultJson:
 _ONE_STOP_SECONDS = 1.0
 
 
+class _StopState:
+    def __init__(self) -> None:
+        self.first: tuple[int, float] | None = None
+        self.kill_requested = False
+
+
 @contextlib.contextmanager
 def _native_process(
-    command: Sequence[str], **options: Any
+    command: Sequence[str], *, stop: _StopState | None = None, **options: Any
 ) -> Iterator[subprocess.Popen]:
     """Start the native runner, and pass Ctrl-C and SIGTERM on to it while it runs.
 
@@ -1953,18 +1959,20 @@ def _native_process(
     program is killed and can pass nothing on.
     """
     process: subprocess.Popen | None = None
-    stop: tuple[int, float] | None = None  # the first signal, and when it came
+    if stop is None:
+        stop = _StopState()
     previous: dict[int, Any] = {}
 
     def pass_on(number: int, _frame: object) -> None:
-        nonlocal stop
         now = time.monotonic()
-        if stop is None:
-            stop = (number, now)
+        if stop.first is None:
+            stop.first = (number, now)
             if process is not None:
                 process.send_signal(number)
-        elif process is not None and now - stop[1] >= _ONE_STOP_SECONDS:
+        elif process is not None and now - stop.first[1] >= _ONE_STOP_SECONDS:
             process.kill()
+            if process.returncode is None:
+                stop.kill_requested = True
 
     try:
         if threading.current_thread() is threading.main_thread():
@@ -1975,9 +1983,9 @@ def _native_process(
                     previous[number] = signal.signal(number, pass_on)
         environment = {**os.environ, "PINEFORGE_HPO_PARENT": str(os.getpid())}
         with subprocess.Popen(command, env=environment, **options) as process:
-            if stop is not None:
+            if stop.first is not None:
                 # It came while the runner was being started.
-                process.send_signal(stop[0])
+                process.send_signal(stop.first[0])
             yield process
     finally:
         for number, handler in previous.items():
@@ -2078,9 +2086,11 @@ def _run_native(
     # stdout cannot fill a pipe; drain stderr while the child runs, retaining only what
     # is asked for. Do not use communicate(), which accumulates pipe contents.
     words = _NativeWords(diagnostic_bytes)
+    stop = _StopState()
     with (
         _native_process(
             command,
+            stop=stop,
             stdout=stdout,
             stderr=subprocess.PIPE,
             bufsize=0,
@@ -2110,6 +2120,11 @@ def _run_native(
     # them can say why.
     follows = process.returncode in {0, 2, _ENDED_BY_TRIAL_EXIT}
     said = _decoded(words.untold if follows else words.everything)
+    if stop.kill_requested and process.returncode == _KILLED_EXIT:
+        said = (
+            "the second stop signal ended the search. There is no result. "
+            f"With --trials-file the finished trials are kept.\n{said}"
+        )
     return subprocess.CompletedProcess(command, process.returncode, stderr=said)
 
 

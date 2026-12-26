@@ -165,7 +165,7 @@ python3 tests/g2_oracles/pbo_oracle.py [--no-module] [--cases N] [--seed S]
      non-finite merged value, a malformed declared object or roster), `pbo_block_mismatch`,
      `pbo_resource_exceeded`, `pbo_parameter_missing`, the refusals of the parts
      (`pbo_roster_mismatch`, `pbo_return_blocks_mismatch`,
-     `pbo_dataset_mismatch`, `pbo_window_mismatch`, `pbo_identity_mismatch`: every call is one
+     `pbo_dataset_mismatch`, `pbo_window_mismatch`: every call is one
      part whose object and roster are those of its own rows, so no difference between parts or
      against the roster can arise), the row statuses other than an error row (`pbo_status_pruned`,
      `pbo_status_partial`, `pbo_non_positive_equity`), and the other ways a row can be incomplete
