@@ -356,6 +356,15 @@ unchanged as `pineforge-hpo study ...`.
 
 `info`, `plan`, `check` and `export` work while a part runs, and don't change anything.
 
+`study export --output FILE` follows symbolic links. It normally writes a temporary file beside
+the target and closes it before replacing the previous export. If reading or writing fails, the
+previous export stays intact. The replacement keeps the file's permissions and, when possible,
+its owner and group. If a writable file has several hard links, its directory is unwritable, or
+there is no room for a second file, the command checks the requested rows first, warns once on
+standard error and writes in place. An interruption or write failure then can leave the file
+incomplete under all its names. A directory or a read-only file is refused. A named pipe or
+standard output receives rows as they are read.
+
 `study plan` gives these members:
 
 | Member | Meaning |

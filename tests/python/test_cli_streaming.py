@@ -872,16 +872,16 @@ class RunStreamingTests(unittest.TestCase):
             "the system ended the search, most often because memory ran out. Use fewer "
             "workers; with --trials-file the finished trials are kept."
         )
-        for signal, said, detail in (
+        for number, said, detail in (
             (9, "", ended),
             (9, "bad plugin", "bad plugin"),
             (15, "", "no diagnostics"),
         ):
-            with self.subTest(signal=signal, said=said):
+            with self.subTest(number=number, said=said):
                 self.output = io.StringIO()
                 self.errors = io.StringIO()
                 self.prepare.return_value = (
-                    ["sh", "-c", f"printf '{said}' >&2; kill -{signal} $$"],
+                    ["sh", "-c", f"printf '{said}' >&2; kill -{number} $$"],
                     self.artifact,
                 )
                 with (
@@ -893,7 +893,7 @@ class RunStreamingTests(unittest.TestCase):
                 self.assertEqual(
                     self.errors.getvalue(),
                     "pineforge-hpo: native runner failed with exit "
-                    f"-{signal}: {detail}\n",
+                    f"-{number}: {detail}\n",
                 )
                 self._assert_clean()
 
