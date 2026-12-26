@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Times in another unit than milliseconds: the runner refuses them in every price file and as the
-start of trading, and it names the way out.
+"""The runner refuses other units in price files and converts the start of trading to milliseconds.
 
 Usage: test_price_times.py NATIVE STRATEGY [unittest arguments].
 STRATEGY is the test strategy of walk-forward.
@@ -8,6 +7,7 @@ STRATEGY is the test strategy of walk-forward.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -59,7 +59,8 @@ class PriceTimesTests(unittest.TestCase):
         path.write_text("\n".join(rows) + "\n", encoding="utf-8")
         return path
 
-    def run_study(self, timeframe: str, *options, refused: str | None = None, code=None) -> None:
+    def run_study(self, timeframe: str, *options, refused: str | None = None,
+                  code=None) -> subprocess.CompletedProcess[str]:
         """Runs one trial. `refused` is what standard error has to end with then."""
         done = subprocess.run(
             [str(item) for item in (
@@ -69,10 +70,11 @@ class PriceTimesTests(unittest.TestCase):
             capture_output=True, text=True, check=False)
         if refused is None:
             self.assertEqual(done.returncode, 0, done.stderr)
-            return
-        self.assertEqual(done.returncode, 1, done.stdout)
-        self.assertTrue(done.stderr.endswith(refused + "\n"), done.stderr)
-        self.assertEqual(json.loads(done.stdout)["failure"]["code"], code)
+        else:
+            self.assertEqual(done.returncode, 1, done.stdout)
+            self.assertTrue(done.stderr.endswith(refused + "\n"), done.stderr)
+            self.assertEqual(json.loads(done.stdout)["failure"]["code"], code)
+        return done
 
     def test_a_chart_in_another_unit(self) -> None:
         for timeframe in LENGTHS:
@@ -142,18 +144,68 @@ class PriceTimesTests(unittest.TestCase):
                             refused=f"feed OTHER:Y@{timeframe} ({path}) line 2"
                             + refusal(stamps[0], unit))
 
+    def trade_start(self, chart: Path, given: int, expected: int, unit: str | None = None):
+        done = self.run_study("240", "--ohlcv", chart, "--trade-start-ms", given)
+        result = json.loads(done.stdout)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["trials_completed"], 1)
+        (trial,) = result["trials"]
+        self.assertEqual(trial["status"], "ok")
+        self.assertIsNotNone(trial["objective"])
+        self.assertEqual(result["best_value"], trial["objective"])
+        self.assertEqual(result["applied_runtime"]["trade_start_ms"], expected)
+        notices = [line for line in done.stderr.splitlines() if "trade_start_ms" in line]
+        if unit == "before":
+            self.assertEqual(notices, [
+                f"pineforge-hpo-native: trade_start_ms {given} is neither a day nor a time "
+                "within the prices. As milliseconds it lies before the first bar, so it has no effect."
+            ])
+        else:
+            self.assertEqual(notices, [] if unit is None else [
+                f"pineforge-hpo-native: Converted trade_start_ms {given} ({unit}) to {expected} ms."
+            ])
+        return trial["total_trades"], trial["net_profit"]
+
     def test_the_start_of_trading(self) -> None:
-        chart = ("--ohlcv", self.write(times("240")))
-        middle = FIRST + 20 * LENGTHS["240"]
-        # One before the file or behind its end is still a time in milliseconds.
-        for start in (middle, FIRST - LENGTHS["1D"], FIRST + 100 * LENGTHS["1D"], 0):
-            self.run_study("240", *chart, "--trade-start-ms", start)
-        for unit, (write, way_out) in UNITS.items():
+        start = int(datetime(2024, 1, 12, tzinfo=timezone.utc).timestamp()) * 1000
+        chart = self.write(times("240", count=28, first=start - 16 * LENGTHS["240"]))
+        reference = self.trade_start(chart, start, start)
+        self.assertEqual(reference[0], 2)
+        self.assertEqual(self.trade_start(chart, 0, 0)[0], 4)
+        with self.subTest(unit="date"):
+            self.assertEqual(self.trade_start(chart, 20240112, start, "UTC date"), reference)
+        for unit, (write, _) in UNITS.items():
             with self.subTest(unit=unit):
-                self.run_study(
-                    "240", *chart, "--trade-start-ms", write(middle), code="hpo_study_spec_invalid",
-                    refused=f"trade_start_ms {write(middle)} looks like {unit}, and it is in "
-                    "milliseconds; " + way_out.format("it"))
+                self.assertEqual(self.trade_start(chart, write(start), start, unit), reference)
+        for unit, scale in (("microseconds", 1000), ("nanoseconds", 1_000_000)):
+            with self.subTest(fractional=unit):
+                self.assertEqual(self.trade_start(chart, start * scale + 1, start + 1, unit),
+                                 self.trade_start(chart, start + 1, start + 1))
+
+    def test_trade_start_milliseconds_keep_their_meaning(self) -> None:
+        chart = self.write(times("240"))
+        for start in (-5, 0, FIRST - LENGTHS["1D"], FIRST + 100 * LENGTHS["1D"]):
+            with self.subTest(start=start):
+                self.trade_start(chart, start, start)
+        self.trade_start(chart, LENGTHS["240"], LENGTHS["240"], "before")
+        near_epoch = self.write(times("240", first=0))
+        self.trade_start(near_epoch, 20251201, 20251201)
+
+    def test_trade_start_requires_a_real_calendar_day(self) -> None:
+        leap_day = int(datetime(2024, 2, 29, tzinfo=timezone.utc).timestamp()) * 1000
+        chart = self.write(times("240", first=leap_day - 3 * LENGTHS["1D"]))
+        with self.subTest(date=20240229):
+            self.assertEqual(self.trade_start(chart, 20240229, leap_day, "UTC date"),
+                             self.trade_start(chart, leap_day, leap_day))
+        # An integer that cannot name a day in this chart retains its meaning as milliseconds.
+        no_start = self.run_study("240", "--ohlcv", chart)
+        (reference,) = json.loads(no_start.stdout)["trials"]
+        self.assertEqual(reference["status"], "ok")
+        self.assertGreater(reference["total_trades"], 0)
+        for date in (20240112, 20270101, 20230229, 20240431, 20240010, 20241301, 20240100):
+            with self.subTest(date=date):
+                self.assertEqual(self.trade_start(chart, date, date, "before"),
+                                 (reference["total_trades"], reference["net_profit"]))
 
 
 if __name__ == "__main__":

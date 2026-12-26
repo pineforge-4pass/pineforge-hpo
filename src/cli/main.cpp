@@ -18,6 +18,7 @@
 #include "early_stop.hpp"
 #include "failure_json.hpp"
 #include "json.hpp"
+#include "moment.hpp"
 #include "run_room.hpp"
 #include "runner_seccomp.hpp"
 #include "say.hpp"
@@ -454,7 +455,8 @@ void print_help() {
               << "  --syminfo FILE              flat or wrapped instrument JSON\n"
               << "  --session-calendar FILE     engine session calendar JSON\n"
               << "  --input-tf TF --script-tf TF --chart-timezone TZ\n"
-              << "  --trade-start-ms MS         orders only on bars from this Unix time on\n"
+              << "  --trade-start-ms MS         orders from this Unix time in milliseconds or\n"
+              << "                              YYYYMMDD at midnight UTC (1900-2099)\n"
               << "  --aux-security-feed FILE    the chart symbol's finer CSV bars for"
                  " request.security\n"
               << "  --aux-security-input-tf TF  timeframe of these bars; both or neither\n"
@@ -2314,32 +2316,6 @@ pfh::MetricMap collect_metrics(const pfh::ReportSnapshot& report,
     return metrics;
 }
 
-// A start of trading in seconds lies before every bar, so it would do nothing, and one in
-// microseconds or nanoseconds behind them, so no trial would trade.
-void check_trade_start(std::int64_t start_ms, const pfh::Dataset& prices) {
-    constexpr std::int64_t kMost = std::numeric_limits<std::int64_t>::max() / 1000;
-    const auto within = [&](std::int64_t time) {
-        return prices.data()[0].timestamp <= time &&
-               time <= prices.data()[prices.size() - 1].timestamp;
-    };
-    const auto refuse_as = [&](const std::string& unit, const std::string& way_out) {
-        throw pfh::TypedHpoError<std::invalid_argument>(
-            "hpo_study_spec_invalid", {{"reason", "study"}},
-            "trade_start_ms " + std::to_string(start_ms) + " looks like " + unit +
-                ", and it is in milliseconds; " + way_out);
-    };
-    if (within(start_ms))
-        return;
-    if (-kMost <= start_ms && start_ms <= kMost && within(start_ms * 1000))
-        refuse_as("seconds", "multiply it by 1000");
-    if (!pfh::detail::StampUnits::too_late(start_ms))
-        return;
-    if (within(start_ms / 1000))
-        refuse_as("microseconds", "divide it by 1000");
-    if (within(start_ms / 1'000'000))
-        refuse_as("nanoseconds", "divide it by 1000000");
-}
-
 void validate_metric_identifiers(const std::vector<const pfh::MetricExpression*>& expressions) {
     const pfh::ReportSnapshot schema;
     for (const auto* expression : expressions) {
@@ -3588,7 +3564,8 @@ PreparedStudy prepare(Options options) {
         ? pfh::Dataset::load_csv(options.ohlcv, options.input_timeframe)
         : pfh::Dataset::load_bin(options.ohlcv_bin, options.verify_bin));
     if (options.trade_start_ms)
-        check_trade_start(*options.trade_start_ms, *dataset);
+        options.trade_start_ms =
+            normalize_moment_ms("trade_start_ms", *options.trade_start_ms, *dataset);
     pfh::BacktestConfiguration configuration;
     configuration.input_timeframe = options.input_timeframe;
     configuration.script_timeframe = options.script_timeframe;

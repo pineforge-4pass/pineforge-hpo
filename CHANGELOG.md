@@ -97,10 +97,15 @@
   engine's sentence on it in `read_first` at the very top, ahead of every figure.
   `pineforge-hpo run` now brings the warnings to the screen ahead of the result in any case. Before,
   the result of a search that took less than a second came first.
-- A price file with times in seconds, microseconds or nanoseconds is refused with the way out, and
-  so is one with finer bars or with those of another symbol, and a start of trading
-  (`trade_start_ms`) in such a unit. Before, the script got wrong dates, and the start had no
-  effect. For C++ callers, `Dataset::load_csv()` takes the timeframe of the bars as well.
+- A price file with times in seconds, microseconds or nanoseconds is refused with the way out,
+  including files with finer bars or those of another symbol. Before, the script got wrong dates.
+  For C++ callers, `Dataset::load_csv()` takes the timeframe of the bars as well.
+- `trade_start_ms` now reads a day such as `20251201` as midnight UTC when that time falls
+  within the chart. Before, the number was read as milliseconds in January 1970. Seconds,
+  microseconds and nanoseconds are also converted when they place the start within the chart.
+  A start between milliseconds rounds up. A number already in range as milliseconds, or one
+  that fits none of these readings, stays unchanged. The runner reports each conversion once
+  and records the milliseconds used for trading in `applied_runtime.trade_start_ms`.
 - When a study names a compiled strategy (`artifact`) with another engine inside than the one that
   is installed, `pineforge-hpo run` and `walk-forward` say so on standard error and go on. Before,
   the older engine did the work without a word.
