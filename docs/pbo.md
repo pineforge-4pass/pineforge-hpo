@@ -1,8 +1,8 @@
 # Probability of backtest overfitting (PBO) from block moments
 
 **Status:** the module, native block producer and a synthetic curve-checking route are
-implemented. Execution of the new route still needs validation. The module is a pure,
-standard-library-only reference: any faster implementation must reproduce its results bit for bit.
+implemented. Execution of the new route still needs validation. The module uses only the
+standard library. Any faster implementation must reproduce its results bit for bit.
 
 **Native input.** The native runner accepts `--pbo-blocks S` to publish a table of block moments
 (count, sum and centred second moment per block, one record per completed trial) and its
@@ -162,17 +162,19 @@ handed the parts and what each part declares, and checks what it can then see.
   Every row's `count` array must equal the `n_b` of the object of its own part. A row whose
   count differs, whatever the other rows hold, refuses with `pbo_block_mismatch` (naming its
   part when the call has several); the first row no longer defines the counts.
-* The objects of all the parts must agree: clause 3.5 refuses a `return_blocks`, dataset, window
-  or identity that differs between parts. The module compares the declared objects of the parts
-  field by field, in this order: `K` and `dataset_identity` (`pbo_dataset_mismatch`), `n_b`
-  (`pbo_return_blocks_mismatch`), `boundary_time_ms`, the window (`pbo_window_mismatch`) and
-  `numeric_build_identity` (`pbo_identity_mismatch`). A field that is not the same in every part
-  refuses before any row is read, with the code of the first such field. The refusal names every
-  differing key in `names` and has one entry per code in `refusals`; it names no trial, because
+* Parts must agree on the dataset, layout and window. The module checks, in order, `K` and
+  `dataset_identity` (`pbo_dataset_mismatch`), `n_b` (`pbo_return_blocks_mismatch`) and
+  `boundary_time_ms` (`pbo_window_mismatch`). A difference refuses before any row is read,
+  with the code of the first such field. The refusal names every differing key from this list
+  in `names` and has one entry per code in `refusals`; it names no trial, because
   no trial is the offender, and carries no coverage, because no row was examined. Every part is
   compared, also a part that holds no row, and the refusal does not depend on the order of the
   parts (only its `detail`, which names part positions, does). With one part there is nothing to
   compare.
+* If only `numeric_build_identity` differs, `pbo` and `load_moment_table` each issue one Python
+  `UserWarning` per call when merging the parts, including parts with no rows. Rounding may
+  differ between builds. PBO uses the supplied moments without adjustment. Each part still
+  needs one non-empty text identity; a missing, empty or non-text identity is `pbo_input_invalid`.
 * A contract other than `pineforge-hpo-return-blocks/v1`, a series other than `bar`, or an `S`
   other than the call's refuses with `pbo_return_blocks_mismatch`, in whichever part it is. A
   malformed object refuses with `pbo_input_invalid` and the position of its part (the first
@@ -203,10 +205,14 @@ input checks. A different spelling refuses instead of computing a number.
 
 ### The merged table
 
-`load_moment_table` returns a `MomentTable`: the rows of all the parts, sorted by trial id, with
-the one declared object that the parts agreed on. `pbo` does not accept a table; it takes the
-parts. A table has lost its parts (it holds one declared object for all its rows), so it could
-show no difference between parts, and a table built by hand is only what its builder declares.
+`load_moment_table` returns a `MomentTable` with rows sorted by trial id. Its `return_blocks_json`
+is compact, key-sorted ASCII JSON. When all parts use one build, it is their common declared
+object, unchanged. For multiple builds, `numeric_build_identities` replaces `numeric_build_identity`
+with a list of all distinct build identities in ascending string order. This list belongs only
+to the merged table. An input part cannot supply it.
+
+The table records the set of builds, not which rows came from each build. `pbo` requires the
+original parts so it can check the rows against their own declarations.
 A table checks itself whenever it is built, by whoever builds it: at least 2 trials (an empty
 table refuses with `pbo_too_few_trials`), unique ascending ids of one type, `sums` and `m2` with
 one row of `S` entries per trial, counts equal to the `n_b` of its declared object, finite
@@ -279,7 +285,8 @@ depends on them:
 | `sampler`, `early_stop`, `roster_label` | the declared sampler, whether the study had an early stop (a boolean), and the label of default D6: `diagnostic_adaptive_roster` whenever the sampler is adaptive or `early_stop` is true, else `paper_conformant` |
 | `work_estimate` | the admission figure |
 | `input_sha256` | digest of the canonical input (the rows' moments) |
-| `return_blocks_sha256` | SHA-256 of the compact, key-sorted, ASCII JSON of the validated declared object that all the parts declared |
+| `return_blocks_sha256` | SHA-256 of the merged table's `return_blocks_json` bytes. The digest covers every distinct build identity and does not depend on part order or repeated declarations of the same build. |
+| `numeric_build_identities` | Only when parts came from different builds: the distinct reducer build identities in sorted order, including parts with no rows. |
 | `coverage` | `{declared, supplied, usable}`: the trials the roster declares, the rows supplied and the declared trials whose row had no problem; equal to `N` three times in a result, because a refusal is raised otherwise |
 | `refusals` | always `[]` in a result; a refusal lists its reasons in `PboError.refusals` (see Refusals) |
 | `lambdas`, `lambda_tie_sizes` | only with `with_lambdas=True`: one entry per tied winner of each split, in the order of `iter_ordered_splits`, and the size `k` of its tie (its weight is `1/k`) |
@@ -345,10 +352,10 @@ coverage counts per reason, and the offending ids):
 * `refusals` lists every kind of problem that was found, in the order below, as
   `{"code", "count", "ids"}` (the number of rows or ids of that kind, and which); the first entry
   is the raised `code` with its `ids`. A refusal that was not found among rows has the one entry
-  of its own code (counting its ids, or 1 when it has none). A difference between parts has one
+  of its own code (counting its ids, or 1 when it has none). An incompatibility between parts has one
   entry per code, in the order of the comparison (`K`, `dataset_identity`, `n_b`,
-  `boundary_time_ms`, `numeric_build_identity`), whose `count` is the number of differing keys of
-  that code and whose `ids` are empty.
+  `boundary_time_ms`), whose `count` is the number of differing keys of that code and whose
+  `ids` are empty.
 * `coverage` is `{"declared", "supplied", "usable"}` when the rows were examined (the trials the
   roster declares, the rows supplied, and the declared trials whose row had no problem; a trial
   with more than one row is not usable), else `None`. A refusal raised after the rows were
@@ -385,7 +392,7 @@ protocol of its own.
 | `pbo_block_sizes_uneven` | the largest `n_b` minus the smallest is more than 1 (default D2) in a declared object |
 | `pbo_dataset_mismatch` | the interval count `K` or the `dataset_identity` of the declared objects differs between the parts |
 | `pbo_window_mismatch` | `boundary_time_ms` differs between the parts |
-| `pbo_identity_mismatch` | `numeric_build_identity` differs between the parts |
+| `pbo_identity_mismatch` | Retained in `CODES` for compatibility with earlier refusals. A build difference now gives a warning. |
 | `pbo_status_error` | a row has a failed-trial status: `error`, `objective_error`, `constraint_error`, `engine_error`, `trial_error` or `trial_timeout` |
 | `pbo_status_pruned` | a row has status `pruned` |
 | `pbo_status_partial` | a row has status `partial` |

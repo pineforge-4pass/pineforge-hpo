@@ -1,6 +1,6 @@
 """Probability of Backtest Overfitting (CSCV) over per-block moments: the exact stdlib reference.
 
-Post hoc and pure. The input is an N x S table of block moments, one record per trial
+The input is an N x S table of block moments, one record per trial
 (``{trial_id, status, block_returns: {status, count[S], sum[S], m2[S]}}``), never the T x N
 return matrix. ``count`` is the number of intervals in a block, ``sum`` the sum of the
 per-interval returns and ``m2`` the sum of squared deviations from the block mean. A row with
@@ -8,11 +8,11 @@ status ``ok`` or ``constraint_violation`` is computed (default D5); a failed, pr
 row, or a payload that reports a non-positive equity, refuses with a code of its own. The rows
 come in parts, each part with the result-level ``return_blocks`` object its rows were reduced
 under plus a ``dataset_identity`` that the caller states (a call with one part passes a list of
-one pair), and the caller declares the roster (the declared trial set). The module refuses
-unless the parts declare one and the same object, every row's counts equal the ``n_b`` of its
-own part's object, and the rows of all the parts together are exactly the roster. It checks what
-it is handed: the grouping of the rows into parts and the object declared for each part are the
-caller's. The module enumerates all C(S, S/2) ordered train/test splits of the S blocks, ranks
+one pair), and the caller declares the roster (the declared trial set). The parts must agree
+on the dataset, window and layout. Different reducer builds trigger a warning. Every row's
+counts must equal its part's ``n_b`` and all rows together must be exactly the roster.
+The caller groups the rows into parts and declares the object for each part.
+The module enumerates all C(S, S/2) ordered train/test splits of the S blocks, ranks
 every trial on the training blocks, and reports how the training winner ranks on the
 complementary blocks.
 
@@ -33,6 +33,7 @@ from itertools import combinations
 import json
 import math
 from typing import Any, Iterable, Iterator, Sequence
+import warnings
 
 CONTRACT = "pineforge-hpo-pbo/v1"
 ALGORITHM = "cscv-all-ordered-splits/v1"
@@ -131,9 +132,9 @@ _PRIORITY = (
     "pbo_block_mismatch",
 )
 
-# The fields in which the declared objects of two parts can differ (contract clause 3.5), with the
-# code of each difference. K comes first: a different interval count is a different dataset (and
-# changes n_b with it), and so is a different dataset identity; the same K with other counts is a
+# The fields whose differences prevent merging two parts, with the code of each difference.
+# K comes first: a different interval count is a different dataset (and changes n_b with it),
+# and so is a different dataset identity; the same K with other counts is a
 # different block layout. The contract, the series and S are not listed: every declared object
 # must carry the fixed contract and series and the S of the call, so they cannot differ between
 # parts that were accepted one by one.
@@ -142,7 +143,6 @@ _CONTEXT_FIELDS = (
     (DATASET_IDENTITY_KEY, "pbo_dataset_mismatch"),
     ("n_b", "pbo_return_blocks_mismatch"),
     ("boundary_time_ms", "pbo_window_mismatch"),
-    ("numeric_build_identity", "pbo_identity_mismatch"),
 )
 _COUNT_LIMIT = 1 << 53
 
@@ -220,7 +220,8 @@ class MomentTable:
 
     ``counts`` is common to every row and equals ``n_b`` of the declared object. ``sums[i][b]``
     and ``m2[i][b]`` belong to trial ``trial_ids[i]`` and block ``b``. ``return_blocks_json`` is
-    the text of the declared object that every part declared.
+    the common declaration as JSON. For mixed builds, ``numeric_build_identities`` lists
+    the distinct identities in sorted order in place of ``numeric_build_identity``.
 
     The table checks itself whenever it is built, whoever builds it: at least 2 trials, unique
     ascending ids of one type, arrays of the right lengths, counts equal to ``n_b``, finite
@@ -556,11 +557,10 @@ def _check_parts(parts: Any, S: int) -> list[tuple[dict[str, Any], Any]]:
     A part is a ``(declared object, rows)`` pair: the result-level ``return_blocks`` object the
     rows of the part were reduced under, and the rows. A malformed object refuses at once (the
     first part, in the order given, whose object is malformed). Then the objects are compared
-    with each other (contract clause 3.5: ``return_blocks``, dataset, window or identity must not
-    differ between parts): a difference refuses before any row is read, with the code of the
-    first field that differs, every field that differs in ``names`` and one entry per code in
-    ``refusals``. It names no trial id, because no trial is the offender, and no coverage,
-    because no row has been examined.
+    for differences in dataset, layout or window. A difference refuses before any row is read.
+    The error carries the code of the first such field, all differing fields from this check
+    in ``names`` and one entry per code in ``refusals``. It names no trial id, because no
+    trial is the offender, and no coverage, because no row has been examined.
     """
     if parts is None:
         raise PboError(
@@ -693,7 +693,26 @@ def _table_context(text: Any, S: int) -> dict[str, Any]:
         raise PboError(
             "pbo_input_invalid", "return_blocks_json is not the text of an object"
         )
-    return _check_return_blocks(document, S)
+    if "numeric_build_identities" not in document:
+        return _check_return_blocks(document, S)
+    identities = document.pop("numeric_build_identities")
+    if (
+        "numeric_build_identity" in document
+        or not isinstance(identities, list)
+        or len(identities) < 2
+        or any(not isinstance(item, str) or not item for item in identities)
+        or identities != sorted(set(identities))
+    ):
+        raise PboError(
+            "pbo_input_invalid",
+            "a mixed table needs a sorted list of at least two distinct non-empty "
+            "build identities instead of a single numeric_build_identity",
+        )
+    document["numeric_build_identity"] = identities[0]
+    context = _check_return_blocks(document, S)
+    del context["numeric_build_identity"]
+    context["numeric_build_identities"] = identities
+    return context
 
 
 def _table_ids(ids: Any) -> tuple[Any, ...]:
@@ -817,10 +836,10 @@ def load_moment_table(parts: Any, *, S: int, roster: Any = None) -> MomentTable:
     call with one part passes a list of one pair): the declared object is the result-level
     ``return_blocks`` object the rows of that part were reduced under, plus the
     ``dataset_identity`` that the caller states. ``roster`` is the declared trial set of the
-    lineage. Both are required. The declared objects of all the parts must be
-    one and the same, every row's counts must equal the ``n_b`` of its own part's object, and the
-    rows of all the parts together must be exactly the roster. Refuses with ``PboError`` and
-    never subsets: one bad row refuses the whole roster.
+    lineage. Both are required. The declarations must agree except for the reducer build:
+    different builds give one ``UserWarning``. Every row's counts must equal its part's ``n_b``,
+    and all rows together must be exactly the roster. Refuses with ``PboError`` and never
+    subsets: one bad row refuses the whole roster.
     """
     S = _check_s(S)
     declared_ids = _declared_ids(roster)
@@ -928,6 +947,17 @@ def _load_parts(parts: Any, S: int, declared_ids: tuple[Any, ...]) -> MomentTabl
     # With no refusal above there is at least one part: no part at all leaves every declared
     # trial (the roster holds at least 2) without a row, which is a roster mismatch.
     declared = checked[0][0]
+    identities = sorted({part["numeric_build_identity"] for part, _ in checked})
+    if len(identities) > 1:
+        warnings.warn(
+            "PBO parts have different numeric_build_identity values. "
+            "PBO uses the supplied block moments, but rounding may differ between builds.",
+            UserWarning,
+            stacklevel=3,
+        )
+        declared = declared.copy()
+        del declared["numeric_build_identity"]
+        declared["numeric_build_identities"] = identities
     return MomentTable(
         S=S,
         trial_ids=tuple(item for item, _, _, _ in parsed),
@@ -1127,11 +1157,11 @@ def pbo(
     ``dataset_identity`` that the caller states, and the rows are those that
     ``load_moment_table`` takes. A table is not accepted: it has lost its parts.
     ``roster`` (the declared trial set of the lineage) is required: the call refuses unless the
-    declared objects of all the parts are one and the same, every row's counts equal the ``n_b``
-    of its own part's object, and the rows of all the parts together are exactly the roster
-    (contract clause 3.5). Block sizes may differ by at most one interval (default D2); the
-    result then says ``equal_blocks: false`` and names ``block_counts``, and a larger spread
-    refuses.
+    parts agree on the dataset, layout and window, every row's counts equal its part's ``n_b``,
+    and all rows together are exactly the roster. Different reducer builds give one ``UserWarning``
+    and all contribute to ``return_blocks_sha256``. Block sizes may differ by at most one
+    interval (default D2); the result then says ``equal_blocks: false`` and names ``block_counts``.
+    A larger spread refuses.
     ``sampler`` and ``early_stop`` (the result's ``early_stop`` object, or None when it has none)
     are both required and decide the roster label of default D6.
     Per split, the training winner is the trial with the largest ranking statistic; k tied
@@ -1234,6 +1264,9 @@ def pbo(
         "coverage": dict(coverage),
         "refusals": [],
     }
+    identities = json.loads(table.return_blocks_json).get("numeric_build_identities")
+    if identities is not None:
+        result["numeric_build_identities"] = identities
     if with_lambdas:
         result["lambdas"] = lambdas
         result["lambda_tie_sizes"] = tie_sizes
