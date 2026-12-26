@@ -479,6 +479,38 @@ inline void note_strategy(Session& session, detail::Json strategy) {
     counted.push_back(std::move(strategy));
 }
 
+inline void note_sobol_builds(Session& session, cli::Options& options) {
+    if (!options.sobol_descriptor)
+        return;
+    auto& builds = options.sobol_builds;
+    auto& notes = session.notes();
+    if (const auto& previous = session.prior_sobol_build()) {
+        const auto current = options.sobol_descriptor->numeric_build_identity.value_or("");
+        if (const auto* saved = notes.find("sobol_builds")) {
+            if (!detail::sobol_detail::valid_builds(*saved, *previous, session.next_id()))
+                file_damaged(session.study().state->name, "invalid Sobol build history");
+            builds = *saved;
+        }
+        if (*previous != current) {
+            if (!detail::sobol_detail::compatible_build(*previous, current))
+                throw OtherStudy("sampler_settings", detail::sobol_refusal::kForeignBuild);
+            options.sobol_build_changed = true;
+            if (builds.items.empty() && session.inexact_from() &&
+                *session.inexact_from() < session.next_id())
+                builds.items.push_back(detail::sobol_detail::build_entry(session.next_id(), current));
+            else
+                detail::sobol_detail::change_build(builds, session.next_id(), *previous, current);
+        }
+    } else if (!builds.items.empty()) {
+        session.note_inexact(decimal_number(detail::field(builds.items.at(1), "from_id")));
+    }
+    if (builds.items.empty()) {
+        notes.members.erase("sobol_builds");
+        return;
+    }
+    notes.members["sobol_builds"] = builds;
+}
+
 // ---- the sampler ----
 
 // The sampler of a study, and the points that the study keeps for it and for the count of

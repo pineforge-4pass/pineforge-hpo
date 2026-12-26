@@ -593,6 +593,11 @@ public:
     const BestRows& best() const noexcept { return best_; }
     // From this trial on the points can be others than without a stop.
     const std::optional<std::uint64_t>& inexact_from() const noexcept { return inexact_from_; }
+    void note_inexact(std::uint64_t from) {
+        if (!inexact_from_ || from < *inexact_from_)
+            inexact_from_ = from;
+    }
+    const std::optional<std::string>& prior_sobol_build() const { return prior_sobol_build_; }
     bool no_point_left() const noexcept { return no_point_left_; }
     bool no_id_left() const noexcept { return no_id_left_; }
 
@@ -857,12 +862,16 @@ private:
         bool exact = false;
         try {
             read_state(document);
-            exact = proposer_.restore(detail::field(document, "sampler"));
+            const auto& state = detail::field(document, "sampler");
+            exact = proposer_.restore(state);
+            const auto* sampler = next_.identity.find("sampler");
+            if (sampler && sampler->value == "sobol")
+                prior_sobol_build_ = state.text();
         } catch (const std::exception& error) {
             file_damaged(name, error.what());
         }
-        if (!exact && !inexact_from_)
-            inexact_from_ = next_new_;
+        if (!exact)
+            note_inexact(next_new_);
         if (!tried_)
             return;
         // These points were proposed, but their trials have no row in a file.
@@ -995,6 +1004,7 @@ private:
     bool objective_coverage_ = true;
     BestRows best_;
     std::optional<std::uint64_t> inexact_from_;
+    std::optional<std::string> prior_sobol_build_;
     detail::Json notes_ = detail::object_json();
     bool changed_ = false;
 };

@@ -784,6 +784,20 @@ void must_reject(Function check, const std::string& message) {
     throw std::runtime_error(message);
 }
 
+void child_interrupt_export(const Path& output) {
+    pfh::study::CommandLine options;
+    options.folder = spool_directory();
+    options.output = output;
+    const std::string first = R"({"trial_id":3})";
+    pfh::study::ExportFile(options).publish([&](auto take) {
+        take(first);
+        require(std::fflush(nullptr) == 0, "cannot flush the first row");
+        if (read_file(output).rfind(first + "\n", 0) == 0)
+            ::raise(SIGKILL);
+        take(R"({"trial_id":4})");
+    });
+}
+
 void suite(const Path& self, const Path& native, const Path& plugin, const Path& root) {
     const auto csv = root / "bars.csv";
     const auto manifest = plugin.parent_path() / "manifest.json";
@@ -795,6 +809,18 @@ void suite(const Path& self, const Path& native, const Path& plugin, const Path&
     require(crash.code == -SIGKILL && read_file(crash.exit_file) == std::to_string(-SIGKILL) + "\n",
             "crash row did not preserve the work's nonzero signal exit");
     row_verdict(crash, "PASS", "deliberate SIGKILL recorded as the work's own negative exit");
+
+    const auto previous = root / "previous.jsonl";
+    const auto linked = root / "linked.jsonl";
+    write_file(previous, "{\"trial_id\":0}\n{\"trial_id\":1}\n{\"trial_id\":2}\n");
+    std::filesystem::create_hard_link(previous, checked(linked));
+    const auto interrupted = run_child(root, "interrupted-export",
+        {self.string(), "child-interrupt-export", linked.string()}, {previous, linked});
+    require(interrupted.code == -SIGKILL, "export was not interrupted after the first new row");
+    require(std::filesystem::equivalent(previous, linked), "export replaced a hard link");
+    require(read_file(previous) == "{\"trial_id\":3}\n",
+            "interrupted in-place export left old trials behind the new row");
+    row_verdict(interrupted, "PASS", "both links show only the first new row");
 
     // (a) Proves all stdout/result bytes, empty stderr and exit 0. False pass: comparing parent
     // and head only, using production renderers for expected bytes, or checking best_value only.
@@ -1084,6 +1110,10 @@ int main(int argc, char** argv) {
             ::raise(SIGKILL);
             return 99;
         }
+        if (argc == 3 && std::string(argv[1]) == "child-interrupt-export") {
+            child_interrupt_export(checked(argv[2]));
+            return 99;
+        }
         if (argc == 4 && (std::string(argv[1]) == "child-view" ||
                           std::string(argv[1]) == "child-view-blocks")) {
             child_view(checked(argv[2]), checked(argv[3]),
@@ -1108,7 +1138,7 @@ int main(int argc, char** argv) {
         require(std::filesystem::create_directory(root), "run directory already exists");
         suite(checked(argv[0]), checked(argv[1]), checked(argv[2]), root);
         write_file(root / "RUN.COMPLETE", "{\"verdict\":\"PASS\",\"tests\":["
-            "\"crash\",\"ordinary-bytes\",\"output-scope\",\"view-study\","
+            "\"crash\",\"interrupted-export\",\"ordinary-bytes\",\"output-scope\",\"view-study\","
             "\"selection\",\"lifecycle\"]}\n");
         write_file(root / "suite.exit", "0\n");
         return 0;

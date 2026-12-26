@@ -942,7 +942,9 @@ class RunStreamingTests(unittest.TestCase):
                     self._assert_clean()
                     continue
                 with self.assertRaises(cli.CliError) as caught:
-                    self._run(command, *options)
+                    self._run(
+                        command, *options, "--study-dir", str(self.root / "study")
+                    )
                 self.assertEqual(trials.read_bytes(), b'{"trial_id":0,"status":"ok"}\n')
                 self._assert_clean()
                 self.assertEqual(self.output.getvalue(), "")
@@ -950,6 +952,8 @@ class RunStreamingTests(unittest.TestCase):
                 self.assertIn("exit -9", detail)
                 self.assertIn("--trials-file", detail)
                 self.assertIn("finished trials", detail)
+                self.assertIn("--study-dir", detail)
+                self.assertIn("committed", detail)
                 if ending in ("external", "late"):
                     self.assertIn("memory ran out", detail)
                     self.assertNotIn("second", detail)
@@ -1007,6 +1011,28 @@ class RunStreamingTests(unittest.TestCase):
         published = json.loads(self.output.getvalue())
         self.assertEqual({name: published[name] for name in document}, document)
         self.assertEqual(self.errors.getvalue(), line)
+        self._assert_clean()
+
+    def test_closing_stdout_does_not_hide_the_final_warning_count(self) -> None:
+        warning = "pineforge-hpo-native: warning: a_code: Read this.\n"
+        tally = "pineforge-hpo-native: the best trial ran with a_code\n"
+        self.prepare.return_value = (
+            _native_command("--stderr", warning, "--last-stderr", tally),
+            self.artifact,
+        )
+        reader, writer = os.pipe()
+        os.close(reader)
+        with (
+            io.TextIOWrapper(os.fdopen(writer, "wb", buffering=0)) as output,
+            contextlib.redirect_stdout(output),
+            contextlib.redirect_stderr(self.errors),
+        ):
+            returned = cli.main(["run", str(self.study.spec_path)])
+        self.assertEqual(returned, 1)
+        diagnostics = self.errors.getvalue()
+        self.assertEqual(diagnostics.count(warning), 1)
+        self.assertEqual(diagnostics.count(tally), 1)
+        self.assertLess(diagnostics.index(warning), diagnostics.index(tally))
         self._assert_clean()
 
     def test_a_warning_stands_ahead_of_the_result(self) -> None:

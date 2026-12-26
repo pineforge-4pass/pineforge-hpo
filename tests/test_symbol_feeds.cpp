@@ -1,4 +1,5 @@
 #include "symbol_feeds.hpp"
+#include "moment.hpp"
 #include <pineforge/hpo/trial_executor.hpp>
 
 #include <cstdint>
@@ -18,11 +19,35 @@ void require(bool condition, const std::string& message) {
         throw std::runtime_error(message);
 }
 
+void check_window_bounds() {
+    // The gap between these two openings is not the length of either bar.
+    constexpr std::int64_t last = 1'705'363'200'000;  // January 16, 2024 UTC
+    constexpr std::int64_t end = last + 86'400'000;
+    std::vector<pf_bar_t> rows(2);
+    rows.front().timestamp = last - 4 * 86'400'000;
+    rows.back().timestamp = last;
+    const pfh::Dataset chart(std::move(rows));
+    const auto upper = [&](std::int64_t value, const std::string& frame) {
+        return pfh::cli::normalize_moment_ms("window_end_ms", value, chart, true, frame);
+    };
+    require(upper(20240117, "1D") == end && upper(end / 1000, "D") == end,
+            "the last daily bar's exclusive end was not recognised");
+    require(upper(20240117, "60") == 20240117 && upper(20240118, "1D") == 20240118,
+            "an end after the last period was mistaken for a chart time");
+    require(pfh::cli::normalize_moment_ms("window_start_ms", 20240117, chart) == 20240117,
+            "a start used the extra time reserved for an exclusive end");
+    const auto fraction = last * 1000 - 1;
+    require(upper(fraction, "60") == last - 1 &&
+                pfh::cli::normalize_moment_ms("window_start_ms", fraction, chart) == last,
+            "fractional milliseconds widened the window");
+}
+
 int main(int argc, char** argv) {
     const auto directory = std::filesystem::temp_directory_path() /
                            ("pfh-feeds-" + std::to_string(::getpid()));
     try {
         require(argc == 3, "expected complete and legacy strategy plugins");
+        check_window_bounds();
         std::filesystem::create_directories(directory);
         const auto csv = directory / "feed.csv";
         std::ofstream(csv) << "timestamp,open,high,low,close,volume\n"
