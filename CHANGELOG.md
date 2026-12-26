@@ -12,6 +12,9 @@
   goes on with threads as before and is about as fast as before. It returns to processes when
   memory gets short.
 - When `pineforge-hpo` is killed on Linux, its native runner ends too. Before, it went on alone.
+- `--warm-start` compares the numbers of another symbol's facts by value. Before, a study that
+  reads another symbol was refused when its result had been read as JSON and written again, because
+  `1.0` became `1`.
 - A list of candidates may have any length. Before, it could have 50,000 lines and 32 MiB.
 - `--warm-start` takes a JSON parent of any length: a complete result, its `trials` array or a
   trials file. Before, one above 256 MiB was refused with exit 4. A search now keeps a few words a

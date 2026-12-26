@@ -336,7 +336,20 @@ inline double symbol_number(const Json& value, const std::string& name) {
     return number;
 }
 
-inline std::string symbol_feeds_identity(const Json* record) {
+// Each number in it as its value. JSON has no word on spelling: who reads a record and writes it
+// again may write 1 for 1.0.
+inline void numbers_by_value(Json& value) {
+    if (value.kind == Json::Kind::Number)
+        value = Json::string(real_bits(value.real()));
+    for (auto& member : value.members)
+        numbers_by_value(member.second);
+    for (auto& item : value.items)
+        numbers_by_value(item);
+}
+
+// `by_value` is for two records beside each other. The digest that a result holds is of the record
+// as the runner prints it.
+inline std::string symbol_feeds_identity(const Json* record, bool by_value = false) {
     if (!record)
         return {};
     auto normalized = *record;
@@ -363,6 +376,8 @@ inline std::string symbol_feeds_identity(const Json* record) {
                 number->second = Json::string(real_bits(symbol_number(number->second, name)));
         }
     }
+    if (by_value)
+        numbers_by_value(normalized);
     return sha256(dump_json(normalized));
 }
 
@@ -375,7 +390,8 @@ inline bool symbol_feeds_deferred(const Json& current) {
 inline void validate_symbol_feeds_identity(const Json* parent, const Json& current) {
     if (symbol_feeds_deferred(current))
         return;
-    if (symbol_feeds_identity(parent) != symbol_feeds_identity(current.find("symbol_feeds")))
+    if (symbol_feeds_identity(parent, true) !=
+        symbol_feeds_identity(current.find("symbol_feeds"), true))
         throw TypedHpoError<std::runtime_error>(
             "hpo_study_spec_invalid", {{"reason", "study"}},
             "symbol feeds differ from parent (facts or feed values)");

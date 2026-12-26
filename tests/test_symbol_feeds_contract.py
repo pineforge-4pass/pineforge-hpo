@@ -535,6 +535,20 @@ def main():
         whole_process, whole_trials = run()
         whole = json.loads(whole_process.stdout)
         whole_record = whole["applied_runtime"]["symbol_feeds"]
+        # A program may read a result and write it again: 1 for 1.0 is the same number.
+        again = json.loads(whole_process.stdout)
+        for number in (1, 2):
+            for part in ("space", "applied_runtime"):
+                again[part]["symbol_feeds"]["symbols"]["BINANCE:ETHUSDT"]["facts"][
+                    "unrelated"
+                ] = number
+            again_path = directory / f"again-{number}.json"
+            again_path.write_text(json.dumps(again))
+            run(
+                "--warm-start",
+                str(again_path),
+                refused=None if number == 1 else "symbol feeds differ from parent",
+            )
         own_hash = hashlib.sha256(b"pineforge:symbol-feed:barc-close-le:v1\0")
         own_hash.update(
             struct.pack("<5dqq", 90, 105, 88, 95, 700, 1699920000000, 1700006400000)
