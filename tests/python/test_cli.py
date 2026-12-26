@@ -2312,6 +2312,13 @@ class CliTests(unittest.TestCase):
             self.assertEqual(progress.read(), b"started\n", completed.stderr)
         return completed.returncode, completed.stdout, completed.stderr
 
+    def test_runner_learns_who_started_it(self) -> None:
+        # The native runner ends when that process does: tests/test_worker_processes.py.
+        code, _, stderr = self._run_in_a_process(
+            'end = int(os.environ["PINEFORGE_HPO_PARENT"] != str(command))'
+        )
+        self.assertEqual(code, 0, stderr)
+
     def test_stop_signal_ends_the_search_and_keeps_its_result(self) -> None:
         for number in (signal.SIGINT, signal.SIGTERM):
             with self.subTest(signal=number.name):

@@ -51,6 +51,7 @@ std::string serialize_parameter_value(const ParameterValue& value) {
                         "cannot serialize a non-finite real parameter");
                 }
                 std::ostringstream out;
+                out.exceptions(std::ios_base::badbit);  // else it cuts the number off without room
                 out.imbue(std::locale::classic());
                 out << std::setprecision(std::numeric_limits<double>::max_digits10) << item;
                 return out.str();

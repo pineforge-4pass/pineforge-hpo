@@ -24,6 +24,7 @@
 #include "symbol_feeds.hpp"
 #include "trial_spool.hpp"
 #include "trial_turns.hpp"
+#include "worker_processes.hpp"
 #include "study.hpp"
 
 #include <algorithm>
@@ -59,15 +60,16 @@
 #include <utility>
 #include <vector>
 
-#ifdef PINEFORGE_HPO_PROOF_CURVES
 #include <cstring>
-#endif
-
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <poll.h>
 #include <signal.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 
 namespace pfh = pineforge::hpo;
 
@@ -188,6 +190,8 @@ struct TrialRecord {
     pfh::detail::FailureDetails failure;
     // The trial ended because memory or disk space ran out.
     bool out_of_room = false;
+    // So it did when the system killed the process of its run.
+    bool killed = false;
     bool feasible = false;
     std::optional<double> objective;
     std::vector<std::optional<double>> constraint_values;
@@ -2075,6 +2079,7 @@ TrialRecord evaluate_candidate(TrialRecord record,
                                const std::vector<std::size_t>& bar_counts,
                                const std::vector<std::optional<double>>& cuts) {
     try {
+        const RunOnThisThread working;
         auto serialized = space.serialize_candidate(record.candidate);
         for (const auto& [key, value] : options.fixed_inputs) {
             if (!serialized.emplace(key, value).second) {
@@ -2174,6 +2179,57 @@ TrialRecord evaluate_candidate(TrialRecord record,
         record.out_of_room = ended_for_room(error);
     }
     return record;
+}
+
+// What a run adds to its trial's record, between the process that it had and the study's own.
+template <class Message, class Record>
+void exchange_result(Message& message, Record& trial) {
+    message(trial.status, trial.error, trial.failure.code, trial.failure.args,
+            trial.failure.origin, trial.out_of_room, trial.feasible, trial.objective,
+            trial.constraint_values, trial.total_trades, trial.net_profit,
+            trial.input_bars_processed, trial.script_bars_processed,
+            trial.magnifier_sample_ticks_total, trial.input_tf_seconds, trial.script_tf_seconds,
+            trial.script_tf_ratio, trial.needs_aggregation, trial.metrics, trial.rung_scores,
+            trial.bars_processed_total, trial.script_bars_processed_total,
+            trial.magnifier_ticks_total, trial.pruning_cut);
+    bool has_blocks = trial.return_blocks.has_value();
+    message(has_blocks);
+    if (!has_blocks)
+        return;
+    auto blocks = trial.return_blocks.value_or(pfh::ReturnBlockMoments{});
+    auto layout = trial.return_block_layout ? *trial.return_block_layout
+                                            : pfh::ReturnBlockLayout{};
+    message(blocks.status, blocks.count, blocks.sum, blocks.m2, layout.blocks, layout.intervals,
+            layout.usable, layout.n_b, layout.boundary_time_ms);
+    if constexpr (!std::is_const_v<Record>) {
+        trial.return_blocks = std::move(blocks);
+        trial.return_block_layout =
+            std::make_shared<const pfh::ReturnBlockLayout>(std::move(layout));
+    }
+}
+
+void name_run_without_room(TrialRecord& record, const char* error) {
+    record.status = "engine_error";
+    record.error = error;
+    record.failure = {"out_of_memory", "{}", "engine"};
+    record.out_of_room = true;
+}
+
+// The process of a run has ended in place of an answer.
+void name_ended_process(TrialRecord& record, int status) {
+    record.killed = WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL;
+    if (record.killed ||
+        (WIFEXITED(status) && WEXITSTATUS(status) == pfh::detail::WorkerProcesses::kNoRoom)) {
+        name_run_without_room(
+            record, "the process of this run was ended, most often because memory ran out");
+        return;
+    }
+    record.status = "engine_error";
+    record.error = "the strategy library ended the process of its run, " +
+        (WIFSIGNALED(status) ? "signal " + std::to_string(WTERMSIG(status)) + " (" +
+                                   ::strsignal(WTERMSIG(status)) + ")"
+                             : "exit code " + std::to_string(WEXITSTATUS(status)));
+    record.failure = {"engine_unclassified_error", "{}", "engine"};
 }
 
 // Study-level completion log of the rolling schedule. `order` lists the finished trial ids, each
@@ -3274,30 +3330,47 @@ struct TrialEnd {
 };
 
 // Runs one trial, or skips it once the study has stopped, and tells the study's state of it. One
-// that ended because memory or disk space ran out runs once more when no other trial does, with
-// the room of all of them. A limit on the files of each single run stays the same then, so that
-// failure stands. `evaluate` makes the finished record with the executor that it gets.
+// that lacked memory on a thread, or was beside one that did, runs once more in a process of its
+// own, where there is one. One that still lacks memory or disk space runs once more when no other
+// trial does, with the room of all of them. A single worker had that room at once, but the system
+// may have killed its run for the sake of another program. A limit on the files of each single run
+// stays the same then, so that failure stands. `evaluate` makes the finished record in the place
+// that it gets, and knows whether the trial runs alone there.
 template <class Evaluate>
-TrialEnd run_trial(const TrialRecord& record, const TrialContextPlan& context, unsigned workers,
-                   RunState& state, pfh::detail::TrialTurns& turns, const Evaluate& evaluate) {
+TrialEnd run_trial(const TrialRecord& record, unsigned workers, RunState& state,
+                   RunPlaces& places, const Evaluate& evaluate) {
     // The trial begins with its turn: the wait for another one that runs alone is not its time.
     std::optional<pfh::detail::TrialTurns::Turn> turn;
-    turn.emplace(turns, false);
+    turn.emplace(places.turns(), false);
     if (!state.begin(record)) {
         state.skip(record.trial_id);
         return {record, false};
     }
-    auto trial = evaluate(context.runs.beside_others);
-    turn.reset();
-    if (trial.out_of_room && workers > 1 && trial.failure.code != "run_resource_quota_exceeded") {
+    const auto run = [&](bool alone) {
+        auto trial = evaluate(turn->place(), alone);
+        if (turn->place() == RunPlaces::Place::kThread && places.refused()) {
+            trial = record;
+            name_run_without_room(trial, "memory ran out while this run was at work");
+        }
+        return trial;
+    };
+    auto trial = run(false);
+    const auto once_more = [&](bool alone) {
+        turn.reset();
         state.wait_to_repeat(record.trial_id);
-        turn.emplace(turns, true);
+        turn.emplace(places.turns(), alone);
         release_free_heap();
         if (state.repeat(record.trial_id))
-            trial = evaluate(context.runs.alone);
-        turn.reset();
-    }
+            trial = run(alone);
+    };
+    if (trial.out_of_room && !ended_for_files(trial.failure) &&
+        turn->place() == RunPlaces::Place::kThread && places.found_no_room())
+        once_more(false);
+    if (trial.out_of_room && trial.failure.code != "run_resource_quota_exceeded" &&
+        (workers > 1 || trial.killed))
+        once_more(true);
     // Without a turn: finish() can wait for a trial that still waits for its own.
+    turn.reset();
     const bool counts = state.finish(trial);
     return {std::move(trial), counts};
 }
@@ -3410,26 +3483,29 @@ StudyResult run_study_contexts(
         return configuration;
     };
     const auto worker_count = workers_of(prepared);
-    const RunRoom room(options, worker_count);
     // All executors and their validation handles are prepared on the coordinator thread.
     // Workers only borrow const plans; no shared configuration changes between trials.
-    std::vector<std::unique_ptr<const TrialContextPlan>> contexts;
+    std::vector<pfh::TrialExecutor> executors;
     const auto add_context = [&](pfh::DatasetView view, pfh::BacktestConfiguration configuration) {
-        contexts.push_back(std::make_unique<const TrialContextPlan>(
-            room.executors(pfh::TrialExecutor(prepared.plugin, std::move(view),
-                                              study_configuration(std::move(configuration)))),
-            pruner));
+        executors.emplace_back(prepared.plugin, std::move(view),
+                               study_configuration(std::move(configuration)));
     };
     if (options.context_selector) {
         const auto& catalogue = options.context_selector->catalogue();
         refuse_mapped_output_aliases(options, catalogue.binary_inputs());
         catalogue.verify_unchanged();
-        contexts.reserve(catalogue.contexts().size());
+        executors.reserve(catalogue.contexts().size());
         for (const auto& context : catalogue.contexts())
             add_context(context.view, options.context_selector->configuration(context.id));
     } else {
         add_context(*single_view, prepared.configuration);
     }
+    const RunRoom room(options, worker_count, executors);
+    std::vector<std::unique_ptr<const TrialContextPlan>> contexts;
+    contexts.reserve(executors.size());
+    for (std::size_t index = 0; index < executors.size(); ++index)
+        contexts.push_back(
+            std::make_unique<const TrialContextPlan>(room.executors(index), pruner));
     room.note_limit(contexts.front()->runs.beside_others);
 #ifdef PINEFORGE_HPO_PROOF_CURVES
     if (outputs && !options.proof_curves.empty())
@@ -3447,6 +3523,58 @@ StudyResult run_study_contexts(
     constraint_policy.division_by_zero = pfh::DivisionByZeroPolicy::Reject;
     constraint_policy.non_finite_metric = pfh::NonFinitePolicy::Reject;
     constraint_policy.non_finite_result = pfh::NonFinitePolicy::Reject;
+
+    using Cuts = std::vector<std::optional<double>>;
+    const auto evaluate = [&](const TrialRecord& record, const Cuts& cuts,
+                              RunPlaces::Place place, bool alone) {
+        const auto& context = context_for(record);
+        const auto& executor = alone ? context.runs.alone
+                               : place == RunPlaces::Place::kProcess
+                                   ? context.runs.in_process
+                                   : context.runs.beside_others;
+        return evaluate_candidate(record, space, options, executor, objective, constraints,
+                                  expressions, constraint_policy, pruner, context.bar_counts,
+                                  cuts);
+    };
+    // The processes begin with all that stands above, and this one must have no thread yet.
+    std::unique_ptr<pfh::detail::WorkerProcesses> processes;
+    if (options.processes && room.known())
+        processes = pfh::detail::WorkerProcesses::start([&](std::string_view request) {
+            pfh::Candidate candidate;
+            Cuts cuts;
+            bool alone = false;
+            pfh::detail::MessageReader reader(request);
+            reader(candidate.id, candidate.values, cuts, alone);
+            const auto trial = evaluate(make_trial_record(candidate, options), cuts,
+                                        RunPlaces::Place::kProcess, alone);
+            pfh::detail::MessageWriter answer;
+            exchange_result(answer, trial);
+            return answer.take();
+        });
+    RunPlaces places(room, worker_count, processes != nullptr);
+    const auto evaluate_in_process = [&](const TrialRecord& record, const Cuts& cuts, bool alone) {
+        pfh::detail::MessageWriter request;
+        request(record.candidate.id, record.candidate.values, cuts, alone);
+        if (alone)
+            processes->dismiss();
+        const auto begin = std::chrono::steady_clock::now();
+        const auto answer = processes->ask(request.take(), places.begin_in_process(alone));
+        if (answer.no_worker) {
+            places.no_process();
+            return evaluate(record, cuts, RunPlaces::Place::kThread, alone);
+        }
+        auto trial = record;
+        if (answer.text) {
+            pfh::detail::MessageReader reader(*answer.text);
+            exchange_result(reader, trial);
+            if (places.ended_in_process(answer.peak, std::chrono::steady_clock::now() - begin))
+                processes->let_go();
+        } else {
+            name_ended_process(trial, answer.status);
+            places.lost_process(trial.out_of_room);
+        }
+        return trial;
+    };
 
     TrialArchive archive(options, space, finite_cardinality.has_value());
     pfh::detail::EarlyStop early_stop(options.no_improvement_trials, options.fail_fast,
@@ -3484,23 +3612,26 @@ StudyResult run_study_contexts(
         callbacks.timeout_publish(document);
         if (auto* spool = archive.spool())
             spool->close();
+        if (processes)
+            processes->end_all();
         callbacks.timeout_exit(failure);
-    }, callbacks.timeout_failure, outputs.has_value());
+    }, [&](const std::exception& error) {
+        if (processes)
+            processes->end_all();
+        callbacks.timeout_failure(error);
+    }, outputs.has_value());
     const auto direction = options.direction == Direction::kMaximize
                                ? pfh::ObjectiveDirection::Maximize
                                : pfh::ObjectiveDirection::Minimize;
     const auto batch_size = options.batch_size ? options.batch_size : options.workers;
     const auto available_ids = std::numeric_limits<std::uint64_t>::max() -
         (options.warm_history ? options.warm_history->next_id : 0);
-    pfh::detail::TrialTurns turns;
-    const auto run_one = [&](const TrialRecord& record,
-                             const std::vector<std::optional<double>>& cuts) {
-        const auto& context = context_for(record);
-        return run_trial(record, context, worker_count, state, turns,
-                         [&](const pfh::TrialExecutor& executor) {
-                             return evaluate_candidate(record, space, options, executor, objective,
-                                                       constraints, expressions, constraint_policy,
-                                                       pruner, context.bar_counts, cuts);
+    const auto run_one = [&](const TrialRecord& record, const Cuts& cuts) {
+        return run_trial(record, worker_count, state, places,
+                         [&](RunPlaces::Place place, bool alone) {
+                             return place == RunPlaces::Place::kProcess
+                                        ? evaluate_in_process(record, cuts, alone)
+                                        : evaluate(record, cuts, place, alone);
                          })
             .trial;
     };
@@ -3805,8 +3936,12 @@ StudyResult run_study_contexts(
     }
     workers.close();
     const double capacity = workers.elapsed_seconds() * worker_count;
-
+    // Where a time limit has ended the study, its thread ends the runs and then the program.
     state.shutdown();
+    // The result gets the memory of the runs.
+    processes.reset();
+    places.finish();
+
     if (archive.completed == 0 && !state.stopped())
         throw pfh::TypedHpoError<std::runtime_error>("hpo_invariant", {},
                                                      "sampler produced no candidates");
@@ -4043,6 +4178,17 @@ int main(int argc, char** argv) {
             std::cout << "}\n";
             return 0;
         }
+#ifdef __linux__
+        // The Python command says who it is. A search whose command was killed ends with it. Where
+        // another program stands between the two, the search goes on alone then.
+        const auto* const command = std::getenv("PINEFORGE_HPO_PARENT");
+        const auto below = [&] { return command && std::to_string(::getppid()) == command; };
+        if (below()) {
+            ::prctl(PR_SET_PDEATHSIG, SIGKILL);
+            if (!below())  // it was killed just now
+                return 1;
+        }
+#endif
         struct sigaction action {};
         action.sa_handler = pfh_request_stop;
         action.sa_flags = SA_RESTART;
@@ -4059,7 +4205,13 @@ int main(int argc, char** argv) {
         if (::sigaction(SIGPIPE, &action, nullptr) != 0)
             throw pfh::TypedHpoError<std::runtime_error>(
                 "hpo_invariant", {}, "cannot install progress I/O error handler");
-        return run(parse_options(argc, argv));
+        auto options = parse_options(argc, argv);
+#if defined(PINEFORGE_HPO_PROOF_CURVES)
+        options.processes = options.proof_curves.empty();  // one writer has all their file
+#elif !defined(PINEFORGE_HPO_TEST_EVALUATION_COMPLETION)
+        options.processes = true;
+#endif
+        return run(std::move(options));
     } catch (const pfh::detail::WarmStartError& error) {
         std::cerr << "pineforge-hpo-native: " << error.what() << '\n';
         std::cout << pfh::detail::failure_document(error, 4);

@@ -153,6 +153,9 @@ struct Options {
     // PINEFORGE_MEMORY_LIMIT_BYTES, for the stores of each run. Without it the runs share what
     // is free when not all of them can have the engine's usual sizes.
     std::optional<std::uint64_t> memory_limit;
+    // Whether runs may go into processes of their own. The command says so; a caller that looks
+    // into its own process for what its runs have done keeps them there.
+    bool processes = false;
     bool seccomp = false;
     int progress_fd = -1;
     double max_wall_seconds = 0.0;

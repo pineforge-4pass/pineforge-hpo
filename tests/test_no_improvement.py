@@ -1137,6 +1137,7 @@ class NoImprovementTests(unittest.TestCase):
                     directory / "stderr").open("wb") as err:
                 child = subprocess.Popen(
                     command, stdout=out, stderr=err,
+                    env={**os.environ, "PFH_RUNS_ON_THREADS": "1"},
                     pass_fds=(progress_write, trace_write, worker_exit_write, signal_write))
             os.close(progress_write)
             progress_write = None

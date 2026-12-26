@@ -1,23 +1,31 @@
-// A strategy library for studies that run short of memory (tests/test_memory_room.py). Its runs
-// end with the engine's own codes, and their net profit says what reached them.
+// A strategy library for studies that run short of memory (tests/test_memory_room.py) and for runs
+// in processes of their own (tests/test_worker_processes.py). Its runs end with the engine's own
+// codes, and their net profit says what reached them.
 #include <pineforge/memory_plan.h>
 #include <pineforge/pineforge.h>
 
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstdint>
 #include <cstdlib>
+#include <ctime>
 #include <map>
 #include <new>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include <sys/mman.h>
+#include <unistd.h>
+
 namespace {
 
 // As in the engine: a smaller limit for all stores is refused, and the refusal names this one.
 constexpr std::uint64_t kSmallestLimit = 437'664;
+// What tests/test_memory_room.py gives as the user's limit.
+constexpr std::uint64_t kUsersLimit = 50'000'000;
 constexpr int kBest = 3;
 
 struct Strategy {
@@ -44,11 +52,22 @@ Strategy& at(pf_strategy_t strategy) {
     return *static_cast<Strategy*>(strategy);
 }
 
-std::atomic<int> running{0};
-std::array<std::atomic<int>, 16> attempts{};
-std::atomic<bool> best_has_ended{false};
-// Where the first run found the lent bars.
-std::atomic<const pf_bar_t*> first_place{nullptr};
+// The runs know of each other, also those in processes of their own: these pages belong to all
+// processes that split off from the one that loaded this library.
+struct Study {
+    const ::pid_t process = ::getpid();
+    std::atomic<int> running{0};
+    std::array<std::atomic<int>, 128> attempts{};
+    std::atomic<int> failed{0};
+    std::atomic<bool> best_has_ended{false};
+    std::atomic<bool> memory_is_full{false};
+    // The process of the first run.
+    std::atomic<::pid_t> first_process{0};
+    // Where the first run found the lent bars.
+    std::atomic<const pf_bar_t*> first_place{nullptr};
+};
+Study& study = *new (::mmap(nullptr, sizeof(Study), PROT_READ | PROT_WRITE,
+                            MAP_SHARED | MAP_ANONYMOUS, -1, 0)) Study;
 
 template <typename Condition>
 bool wait_until(int milliseconds, Condition condition) {
@@ -61,41 +80,55 @@ bool wait_until(int milliseconds, Condition condition) {
     return true;
 }
 
-// The best settings need all the memory: the first run of theirs has another one beside it.
+// The best settings need all the memory. The first run of theirs has another one beside it, and
+// one that shares the user's limit is not alone either.
 void need_all_the_memory(Strategy& strategy, int length, int attempt) {
     if (length != kBest) {
         if (length == kBest + 1)
-            wait_until(20'000, [] { return best_has_ended.load(); });
+            wait_until(20'000, [] { return study.best_has_ended.load(); });
         return;
     }
-    const bool company = wait_until(attempt == 1 ? 20'000 : 300, [] { return running > 1; });
-    if (company)
-        strategy.fail(attempt == 1 ? "out_of_memory" : "strategy_runtime_error",
-                      attempt == 1 ? "std::bad_alloc" : "the second run was not alone");
-    best_has_ended = true;
+    const bool company = wait_until(attempt == 1 ? 20'000 : 300, [] { return study.running > 1; });
+    if (company || strategy.limit == kUsersLimit)
+        strategy.fail("out_of_memory", "std::bad_alloc");
+    study.best_has_ended = true;
 }
 
 // Two trials lack memory together, and each takes two seconds when it runs alone.
 void take_long_alone(Strategy& strategy, int length, int attempt) {
-    static std::atomic<int> failed{0};
     if (length <= 2 && attempt == 1) {
-        wait_until(20'000, [] { return attempts[1] > 0 && attempts[2] > 0; });
+        wait_until(20'000, [] { return study.attempts[1] > 0 && study.attempts[2] > 0; });
         strategy.fail("out_of_memory", "std::bad_alloc");
-        ++failed;
+        ++study.failed;
     } else if (length <= 2) {
         std::this_thread::sleep_for(std::chrono::seconds(2));
     } else if (length == 3) {
         // When this one ends, both wait for their turn, and its worker takes the next trial.
-        wait_until(20'000, [] { return failed == 2; });
+        wait_until(20'000, [] { return study.failed == 2; });
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
     }
 }
 
+// Ends the process of its run, in one of four ways.
+void end_the_process(int length) {
+    if (length == 2)
+        std::abort();
+    if (length == 3) {
+        std::signal(SIGSEGV, SIG_DFL);
+        std::raise(SIGSEGV);
+    }
+    if (length == 4)
+        std::_Exit(3);
+    if (length == 5)
+        throw 42;
+}
+
 // Keeps 64 MiB of texts to the end, as the lists of a script do. The thread's own cache in malloc
-// holds on to the last names, which lie behind the texts, so no heap of its own becomes empty.
-void keep_texts(Strategy& strategy, int attempt) {
+// holds on to the last names, which lie behind the texts, so no heap of its own becomes empty. The
+// first runs of `together` trials wait for each other.
+void keep_texts(Strategy& strategy, int attempt, int together) {
     if (attempt == 1)
-        wait_until(20'000, [] { return running == 8; });
+        wait_until(20'000, [&] { return study.running == together; });
     try {
         for (int number = 0; number < 44'000; ++number) {
             strategy.texts.emplace_back(1'500, 'x');
@@ -105,6 +138,25 @@ void keep_texts(Strategy& strategy, int attempt) {
     } catch (const std::bad_alloc&) {
         strategy.fail("out_of_memory", "std::bad_alloc");
     }
+}
+
+// Asks for a little memory again and again until others have filled it, and a while longer. False
+// when it was refused once.
+bool ask_for_little() {
+    constexpr std::size_t bytes = 65'536;
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    for (int behind = 0; behind < 100 && std::chrono::steady_clock::now() < end;) {
+        void* const found = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
+                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (found == MAP_FAILED)
+            return false;
+        ::munmap(found, bytes);
+        if (study.memory_is_full) {
+            ++behind;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    return true;
 }
 
 }  // namespace
@@ -174,23 +226,73 @@ PF_API int strategy_memory_plan_v1(pf_strategy_t, const pf_memory_plan_input_v1*
 PF_API void run_backtest_full(pf_strategy_t handle, pf_bar_t*, int bars, const char*, const char*,
                               int, int, pf_magnifier_distribution_t, pf_report_t* report) {
     struct Busy {
-        Busy() { ++running; }
-        ~Busy() { --running; }
+        Busy() { ++study.running; }
+        ~Busy() { --study.running; }
     } const busy;
     auto& strategy = at(handle);
     const int length = std::atoi(strategy.inputs["Length"].c_str());
-    const int attempt = ++attempts[static_cast<std::size_t>(length)];
+    const int attempt = ++study.attempts[static_cast<std::size_t>(length)];
     const auto& test = strategy.inputs["Case"];
+    const bool in_process = ::getpid() != study.process;
     report->net_profit = length == kBest ? 100.0 : length;
     report->input_bars_processed = bars;
     if (test == "beside") {
         need_all_the_memory(strategy, length, attempt);
-        if (length == kBest)  // the second run also tells its limit
-            report->net_profit += static_cast<double>(strategy.limit) * (attempt - 1);
+        if (length == kBest)  // the run alone also tells its limit
+            report->net_profit += static_cast<double>(strategy.limit);
     } else if (test == "waits") {
         take_long_alone(strategy, length, attempt);
     } else if (test == "refused") {
-        keep_texts(strategy, attempt);
+        keep_texts(strategy, attempt, 8);
+    } else if (test == "ends") {
+        // Runs of this length stay in processes.
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        end_the_process(length);
+    } else if (test == "short") {
+        report->net_profit = in_process;
+    } else if (test == "long") {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        report->net_profit = in_process;
+    } else if (test == "later") {
+        // The 32 first runs are short. The next eight need more together than there is.
+        if (length > 32 && length <= 40)
+            keep_texts(strategy, attempt, 8);
+        report->net_profit = in_process;
+    } else if (test == "quiet") {
+        // As "later", and beside the eight are eight that want little. One that is refused says
+        // nothing and gives another number, as C code can: libc's local time is UTC then.
+        if (length > 32 && length <= 40) {
+            keep_texts(strategy, attempt, 16);
+            if (attempt == 1 && !strategy.code.empty()) {
+                study.memory_is_full = true;
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            }
+        } else if (length > 40 && length <= 48 && attempt == 1) {
+            wait_until(20'000, [] { return study.running == 16; });
+            if (!ask_for_little())
+                report->net_profit = -1.0;
+        }
+    } else if (test == "gone") {
+        // The second run ends the process of the first one, which has nothing to do then.
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (length == 1) {
+            study.first_process = ::getpid();
+        } else if (length == 2) {
+            wait_until(20'000, [] { return study.first_process != 0 && study.running == 1; });
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            ::kill(study.first_process, SIGKILL);
+        }
+    } else if (test == "struck") {
+        // Somebody else ends the process of the second run, once.
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (length == 2 && attempt == 1)
+            ::kill(::getpid(), SIGKILL);
+    } else if (test == "busy") {
+        // 50 ms of the processor's time
+        for (const auto end = std::clock() + CLOCKS_PER_SEC / 20; std::clock() < end;) {
+        }
+    } else if (test == "endless") {
+        std::this_thread::sleep_for(std::chrono::minutes(2));
     } else if (test == "never") {
         if (length == 2)
             strategy.fail("scratch_io_failed", "scratch write");
@@ -202,15 +304,15 @@ PF_API void run_backtest_full(pf_strategy_t handle, pf_bar_t*, int bars, const c
             strategy.fail("strategy_runtime_error", "not a matter of memory");
         // The last trial runs after the batches of the others and tells how often each one ran.
         else if (length == 8)
-            report->net_profit = attempts[2] * 1000 + attempts[3] * 100 + attempts[4] * 10 +
-                                 attempts[5];
+            report->net_profit = study.attempts[2] * 1000 + study.attempts[3] * 100 +
+                                 study.attempts[4] * 10 + study.attempts[5];
     } else if (test == "limit") {
         report->net_profit = static_cast<double>(strategy.limit);
     } else if (test == "bars") {
         const pf_bar_t* expected = nullptr;
-        first_place.compare_exchange_strong(expected, strategy.other_bars);
+        study.first_place.compare_exchange_strong(expected, strategy.other_bars);
         report->net_profit =
-            strategy.other_bars && strategy.other_bars == first_place.load() ? 1.0 : 0.0;
+            strategy.other_bars && strategy.other_bars == study.first_place.load() ? 1.0 : 0.0;
     }
 }
 

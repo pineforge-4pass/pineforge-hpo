@@ -32,6 +32,11 @@ report, train the sampler, or become the best trial. Best results and goldens fo
 affected studies may change. Unaffected trials retain identical parameters,
 metrics, and objectives.
 
+On Linux a run can have a process of its own, and that process can end in place of an answer.
+The trial is an `engine_error` then, and `error` names the signal or the exit code. The code is
+`out_of_memory` when the system ended the process, which it does when memory runs out, and
+`engine_unclassified_error` when the strategy library did.
+
 ## Optional engine extensions
 
 The adapter checks the public `pf_abi_version` probe first. For ABI 10 the optional
