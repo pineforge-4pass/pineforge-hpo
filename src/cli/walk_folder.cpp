@@ -22,7 +22,9 @@
 namespace pineforge::hpo::cli {
 namespace {
 
-constexpr const char* kPrivatePrefix = ".planner-";
+// By this name the next command finds what a killed one has left, and takes it away. So it has to be
+// one that nobody else gives to a file in the folder.
+constexpr const char* kPrivatePrefix = ".pineforge-walk-forward-planner-";
 
 [[noreturn]] void io_failure(const std::string& what, int error) {
     throw TypedHpoError<std::runtime_error>(

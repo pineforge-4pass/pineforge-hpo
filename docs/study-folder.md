@@ -37,8 +37,8 @@ history it reads at every start.
 | `--warm-start FILE` | Only with the first part: takes an older study over. |
 
 The Python command takes the same options. There `--max-trials` replaces the number in the study
-file, and `prepare_run` has the argument `study_dir`. A part of an exhaustive study or of a
-candidate list can be shorter than what is left.
+file, the time limit is `execution.timeout_seconds` in that file, and `prepare_run` has the argument
+`study_dir`. A part of an exhaustive study or of a candidate list can be shorter than what is left.
 
 The size of a batch belongs to the study, the number of workers doesn't. A later part without
 `--batch-size` takes the study's.
