@@ -18,6 +18,7 @@ import json
 import os
 from pathlib import Path
 import random
+import resource
 import shutil
 import signal
 import subprocess
@@ -946,7 +947,16 @@ class StudyDirTests(unittest.TestCase):
         self.assertIn(bad, names(self.study_file()["files"]))
         rows = wanted.splitlines(keepends=True)
         self.assert_rows(self.study("export", "--to", 59), b"".join(rows[:60]))
-        self.assert_rows(self.study("export", "--from", 61), b"".join(rows[61:]))
+        suffix = self.study("export", "--from", 61)
+        self.assert_rows(suffix, b"".join(rows[61:]))
+        output = self.root / "recent.jsonl"
+        output.write_bytes(suffix)
+        alias = self.root / "linked.jsonl"
+        os.link(output, alias)
+        message = self.failed_export(alias, "hpo_study_file_damaged")
+        self.assertIn(bad, message)
+        self.assertTrue(alias.samefile(output))
+        self.assert_rows(output.read_bytes(), suffix)
 
     def test_the_steps_for_files_that_are_kept_elsewhere(self) -> None:
         options = (*GRID, "--batch-size", 8, "--workers", 3)
@@ -1231,6 +1241,212 @@ class StudyDirTests(unittest.TestCase):
         self.part(5, *ONCE, "--output", self.folder / "result.json")
         self.assertEqual(json.loads((self.folder / "result.json").read_text())["trials_completed"],
                          25)
+
+    def failed_export(self, output: Path, code: str, *, preexec_fn=None) -> str:
+        before = set(self.root.rglob("*"))
+        done = subprocess.run([NATIVE, "study", "export", self.folder, "--output", output],
+                              cwd=self.root, capture_output=True, text=True,
+                              preexec_fn=preexec_fn, timeout=15)
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertEqual(json.loads(done.stdout)["failure"]["code"], code, done.stderr)
+        self.assertEqual(set(self.root.rglob("*")), before)
+        return done.stderr
+
+    def test_archived_rows_leave_the_previous_export_intact(self) -> None:
+        _, wanted = self.at_once(10, *GRID)
+        rows = wanted.splitlines(keepends=True)
+        self.assertEqual(len(rows), 10)
+        self.part(5, *GRID)
+        output = self.root / "trials.jsonl"
+        self.study("export", "--output", output)
+        previous = output.read_bytes()
+        self.assert_rows(previous, b"".join(rows[:5]))
+
+        store = self.folder
+        needed = names(self.told("plan", "--trials", 5)["needed"])
+        self.folder = self.root / "resumed"
+        self.fetch(store, needed)
+        self.part(5, *GRID)
+        archived = "rows-0-4.pfr"
+        self.assertEqual(self.told("check")["missing"], [archived])
+        self.assert_rows(self.study("export", "--from", 5), b"".join(rows[5:]))
+        message = self.failed_export(output, "hpo_study_file_missing")
+        self.assertIn(archived, message)
+        self.assert_rows(output.read_bytes(), previous)
+        self.failed_export(self.root / "new.jsonl", "hpo_study_file_missing")
+        duplicate = self.root / "linked.jsonl"
+        duplicate.write_bytes(previous)
+        alias = self.root / "alias.jsonl"
+        os.link(duplicate, alias)
+        message = self.failed_export(alias, "hpo_study_file_missing")
+        self.assertIn(archived, message)
+        self.assertTrue(duplicate.samefile(alias))
+        self.assert_rows(duplicate.read_bytes(), previous)
+
+        shutil.copy(store / archived, self.folder)
+        self.study("export", "--output", output)
+        self.assert_rows(output.read_bytes(), wanted)
+
+    def test_a_write_failure_leaves_the_previous_export_intact(self) -> None:
+        self.part(10, *GRID)
+        wanted = self.study("export")
+        output = self.root / "trials.jsonl"
+        self.study("export", "--to", 4, "--output", output)
+        previous = output.read_bytes()
+        self.assertEqual(len(previous.splitlines()), 5)
+        self.assertGreater(len(wanted), len(previous) + 1)
+
+        link = self.root / "latest"
+        link.symlink_to(output.name)
+        duplicate = self.root / "linked.jsonl"
+        duplicate.write_bytes(previous)
+        hard = self.root / "alias.jsonl"
+        os.link(duplicate, hard)
+        for path, handler in ((output, signal.SIG_IGN), (output, signal.SIG_DFL),
+                              (link, signal.SIG_DFL), (hard, signal.SIG_DFL)):
+            with self.subTest(path=path.name, handler=handler):
+                def limit_writes() -> None:
+                    signal.signal(signal.SIGXFSZ, handler)
+                    _, maximum = resource.getrlimit(resource.RLIMIT_FSIZE)
+                    resource.setrlimit(resource.RLIMIT_FSIZE, (len(wanted) - 1, maximum))
+
+                message = self.failed_export(path, "hpo_output_io_failed", preexec_fn=limit_writes)
+                self.assertNotIn("in place", message)
+                self.assertTrue(link.is_symlink())
+                self.assert_rows(output.read_bytes(), previous)
+                self.assertTrue(hard.samefile(duplicate))
+                self.assert_rows(hard.read_bytes(), previous)
+        self.study("export", "--output", output)
+        self.assert_rows(output.read_bytes(), wanted)
+
+    def test_export_respects_the_destination(self) -> None:
+        self.part(5, *GRID)
+        wanted = self.study("export")
+        output = self.root / "trials.jsonl"
+        neighbor = self.root / "trials.jsonl.tmp"
+        neighbor.write_bytes(b"another file")
+        subprocess.run([NATIVE, "study", "export", self.folder, "--to", "1", "--output", output],
+                       umask=0o027, check=True, timeout=15)
+        self.assertEqual(output.stat().st_mode & 0o777, 0o640)
+        previous = output.read_bytes()
+        self.assert_rows(previous, b"".join(wanted.splitlines(keepends=True)[:2]))
+        output.chmod(0o444)
+        self.failed_export(output, "hpo_output_io_failed")
+        self.failed_export(self.root, "hpo_output_io_failed")
+        self.assert_rows(output.read_bytes(), previous)
+        output.chmod(0o600)
+        self.study("export", "--output", output)
+        self.assert_rows(output.read_bytes(), wanted)
+        self.assertEqual(output.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(neighbor.read_bytes(), b"another file")
+
+    def refresh_export(self, output: Path, wanted: bytes, *options: str) -> str:
+        before = set(self.root.rglob("*"))
+        done = subprocess.run([NATIVE, "study", "export", self.folder, "--output", output, *options],
+                              cwd=self.root, capture_output=True, text=True, timeout=15)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout, "")
+        self.assert_rows(output.read_bytes(), wanted)
+        self.assertEqual(set(self.root.rglob("*")), before)
+        return done.stderr
+
+    def test_export_follows_a_relative_symbolic_link(self) -> None:
+        self.part(5, *GRID)
+        wanted = self.study("export")
+        reports = self.root / "reports"
+        reports.mkdir()
+        target = reports / "trials.jsonl"
+        previous = self.study("export", "--to", 1)
+        self.assertNotEqual(previous, wanted)
+        target.write_bytes(previous)
+        neighbor = self.root / target.name
+        neighbor.write_bytes(previous)
+        link = reports / "latest"
+        link.symlink_to(target.name)
+        with target.open("rb") as original:
+            message = self.refresh_export(link, wanted)
+            self.assert_rows(original.read(), previous)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(os.readlink(link), target.name)
+        self.assert_rows(target.read_bytes(), wanted)
+        self.assert_rows(neighbor.read_bytes(), previous)
+        self.assertEqual(message, "")
+
+    def test_export_creates_the_destination_of_a_symbolic_link(self) -> None:
+        self.part(5, *GRID)
+        wanted = self.study("export")
+        reports = self.root / "reports"
+        reports.mkdir()
+        target = reports / "trials.jsonl"
+        link = self.root / "latest"
+        link.symlink_to(target.relative_to(self.root))
+        before = set(self.root.rglob("*"))
+        self.assertFalse(target.exists())
+        self.study("export", "--output", link)
+        self.assertEqual(set(self.root.rglob("*")), before | {target})
+        self.assertTrue(link.is_symlink())
+        self.assert_rows(target.read_bytes(), wanted)
+
+    def test_export_refuses_a_link_to_a_future_study_file(self) -> None:
+        self.part(5, *GRID)
+        future = self.folder / "rows-5-9.pfr"
+        link = self.root / "future"
+        link.symlink_to(future.relative_to(self.root))
+        self.assertFalse(future.exists())
+        message = self.failed_export(link, "hpo_cli_usage")
+        self.assertIn("--output must not name a file of the study itself", message)
+        self.assertTrue(link.is_symlink())
+        self.assertFalse(future.exists())
+
+    def assert_in_place_warning(self, message: str) -> None:
+        self.assertEqual(len(message.splitlines()), 1, message)
+        self.assertRegex(message, r"(?i)interrupt|stop|break|fail")
+        self.assertRegex(message, r"(?i)half[- ]written|partial|partly written|incomplete")
+
+    def test_export_updates_both_hard_links(self) -> None:
+        self.part(10, *GRID)
+        wanted = self.study("export", "--to", 4)
+        output = self.root / "trials.jsonl"
+        self.study("export", "--output", output)
+        self.assertGreater(output.stat().st_size, len(wanted))
+        hard = self.root / "hard"
+        os.link(output, hard)
+        with output.open("rb") as original:
+            message = self.refresh_export(hard, wanted, "--to", "4")
+            self.assert_rows(original.read(), wanted)
+        self.assertTrue(hard.samefile(output))
+        self.assert_rows(output.read_bytes(), wanted)
+        self.assert_in_place_warning(message)
+
+    def test_export_updates_a_writable_file_in_a_read_only_directory(self) -> None:
+        self.part(5, *GRID)
+        wanted = self.study("export")
+        reports = self.root / "reports"
+        reports.mkdir()
+        output = reports / "trials.jsonl"
+        output.write_bytes(self.study("export", "--to", 1))
+        reports.chmod(0o555)
+        try:
+            self.assertFalse(os.access(reports, os.W_OK), "run as an unprivileged user")
+            self.assertTrue(os.access(output, os.W_OK))
+            with output.open("rb") as original:
+                message = self.refresh_export(output, wanted)
+                self.assert_rows(original.read(), wanted)
+            self.assert_in_place_warning(message)
+        finally:
+            reports.chmod(0o700)
+
+    def test_export_writes_to_a_pipe_without_replacing_it(self) -> None:
+        self.part(1, *GRID)
+        wanted = self.study("export")
+        self.assertEqual(len(wanted.splitlines()), 1)
+        pipe = self.root / "pipe"
+        os.mkfifo(pipe)
+        with os.fdopen(os.open(pipe, os.O_RDONLY | os.O_NONBLOCK), "rb") as reader:
+            subprocess.run([NATIVE, "study", "export", self.folder, "--output", pipe],
+                           check=True, timeout=15)
+            self.assertTrue(pipe.is_fifo())
+            self.assert_rows(reader.read(), wanted)
 
     def test_a_needed_file_is_named_before_the_first_trial(self) -> None:
         self.part(20, *ONCE)
