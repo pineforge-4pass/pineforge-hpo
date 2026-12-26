@@ -741,10 +741,17 @@ PF_API int strategy_set_input_checked(
                                "", "unexpected setting failure", error, capacity);
     if (std::strcmp(key, "Length") == 0 || std::strcmp(key, "FixedNumber") == 0) {
         char* end = nullptr;
-        std::strtoll(value, &end, 10);
+        const auto number = std::strtoll(value, &end, 10);
         if (end == value || *end)
             return checked_refusal(strategy, "strategy_set_input", PF_SETTINGS_INVALID_ARGUMENT,
                                    "expected_integer", "expected an integer", error, capacity);
+        const bool bounded = parse_or(fake(strategy)->inputs, "BoundedInputs", 0.0) == 1.0;
+        if (bounded && number < 1)
+            return checked_refusal(strategy, "strategy_set_input", PF_SETTINGS_INVALID_ARGUMENT,
+                                   "value_below_minimum", "value below minimum", error, capacity);
+        if (bounded && number > 100)
+            return checked_refusal(strategy, "strategy_set_input", PF_SETTINGS_INVALID_ARGUMENT,
+                                   "value_above_maximum", "value above maximum", error, capacity);
     }
     if (std::strcmp(key, "Mode") == 0 && std::strcmp(value, "fast") != 0 &&
         std::strcmp(value, "slow") != 0)
@@ -761,6 +768,9 @@ PF_API int strategy_set_override_checked(
     if (std::strcmp(key, "unknown_override") == 0)
         return checked_refusal(strategy, "strategy_set_override", PF_SETTINGS_INVALID_ARGUMENT,
                                "unknown_key", "unknown override key", error, capacity);
+    if (std::strcmp(key, "initial_capital") == 0 && std::strtod(value, nullptr) < 0.0)
+        return checked_refusal(strategy, "strategy_set_override", PF_SETTINGS_INVALID_ARGUMENT,
+                               "value_below_minimum", "value below minimum", error, capacity);
     if (std::strcmp(key, "commission_type") == 0 && std::strcmp(value, "percent") != 0)
         return checked_refusal(strategy, "strategy_set_override", PF_SETTINGS_INVALID_ARGUMENT,
                                "invalid_input_option", "invalid input option", error, capacity);
@@ -2014,6 +2024,35 @@ void test_optional_failure_symbols(const std::filesystem::path& legacy_path,
     require(counters.lifetime_violations() == 0, "failure broke report-before-handle teardown");
 }
 
+void test_checked_input_diagnostic(const std::filesystem::path& coded_path) {
+    auto plugin = std::make_shared<const StrategyPlugin>(coded_path);
+    TrialExecutor executor(plugin, test_dataset(), test_configuration());
+    const auto refusal = [&](const ParameterValues& inputs, const ParameterValues& overrides,
+                             const std::string& entrypoint) {
+        try {
+            (void)executor.execute(inputs, overrides);
+        } catch (const pineforge::hpo::EngineError& error) {
+            const auto expected = "{\"entrypoint\":\"" + entrypoint +
+                                  "\",\"reason\":\"value_below_minimum\"}";
+            require(error.code() == "setting_rejected" &&
+                        error.origin() == pineforge::hpo::FailureOrigin::Engine &&
+                        error.raw_args() == expected,
+                    "checked range refusal lost its engine metadata");
+            return std::string(error.what());
+        }
+        throw std::runtime_error("checked range refusal was ignored");
+    };
+    const auto message = refusal({{"BoundedInputs", "1"}, {"FixedNumber", "-27"}},
+                                 {{"initial_capital", "123456"}}, "strategy_set_input");
+    require(message == "value below minimum for input 'FixedNumber'",
+            "input refusal did not identify just the rejected input and reason");
+    require(refusal({{"Length", "14"}}, {{"initial_capital", "-27"}}, "strategy_set_override") ==
+                "value below minimum",
+            "input context changed an override diagnostic");
+    require(executor.execute({{"Length", "101"}}).succeeded(),
+            "an unbounded strategy inherited another trial's input limits");
+}
+
 void test_checked_factory_refusals(const std::filesystem::path& path) {
     FakeCounters counters(path);
     pineforge::hpo::StrategyPlugin plugin(path);
@@ -2263,6 +2302,7 @@ int main(int argc, char** argv) {
         test_missing_metadata_symbol(argv[3]);
         test_optional_failure_symbols(argv[1], argv[4], argv[5]);
         test_optional_failure_symbols(argv[1], argv[4], argv[6]);
+        test_checked_input_diagnostic(argv[4]);
         test_checked_factory_refusals(argv[4]);
         test_checked_factory_refusals(argv[6]);
         require_throws_containing([&] { pineforge::hpo::StrategyPlugin plugin(argv[7]); },
