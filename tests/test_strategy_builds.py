@@ -218,6 +218,46 @@ class StrategyBuildsTests(unittest.TestCase):
         self.assertIn("some of the older trials don't say which engine and codegen made them",
                       said[0])
 
+    def test_a_folder_remembers_trials_whose_build_is_unknown(self) -> None:
+        rows = self.root / "older.jsonl"
+        first, complete = self.older("--sampler", "grid", "--trials-file", rows)
+        library = self.build("old", key=OLD, codegen="2.0.2")
+        # With just trials 1 and 3, neither zero nor the next id minus the count gives the first.
+        sparse = self.root / "sparse.jsonl"
+        subset = first["trials"][1::2]
+        sparse.write_text("".join(json.dumps(row) + "\n" for row in subset), encoding="utf-8")
+
+        for parent, history in ((complete, first["trials"]), (rows, first["trials"]),
+                                (sparse, subset)):
+            ids = [row["trial_id"] for row in history]
+            known_from = min(ids) if parent == complete else max(ids) + 1
+            folder = self.root / f"study-{parent.name}"
+            # Keep every row in best-k so that the older trials still have to count on reopen.
+            options = (library, "--sampler", "grid", "--study-dir", folder,
+                       "--trials-out", "best-k", "--best-k", len(history) + 2)
+            for part, warm in enumerate((("--warm-start", parent), ()), start=1):
+                with self.subTest(parent=parent.name, part=part):
+                    result, _ = self.run_study(*options, *warm, engine="2.0.2", key=OLD, trials=1)
+                    self.assertEqual(result["trials_completed"], len(history) + part)
+                    self.assertEqual(len(result["trials"]), len(history) + part)
+                    self.assertEqual(result["trials"][:len(history)], history)
+                    best = max(result["trials"], key=lambda row: row["objective"])
+                    self.assertEqual((result["best_trial_id"], result["best_value"]),
+                                     (best["trial_id"], best["objective"]))
+                    self.assertEqual([(item["artifact_key"], item["from_id"])
+                                      for item in result["strategies"]], [(OLD, str(known_from))])
+                    about = result["study_folder"]
+                    if parent == complete:
+                        self.assertIs(about["exact"], True)
+                        self.assertIsNone(about["inexact_from"])
+                        self.assertIsNone(about["inexact_reason"])
+                    else:
+                        self.assertIs(about["exact"], False)
+                        self.assertEqual(about["inexact_from"], str(min(ids)))
+                        reason = about["inexact_reason"]
+                        self.assertRegex(reason, r"(?i)strategy|build|library|engine|codegen")
+                        self.assertRegex(reason, r"(?i)unknown|missing|lack|without|not |n't |no ")
+
     def test_a_study_in_a_folder_has_the_same_list(self) -> None:
         _, path = self.older()
         new = self.newer()

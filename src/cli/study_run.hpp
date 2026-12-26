@@ -901,8 +901,14 @@ inline detail::Json part_json(const Session& session, const Study& study,
         inexact(*session.inexact_from(),
                 "the sampler's state came from another numeric build, so its points can differ "
                 "in their last bits");
-    // Another version of the optimizer alone changes nothing here.
     const auto& counted = study.strategies.items;
+    // Imported ids can have gaps. study.first_id is where the folder's own trials begin.
+    if (!study.rows.empty()) {
+        const auto first = study.rows.front().first_id;
+        if (counted.empty() || first < decimal_number(detail::field(counted.front(), "from_id")))
+            inexact(first, "the strategy build is unknown for some older trials");
+    }
+    // Another version of the optimizer alone changes nothing here.
     const auto other = std::adjacent_find(
         counted.begin(), counted.end(),
         [](const Json& one, const Json& next) { return !same_strategy(one, next); });

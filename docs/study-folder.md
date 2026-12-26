@@ -185,13 +185,17 @@ the sampler:
 | Finite policies of `tpe` | All of this and the points that were tried. |
 | `dlib_global` | Not possible: the library gives no way to take its model out and put it back. |
 
-In three cases the trials aren't those of one run. Then `exact` is false in the result:
+The result sets `exact` to false in these cases. If several apply, `inexact_from` names the
+earliest affected trial and `inexact_reason` gives all the reasons.
 
 - With the rolling schedule the order in which trials finish decides what comes next, so two single
   runs differ too. There every id has one trial in the study all the same, and none counts twice.
 - The study was made by another numeric build, for TPE and for Sobol over real numbers. Its state is
   used, but later points can differ in their last bits.
 - More than one build of the strategy has counted.
+- Some older trials have no known strategy build. JSONL and binary histories don't record builds,
+  and even a complete result can name builds for only its later trials. `inexact_from` names the
+  first trial without a known build, even if its id isn't zero or the folder is opened again.
 
 Four more things can make a difference, and `exact` doesn't know of them:
 
