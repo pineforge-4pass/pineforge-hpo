@@ -887,6 +887,8 @@ struct WarmHistory {
     std::uint64_t feasible = 0;
     std::uint64_t next_id = 0;
     std::optional<ContinuationDataContext> data_context;
+    // The builds of the strategy that a complete result names, as it has them (strategy_builds.hpp).
+    std::optional<Json> strategies;
 
     std::uint64_t size() const { return trials ? trials->size() : 0; }
     std::uint64_t tried_count() const { return trials ? trials->tried_count() : 0; }
@@ -915,6 +917,8 @@ inline WarmHistory admit_json_parent(JsonParent parent, const std::filesystem::p
                 const auto& checkpoint = history.sampler_state;
                 sampler_checkpoint_payload(checkpoint);
             }
+            if (const auto* builds = document->find("strategies"))
+                history.strategies = *builds;
             if (const auto* mode = document->find("trials_out"); mode && mode->text() != "all")
                 throw TypedHpoError<std::runtime_error>(
                     "hpo_study_spec_invalid", {{"reason", "study"}},

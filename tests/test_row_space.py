@@ -82,9 +82,9 @@ class RowSpaceTests(unittest.TestCase):
 
     def test_default_and_explicit_full_match_legacy_bytes(self):
         # Transcribed from the renderer and fake strategy before the row-space option
-        # was introduced. Only the package version and SHA-256
-        # of this literal canonical v1 space are substituted; no runner output
-        # is used to construct the expected bytes.
+        # was introduced, with the line `strategies` that came later. Only the package version,
+        # the SHA-256 of this literal canonical v1 space and that of the library are
+        # substituted; no runner output is used to construct the expected bytes.
         canonical = (
             b'{"objective":{"constraints":[],"direction":"maximize",'
             b'"expression":"metrics.all.net_profit"},"parameters":{"Length":'
@@ -94,6 +94,8 @@ class RowSpaceTests(unittest.TestCase):
         expected = (ROOT / "tests/fixtures/row-space-full.json.in").read_bytes()
         expected = expected.replace(
             b"@SPACE_HASH@", hashlib.sha256(canonical).hexdigest().encode("ascii")
+        ).replace(
+            b"@LIBRARY_SHA256@", hashlib.sha256(PLUGIN.read_bytes()).hexdigest().encode("ascii")
         ).replace(b"@VERSION@", (ROOT / "VERSION").read_bytes().strip())
         baseline, _, _, baseline_lines = self.run_study("default", trials=1, high=14)
         self.assertEqual(baseline, expected)

@@ -642,6 +642,20 @@ PF_API const char* strategy_get_last_error(pf_strategy_t strategy) {
     return strategy != nullptr ? fake(strategy)->error.c_str() : nullptr;
 }
 
+#if defined(PINEFORGE_HPO_FAKE_PLUGIN_VERSIONED)
+// The engine that a test says this library was built with.
+PF_API const char* pf_version_string() {
+    return std::getenv("PFH_TEST_ENGINE_VERSION");
+}
+
+PF_API pf_version_t pf_version_get() {
+    pf_version_t version{0, 0, 0, ""};
+    if (const char* text = pf_version_string())
+        std::sscanf(text, "%d.%d.%d", &version.major, &version.minor, &version.patch);
+    return version;
+}
+#endif
+
 #if defined(PINEFORGE_HPO_FAKE_PLUGIN_CODED) || defined(PINEFORGE_HPO_FAKE_PLUGIN_STATUS) || \
     defined(PINEFORGE_HPO_FAKE_PLUGIN_CHECKED)
 PF_API int strategy_last_run_status(pf_strategy_t strategy) {

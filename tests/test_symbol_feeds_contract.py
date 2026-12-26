@@ -41,7 +41,10 @@ def legacy_result_bytes(result):
         b', "failure_code": null, "failure_args": null, "failure_origin": null'
     )
     require(result.count(additions) == len(trials), "trial metadata shape changed")
-    return result.replace(additions, b"")
+    # The line that names the builds of the strategy came later, too.
+    builds = [line for line in result.splitlines(True) if line.startswith(b'  "strategies": [')]
+    require(len(builds) == 1, "result metadata shape changed")
+    return result.replace(additions, b"").replace(builds[0], b"")
 
 
 def main():
@@ -167,7 +170,7 @@ def main():
                     b'"pineforge_hpo_version": "' + current_version + b'"',
                 )
                 == legacy_result_bytes(plain.stdout),
-                "no-feed result differs from v0.8 beyond version and additive failure fields",
+                "no-feed result differs from v0.8 beyond version and additive fields",
             )
             random_now, _ = run("--sampler", "random", "--seed", "170905", feeds=False)
             random_old, _ = run(
@@ -178,7 +181,7 @@ def main():
                     b'"pineforge_hpo_version": "0.8.0"',
                     b'"pineforge_hpo_version": "' + current_version + b'"',
                 ) == legacy_result_bytes(random_now.stdout),
-                "random result differs from v0.8 beyond version and additive failure fields",
+                "random result differs from v0.8 beyond version and additive fields",
             )
         index.write_text(json.dumps(document))
         parent_process, parent_trials = run()

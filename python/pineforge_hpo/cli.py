@@ -13,6 +13,7 @@ import math
 import os
 from pathlib import Path
 import re
+import selectors
 import shutil
 import signal
 import subprocess
@@ -1947,6 +1948,28 @@ def _native_process(
             signal.signal(number, handler)
 
 
+# How the runner's own lines begin. The strategy library writes to the same stream.
+_RUNNER_LINE = b"pineforge-hpo-native: "
+# When the runner goes on for so long behind a line of its own, the line is a note, and the
+# user may want to act on it. What it says at its end comes with the result or the failure.
+_NOTE_SECONDS = 1.0
+
+
+def _pass_notes_on(said: bytes) -> bytes:
+    """Print the runner's own lines, as far as they are whole; return everything else."""
+    *lines, rest = said.split(b"\n")
+    others = []
+    for line in lines:
+        if line.startswith(_RUNNER_LINE):
+            text = line.decode(locale.getpreferredencoding(False), "replace")
+            # Where nobody reads standard error any more, the search goes on all the same.
+            with contextlib.suppress(OSError, ValueError):
+                print(text, file=sys.stderr, flush=True)
+        else:
+            others.append(line)
+    return b"\n".join([*others, rest])
+
+
 def _run_native(
     command: Sequence[str],
     stdout: BinaryIO,
@@ -1957,25 +1980,41 @@ def _run_native(
 ) -> subprocess.CompletedProcess:
     # stdout cannot fill a pipe; drain stderr while the child runs, retaining only
     # the requested prefix. Do not use communicate(), which accumulates pipe contents.
-    captured = bytearray()
+    captured = untold = b""
     truncated = False
-    with _native_process(
-        command,
-        stdout=stdout,
-        stderr=subprocess.PIPE,
-        **({"pass_fds": inherited_fds} if inherited_fds else {}),
-    ) as process:
+    with (
+        _native_process(
+            command,
+            stdout=stdout,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+            **({"pass_fds": inherited_fds} if inherited_fds else {}),
+        ) as process,
+        selectors.DefaultSelector() as waiting,
+    ):
         assert process.stderr is not None
+        waiting.register(process.stderr, selectors.EVENT_READ)
         try:
-            while chunk := process.stderr.read(chunk_bytes):
-                remaining = diagnostic_bytes - len(captured)
-                captured.extend(chunk[:remaining])
-                truncated |= len(chunk) > remaining
+            while True:
+                pause = _NOTE_SECONDS if _RUNNER_LINE in untold else None
+                if not waiting.select(pause):
+                    untold = _pass_notes_on(untold)
+                    continue
+                chunk = process.stderr.read(chunk_bytes)
+                if not chunk:
+                    break
+                kept = chunk[: diagnostic_bytes - len(captured)]
+                captured += kept
+                untold += kept
+                truncated |= len(kept) < len(chunk)
             process.wait()
         except BaseException:
             process.kill()
             process.wait()
             raise
+    if process.returncode in {0, 2, _ENDED_BY_TRIAL_EXIT}:
+        # A result follows. A failure keeps the notes, since one of them can say why.
+        captured = untold
     decoder = codecs.getincrementaldecoder(locale.getpreferredencoding(False))()
     diagnostic = decoder.decode(captured, final=not truncated)
     diagnostic = diagnostic.replace("\r\n", "\n").replace("\r", "\n")

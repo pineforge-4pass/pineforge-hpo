@@ -449,7 +449,9 @@ Full terminal records may stream to fd progress and an optional NDJSON file.
 The native CLI intentionally knows nothing about Pine parsing or codegen.
 Its result JSON includes `schema_version`, `pineforge_hpo_version`, and a stable
 `sampler_implementation` identifier in addition to the sampler configuration,
-seed, retained trial table, and artifact key. Proposal-sequence comparisons must
+seed, retained trial table, and artifact key. `strategies` names the engine and the codegen of
+each strategy build that has made trials, and the version of the optimizer that ran them.
+Proposal-sequence comparisons must
 match all of those fields plus logical batch size, lag, pruning, and search space. The
 policy layer also persists `candidate_policy`,
 `candidate_policy_implementation`, `search_space_finite`,

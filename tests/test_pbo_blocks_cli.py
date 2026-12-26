@@ -47,7 +47,7 @@ BOUNDARIES = [1700000000000, 1700000120000, 1700000240000]
 # Ordered key goldens of an ordinary grid result, written independently of native output.
 RESULT_KEYS = (
     "schema_version", "space_hash_version", "space_hash", "space", "pineforge_hpo_version",
-    "sampler_implementation", "ok", "artifact_key", "sampler", "candidate_policy",
+    "sampler_implementation", "ok", "artifact_key", "strategies", "sampler", "candidate_policy",
     "candidate_policy_implementation", "seed", "tpe_history_switch", "sampler_config",
     "direction", "batch_size", "batch_lag", "replay_contract", "continuation_contract",
     "pruner", "pruner_eta", "pruner_rungs", "search_space_finite",

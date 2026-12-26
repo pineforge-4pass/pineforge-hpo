@@ -262,7 +262,7 @@ A JSON object with one member per line. Ids, counts and sizes are decimal string
 | `best` | The best trials as `--trials-out` shows them, without their space: up to 100 or `--best-k`, and at most 128 KiB. |
 | `identity`, `identity_sha256` | What has to stay the same, and its sum. |
 | `table` | The parameters with their types and choices, the constraints, metrics, rungs and blocks that a row has. |
-| `strategies` | For each build of the strategy and each version of the optimizer: `artifact_key`, `library_sha256`, `engine`, `pineforge_hpo_version`, and `from_id`, the trial from which on they have counted. A few trials behind `from_id` can still be those of the entry before, if they had finished earlier than the one in front of them. |
+| `strategies` | For each build of the strategy and each version of the optimizer: `artifact_key`, `library_sha256`, the versions of `engine` and `codegen` in it, `pineforge_hpo_version`, and `from_id`, the trial from which on they have counted. A few trials behind `from_id` can still be those of the entry before, if they had finished earlier than the one in front of them. If the study has taken an older one over whose result has such a list, that one's entries come first. The result has the same list. |
 | `files` | Every file with `name`, `kind`, `first_id`, `last_id`, `rows`, `bytes` and `sha256`. |
 | `sha256` | The sum of all lines in front of it. |
 

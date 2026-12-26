@@ -2568,7 +2568,10 @@ pfh::detail::ResultDocument render_results(
             << pfh::detail::symbol_feeds_identity(&*options.symbol_feeds_record) << "\",\n";
     out
         << "  \"ok\": " << (archive.best_trial_id ? "true" : "false") << ",\n"
-        << "  \"artifact_key\": \"" << json_escape(options.artifact_key) << "\",\n"
+        << "  \"artifact_key\": \"" << json_escape(options.artifact_key) << "\",\n";
+    if (options.strategies.kind == pfh::detail::Json::Kind::Array)
+        out << "  \"strategies\": " << pfh::detail::dump_json(options.strategies) << ",\n";
+    out
         << "  \"sampler\": \"" << json_escape(options.sampler) << "\",\n"
         << "  \"candidate_policy\": \"" << pfh::candidate_policy_name(options.candidate_policy)
         << "\",\n"
@@ -4610,6 +4613,7 @@ StudyResult run_in_folder(PreparedStudy& prepared, pfh::study::StudyWriter& fold
         const bool lacked_room = archive.out_of_room != 0;  // in this part
         archive.speak_for_study(session, different);
 
+        options.strategies = folder.study()->strategies;
         const auto render_start = RunState::Clock::now();
         auto document = render_results(options, space, prepared.finite_cardinality, best, archive,
                                        points.duplicates_skipped(), stop_reason, stop,
@@ -4662,6 +4666,21 @@ StudyResult run_in_folder(PreparedStudy& prepared, pfh::study::StudyWriter& fold
     }
 }
 
+// The result names the builds of the strategy that have made the trials. If older trials come from
+// another engine or converter, or don't say from which, the user hears it before the first new one.
+void name_strategies(PreparedStudy& prepared) {
+    auto& options = prepared.options;
+    const auto* older = options.warm_history.get();
+    auto build = pfh::study::strategy_json(prepared, false);
+    options.strategies = older ? pfh::study::builds_of(*older) : pfh::detail::array_json();
+    if (older) {
+        const auto note = pfh::study::note_on_older_trials(options.strategies, build);
+        if (!note.empty())
+            std::cerr << "pineforge-hpo-native: " << note << '\n';
+    }
+    pfh::study::add_build(options.strategies, std::move(build), older ? older->next_id : 0);
+}
+
 int run(Options options) {
 #ifdef PINEFORGE_HPO_TEST_EVALUATION_COMPLETION
     // The study split must not give RunState a real start and an injected current time.
@@ -4671,6 +4690,7 @@ int run(Options options) {
 #endif
     const auto folder = open_study_folder(options);
     auto prepared = prepare(std::move(options));
+    name_strategies(prepared);
     StudyCallbacks callbacks;
     callbacks.cancelled = [] { return signal_cancelled.load(std::memory_order_relaxed); };
     callbacks.before_publish = [&] { prepared.verify_unchanged(); };

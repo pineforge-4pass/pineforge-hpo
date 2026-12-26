@@ -15,6 +15,7 @@
 #include "continuation.hpp"
 #include "sha256.hpp"
 #include "sobol_continuation.hpp"
+#include "strategy_builds.hpp"
 #include "study.hpp"
 #include "study_command.hpp"
 #include "study_folder.hpp"
@@ -45,10 +46,6 @@
 #include <utility>
 #include <vector>
 
-#ifndef PINEFORGE_HPO_VERSION
-#define PINEFORGE_HPO_VERSION "unknown"
-#endif
-
 namespace pineforge::hpo::study {
 
 // ---- what has to stay the same ----
@@ -60,20 +57,6 @@ public:
         : TypedHpoError<std::runtime_error>("hpo_study_identity_mismatch",
                                             {{"member", member}}, message) {}
 };
-
-inline std::string file_sum(const std::filesystem::path& path) {
-    std::ifstream input(path, std::ios::binary);
-    detail::Sha256 sum;
-    std::vector<char> buffer(std::size_t{1} << 20);
-    while (input) {
-        input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-        sum.update(buffer.data(), static_cast<std::size_t>(input.gcount()));
-    }
-    if (!input.eof())
-        throw TypedHpoError<std::runtime_error>("hpo_input_file_invalid", {},
-                                                "cannot read " + path.string());
-    return sum.hex_digest();
-}
 
 // A double with all its digits. What JSON has no number for stands as a word.
 inline detail::Json exact_json(double value) {
@@ -326,37 +309,6 @@ inline detail::Json study_identity(const cli::PreparedStudy& prepared) {
     return out;
 }
 
-inline constexpr char kOptimizer[] = "pineforge_hpo_version";
-
-// The strategy that counts the trials of this part, and the version of the optimizer that runs it.
-inline detail::Json strategy_json(const cli::PreparedStudy& prepared) {
-    using detail::Json;
-    const auto& key = prepared.options.artifact_key;
-    std::string engine = "unknown";
-    try {
-        engine = prepared.plugin->engine_version().full;
-    } catch (const HpoError&) {
-        // A library whose engine tells no usable version can run all the same.
-    }
-    auto out = detail::object_json();
-    out.members["artifact_key"] = key.empty() ? Json{} : Json::string(key);
-    out.members["library_sha256"] = Json::string(file_sum(prepared.options.strategy));
-    out.members["engine"] = Json::string(engine);
-    out.members[kOptimizer] = Json::string(PINEFORGE_HPO_VERSION);
-    return out;
-}
-
-// The key of an artifact names its whole build. Without two keys the libraries have to be the
-// same files.
-inline bool same_strategy(const detail::Json& left, const detail::Json& right) {
-    using detail::field;
-    const auto& first = field(left, "artifact_key");
-    const auto& second = field(right, "artifact_key");
-    if (first.kind != detail::Json::Kind::Null && second.kind != detail::Json::Kind::Null)
-        return first.text() == second.text();
-    return field(left, "library_sha256").text() == field(right, "library_sha256").text();
-}
-
 // A value for a person: short, and cut only between two characters.
 inline std::string shown_value(const detail::Json* value) {
     constexpr std::size_t kMost = 200;
@@ -498,14 +450,14 @@ inline detail::Json begin_part(const cli::PreparedStudy& prepared, StudyWriter& 
                              "file once more with --warm-start");
     Study study;
     study.id = new_study_id();
-    if (prepared.options.warm_history)
+    if (prepared.options.warm_history) {
         study.first_id = prepared.options.warm_history->next_id;
+        study.strategies = builds_of(*prepared.options.warm_history);
+    }
     study.identity = std::move(identity);
     study.layout = study_layout(prepared);
     const RowTable fits(study.layout.columns());
-    auto counted = strategy;
-    counted.members["from_id"] = decimal_json(study.first_id);
-    study.strategies.items.push_back(std::move(counted));
+    add_build(study.strategies, strategy, study.first_id);
     const auto changes = writer.commit(std::move(study));
     tell(*writer.study(), changes);
     return strategy;
@@ -514,10 +466,7 @@ inline detail::Json begin_part(const cli::PreparedStudy& prepared, StudyWriter& 
 // Keeps in the study from which trial on another strategy or version of the optimizer counts.
 inline void note_strategy(Session& session, detail::Json strategy) {
     auto& counted = session.study().strategies.items;
-    const auto version = [](const detail::Json& entry) {
-        return detail::field(entry, kOptimizer).text();
-    };
-    if (same_strategy(counted.back(), strategy) && version(counted.back()) == version(strategy))
+    if (same_entry(counted.back(), strategy))
         return;
     strategy.members["from_id"] = decimal_json(session.first_id());
     if (detail::field(counted.back(), "from_id").text() ==

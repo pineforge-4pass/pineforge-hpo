@@ -5,8 +5,9 @@ A native binary built from the v0.12.0 tag (the baseline) and the build under te
 studies at 1, 2, 4 and 8 workers: the baseline without any schedule option, the build under test
 once without it and once with `--schedule batches`. For grid, random, tpe (with and without
 replacement) and dlib_global the `trials[]` bytes and the whole result must match byte for byte;
-the only difference allowed is the version string that names the running release. (The sobol and
-candidates samplers do not exist in v0.12.0, so they have no baseline.)
+the only differences allowed are the version string that names the running release and the line
+that names the builds of the strategy, which came later. (The sobol and candidates samplers do
+not exist in v0.12.0, so they have no baseline.)
 
 The test needs two binaries, so it takes the baseline path as an argument. When the path is not a
 file, optional mode reports a skip (exit status 77); --require-baseline instead reports an error
@@ -53,6 +54,7 @@ BASELINE = BASELINE_PATH.resolve()
 
 VERSION_FIELD = re.compile(rb'"pineforge_hpo_version": "[^"]*"')
 VERSION_PLACEHOLDER = b'"pineforge_hpo_version": "<version>"'
+STRATEGIES_LINE = re.compile(rb'^  "strategies": \[.*\],\n', re.MULTILINE)
 
 
 class DefaultUnchangedTests(unittest.TestCase):
@@ -96,10 +98,13 @@ class DefaultUnchangedTests(unittest.TestCase):
         start = stdout.index(b'  "trials": [') + len(b'  "trials": ')
         return stdout[start:stdout.rfind(b"\n}")]
 
-    def whole_result(self, completed) -> bytes:
-        """The whole result as raw bytes with only the version string replaced."""
+    def whole_result(self, completed, *, names_builds: bool = True) -> bytes:
+        """The whole result as raw bytes, with the version string replaced and without the line
+        that names the builds of the strategy."""
         replaced, count = VERSION_FIELD.subn(VERSION_PLACEHOLDER, self.stdout_of(completed))
         self.assertEqual(count, 1, "the result must record its version exactly once")
+        replaced, count = STRATEGIES_LINE.subn(b"", replaced)
+        self.assertEqual(count, int(names_builds), "lines that name the builds of the strategy")
         return replaced
 
     def test_the_two_binaries_are_different_builds(self) -> None:
@@ -117,8 +122,9 @@ class DefaultUnchangedTests(unittest.TestCase):
 
     def test_default_matches_v012(self) -> None:
         """Fails on any byte of difference in trials[] or anywhere else in the whole result,
-        except the version string, between the baseline and the build under test with the
-        schedule unset or set to batches, for each sampler at each worker count."""
+        except the version string and the line of the strategy's builds, between the baseline and
+        the build under test with the schedule unset or set to batches, for each sampler at each
+        worker count."""
         # With so many candidates the sampler asks in two groups which of them are taken.
         once = ("--candidate-policy", "without_replacement", "--tpe-ei-candidates", "100")
         for sampler, *policy in (("grid",), ("random",), ("tpe",), ("tpe", *once),
@@ -134,7 +140,7 @@ class DefaultUnchangedTests(unittest.TestCase):
                                      "trials[] differs with the schedule unset")
                     self.assertEqual(self.trial_bytes(explicit), reference,
                                      "trials[] differs with --schedule batches")
-                    whole = self.whole_result(baseline)
+                    whole = self.whole_result(baseline, names_builds=False)
                     self.assertEqual(self.whole_result(omitted), whole,
                                      "the result differs with the schedule unset")
                     self.assertEqual(self.whole_result(explicit), whole,
