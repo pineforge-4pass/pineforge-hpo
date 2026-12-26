@@ -69,7 +69,8 @@ class EngineWarningsTests(unittest.TestCase):
         price = 48
         for index, close in enumerate((64, 80, 112, 96, 64, 48) * 5):
             high, low = max(price, close), min(price, close)
-            rows.append(f"{1704067200000 + index * 14400000},{price},{high},{low},{close},1")
+            self.last_bar = 1704067200000 + index * 14400000
+            rows.append(f"{self.last_bar},{price},{high},{low},{close},1")
             price = close
         self.bars.write_text("\n".join(rows) + "\n", encoding="utf-8")
         self.plain, said = self.search()
@@ -78,20 +79,119 @@ class EngineWarningsTests(unittest.TestCase):
         self.best = self.plain["best_trial_id"]
         self.assertGreater(self.plain["best_value"], 0)
 
-    def search(self, *options) -> tuple[dict, list[str]]:
+    def search(self, *options, expected=0, script_tf=240,
+               objective="metrics.all.net_profit") -> tuple[dict, list[str]]:
         """A result, and what the runner says on standard error."""
         done = subprocess.run(
             [str(item) for item in (
                 NATIVE, "run", "--strategy", STRATEGY, "--ohlcv", self.bars,
-                "--objective", "metrics.all.net_profit", "--sampler", "grid",
+                "--objective", objective, "--sampler", "grid",
                 "--int-dim", "Length", LENGTHS[0], LENGTHS[-1], 1,
-                "--input-tf", 240, "--script-tf", 240, "--workers", 2, *options)],
-            capture_output=True, text=True, check=False)
-        self.assertEqual(done.returncode, 0, done.stderr)
+                "--input-tf", 240, "--script-tf", script_tf, "--workers", 2, *options)],
+            capture_output=True, text=True, check=False, timeout=30)
+        self.assertEqual(done.returncode, expected, done.stderr)
         own = "pineforge-hpo-native: "
         lines = done.stderr.splitlines()
         self.assertTrue(all(line.startswith(own) for line in lines), done.stderr)
         return json.loads(done.stdout), [line.removeprefix(own) for line in lines]
+
+    def test_every_trial_failed_with_the_same_chart_error(self) -> None:
+        for mode in ("all", "none"):
+            with self.subTest(mode=mode):
+                result, said = self.search("--trials-out", mode, script_tf="12h", expected=2)
+                self.assertFalse(result["ok"])
+                self.assertIsNone(result["best_trial_id"])
+                self.assertEqual(result["trials_completed"], len(LENGTHS))
+                if mode == "all":
+                    self.assertEqual({trial["status"] for trial in result["trials"]},
+                                     {"engine_error"})
+                else:
+                    self.assertEqual(result["trials"], [])
+                    self.assertEqual(result["summary"]["counts_by_status"],
+                                     {"engine_error": len(LENGTHS)})
+                self.assertEqual(len(said), 1, said)
+                self.assertIn("no 12h chart", said[0].lower())
+                self.assertRegex(said[0], rf"\b{len(LENGTHS)}\b")
+
+    def test_the_most_common_error_counts_only_its_own_trials(self) -> None:
+        result, said = self.search("--fixed-input", "FailRun", f"train:{self.last_bar}",
+                                   "--fixed-input", "FailLength", LENGTHS[0],
+                                   "--trials-out", "none", script_tf="12h", expected=2)
+        self.assertEqual(result["summary"]["counts_by_status"], {"engine_error": len(LENGTHS)})
+        self.assertEqual(len(said), 1, said)
+        self.assertIn("no 12h chart", said[0].lower())
+        self.assertRegex(said[0], rf"\b{len(LENGTHS) - 1}\b")
+
+    def test_scored_trials_that_miss_the_constraint(self) -> None:
+        result, said = self.search("--constraint", "metrics.all.num_trades >= 100",
+                                   "--trials-out", "none", expected=2)
+        self.assertFalse(result["ok"])
+        self.assertIsNone(result["best_value"])
+        self.assertEqual(result["summary"]["counts_by_status"],
+                         {"constraint_violation": len(LENGTHS)})
+        self.assertEqual(len(said), 1, said)
+        self.assertRegex(said[0], r"(?i)\bconstraints?\b")
+        self.assertRegex(said[0], rf"\b{len(LENGTHS)}\b")
+
+    def test_no_trial_traded_after_a_late_start(self) -> None:
+        for mode in ("all", "none"):
+            with self.subTest(mode=mode):
+                result, said = self.search("--trade-start-ms", 1706745600000,
+                                           "--trials-out", mode, "--best-k", 1)
+                self.assertTrue(result["ok"])
+                self.assertEqual(result["best_trial_id"], 0)
+                self.assertEqual(result["best_value"], 0)
+                self.assertEqual(result["trials_completed"], len(LENGTHS))
+                if mode == "all":
+                    self.assertEqual([trial["total_trades"] for trial in result["trials"]],
+                                     [0] * len(LENGTHS))
+                self.assertEqual(len(said), 1, said)
+                self.assertRegex(said[0], r"(?i)\btrad(?:e[ds]?|ing)\b")
+                self.assertRegex(said[0], r"(?i)\b(no|none|not|never|without|zero|0)\b")
+
+    def test_a_trade_outside_the_retained_winner_counts(self) -> None:
+        self.assertTrue(any(trial["total_trades"] for trial in self.plain["trials"]))
+        result, said = self.search("--direction", "minimize", "--trials-out", "best-k",
+                                   "--best-k", 1, objective="metrics.equity.max_equity_drawdown")
+        self.assertEqual(result["trials_completed"], len(LENGTHS))
+        self.assertEqual([trial["total_trades"] for trial in result["trials"]], [0])
+        self.assertEqual(said, [])
+
+    def test_trades_in_scored_but_infeasible_trials_count(self) -> None:
+        result, said = self.search("--constraint", "metrics.all.num_trades < 1",
+                                   "--trials-out", "none", "--best-k", 1)
+        self.assertEqual(result["summary"]["counts_by_status"],
+                         {"ok": 1, "constraint_violation": len(LENGTHS) - 1})
+        self.assertEqual(result["best_value"], 0)
+        self.assertEqual(said, [])
+
+    def test_new_trials_alone_do_not_describe_a_warm_start(self) -> None:
+        earlier, _ = self.search("--max-trials", 2)
+        self.assertTrue(any(row["total_trades"] for row in earlier["trials"]))
+        parent = self.root / "earlier.json"
+        parent.write_text(json.dumps(earlier), encoding="utf-8")
+        result, said = self.search("--warm-start", parent, "--max-trials", 2,
+                                   "--trade-start-ms", 1706745600000)
+        self.assertTrue(result["full_parameter_coverage"])
+        self.assertEqual([row["total_trades"] for row in result["trials"]], [0, 0])
+        self.assertEqual(said, [])
+
+    def test_grid_notice_compares_the_trial_limit_to_the_whole_grid(self) -> None:
+        for limit in (3, len(LENGTHS)):
+            with self.subTest(limit=limit):
+                result, said = self.search("--max-trials", limit, "--trials-out", "best-k",
+                                           "--best-k", 1)
+                self.assertEqual(result["trials_completed"], limit)
+                self.assertEqual(result["full_parameter_coverage"], limit == len(LENGTHS))
+                prefix = self.plain["trials"][:limit]
+                self.assertEqual(result["best_value"], max(trial["objective"] for trial in prefix))
+                if limit == len(LENGTHS):
+                    self.assertEqual(said, [])
+                else:
+                    self.assertEqual(len(said), 1, said)
+                    self.assertRegex(said[0], r"(?i)\bgrid\b")
+                    self.assertRegex(said[0], rf"\b{limit}\b")
+                    self.assertRegex(said[0], rf"\b{len(LENGTHS)}\b")
 
     def test_each_warning_is_said_once_and_counted(self) -> None:
         result, said = self.search(*told(DEFAULTS, MISSING))

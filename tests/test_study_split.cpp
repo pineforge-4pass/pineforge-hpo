@@ -873,7 +873,9 @@ void suite(const Path& self, const Path& native, const Path& plugin, const Path&
                     command.insert(command.end(), {"--constraint", "metrics.all.num_trades<3"});
                 const auto row = run_child(root, label, command,
                     {plugin, manifest, csv, result, stream, proof});
-                require(row.code == 0 && read_file(row.errors).empty(),
+                require(row.code == 0 && read_file(row.errors) ==
+                            "pineforge-hpo-native: the trial limit covered only 3 of 9 points "
+                            "on the grid\n",
                         "selection CLI changed exit/stderr");
                 std::vector<detail::Json> terminal;
                 std::istringstream lines(read_file(stream));
