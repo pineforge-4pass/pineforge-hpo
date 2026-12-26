@@ -33,7 +33,8 @@
   in months, weeks, days or bars; `start_ms`, `end_ms`, `warmup_bars` and `train_warmup_bars`. The
   folder gets the figures over all tests under the engine's names, the account as one curve, all
   trades, and the search and the test of every window. After a break the same command goes on with
-  the first window that isn't finished. The native runner has the same command with `--wf-*`
+  the first window that isn't finished. Keep the parameters in the same order when resuming:
+  a different order can give a different winner. The native runner has the same command with `--wf-*`
   options. Every chart can be cut but one of bars of several days, such as `3D`. For C++ callers,
   `compute_account_ratios()` gives the yearly figures of such an account, and
   `SelectedEvaluationResult` gains `trade_names`.
