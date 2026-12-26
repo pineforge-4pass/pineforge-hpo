@@ -80,7 +80,9 @@ three native wall runs per mode, cumulative input-bar work, best objective,
 baseline-best rank/status, untimed full-window shadow quality checks, and raw
 array SHA-256 replay at 1/2/4/8 workers. It compares prefix reruns with streaming
 for first/best candidates using the study's drawdown coefficient. Raw output and
-the metadata sidecar stay in the selected ignored output directory. See
+the metadata sidecar stay in the selected ignored output directory. Two of the three
+studies use strategies and prices that are not public: without those files the driver
+says so and runs the example alone. See
 [the published design and measurements](../docs/batching.md).
 
 ### Common policy

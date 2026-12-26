@@ -419,9 +419,8 @@ was never proposed. Shadow work is excluded from measured wall time/bars.
 | Volatility | halving3 | 2.008658 | 2,750,440 | 6551.819999999991 | 2 / absent | 42 |
 | Volatility | lag1+halving3 | 1.433000 | 3,127,946 | 5937.942500000003 | 1 / absent | 38 |
 
-The public real-strategy sources are
-`068-ta-bb-rsi-mean-reversion-01` and
-`085-ta-stdev-sma-expansion-break-01` in the pinned engine's benchmark assets.
+The two real strategies and their prices are in no public repository. Where the
+benchmark doesn't find them, it says so and runs the example alone.
 These are a bounded paired-seed measurement, not a claim of universal optimum
 preservation or speedup. Host scheduling changes absolute wall times between
 measurement passes; the bar totals and objective/replay checks are exact.
