@@ -1138,7 +1138,7 @@ def feed_syminfo_override_case(case: str, native: str, plugin: str, output: str)
     }
     names = "type, ticker, currency"
     diagnostic = f"pineforge-hpo does not apply syminfo key(s) of feed {symbol}: {names}"
-    warning = f"warning: {diagnostic}; the results do not apply them."
+    warning = f"pineforge-hpo-native: warning: {diagnostic}; the results do not apply them."
     child_env = os.environ.copy()
     child_env.pop("PINEFORGE_STRICT_METADATA", None)
     if case == "strict":

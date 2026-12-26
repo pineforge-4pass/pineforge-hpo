@@ -59,6 +59,7 @@ class Studies:
         workers=2,
         strategy=None,
         private_memory=None,
+        stderr=subprocess.PIPE,
         **environment,
     ):
         """Eight trials, Length 1 to 8 in this order; returns the result and standard error."""
@@ -80,7 +81,8 @@ class Studies:
                 *("--fixed-input", "Case", case, "--workers", str(workers)),
                 *options,
             ],
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=stderr,
             text=True,
             env={**inherited, **environment},
             preexec_fn=bound if private_memory else None,
@@ -142,6 +144,14 @@ def refused(studies):
         and SHORT.fullmatch(errors),
         f"{[trial['status'] for trial in result['trials']]}, {errors}",
     )
+    # This pipe gives each write by itself. The note is one, so the log of a run beside it can't
+    # get between its words.
+    reader, writer = os.pipe2(os.O_DIRECT)
+    studies.run("refused", workers=8, private_memory=320 << 20, stderr=writer)
+    os.close(writer)
+    first = os.read(reader, 1 << 16).decode()
+    require(SHORT.fullmatch(first), f"the first write is not the whole note: {first}")
+    os.close(reader)
 
 
 def never(studies):

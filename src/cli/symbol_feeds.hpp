@@ -3,6 +3,7 @@
 #include <pineforge/hpo/error.hpp>
 
 #include "continuation.hpp"
+#include "say.hpp"
 #include <pineforge/hpo/dataset.hpp>
 #include <pineforge/hpo/symbol_feeds.hpp>
 
@@ -16,7 +17,6 @@
 #include <cstdlib>
 #include <deque>
 #include <fstream>
-#include <iostream>
 #include <limits>
 #include <map>
 #include <optional>
@@ -539,7 +539,7 @@ inline void report_syminfo_overrides(const Json* runner, const JsonMemberOrder& 
             throw TypedHpoError<std::invalid_argument>(
                 "hpo_study_spec_invalid", {{"reason", "syminfo_override_unsupported"}}, message);
     }
-    std::cerr << "warning: " << message << "; the results do not apply them.\n";
+    cli::say("warning: " + message + "; the results do not apply them.");
 }
 
 inline SymbolFeeds load_symbol_feeds(const Json& document, const std::filesystem::path& directory,
