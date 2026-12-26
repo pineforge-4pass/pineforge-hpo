@@ -23,7 +23,9 @@
 //       one multi-worker run must complete out of id order.
 // A swap or a changed value only counts when it changes what some proposal saw, and the controls
 // need at least one replayed proposal (not only a refusal of the log) to differ in the
-// multi-worker runs, so a replay that ignored the log would fail them.
+// multi-worker runs, so a replay that ignored the log would fail them. Whether a run has such a
+// swap is up to its threads: they decide which trials have ended at a proposal. So the multi-worker
+// runs are repeated with other seeds until every control has been exercised, at most 20 times.
 
 #include <pineforge/hpo/sampler.hpp>
 #include "../src/cli/continuation.hpp"
@@ -68,6 +70,7 @@ void expect(bool condition, const std::string& message) {
 
 constexpr std::uint64_t kBudget = 40;
 constexpr std::uint64_t kSeed = 20261011;
+constexpr std::uint64_t kRounds = 20;
 
 // ---- Running the native binary -------------------------------------------------------------
 
@@ -118,12 +121,12 @@ void write_bars(const std::filesystem::path& csv) {
 // that the objective grows with `Length`.
 std::vector<std::string> native_arguments(const std::string& plugin,
                                           const std::filesystem::path& csv, unsigned workers,
-                                          const std::filesystem::path& result) {
+                                          std::uint64_t seed, const std::filesystem::path& result) {
     return {
         "run", "--strategy", plugin, "--ohlcv", csv.string(),
         "--objective", "metrics.all.net_profit",
         "--sampler", "tpe", "--max-trials", std::to_string(kBudget),
-        "--seed", std::to_string(kSeed), "--workers", std::to_string(workers),
+        "--seed", std::to_string(seed), "--workers", std::to_string(workers),
         "--schedule", "rolling", "--tpe-startup-trials", "5",
         "--input-tf", "1", "--script-tf", "5", "--chart-timezone", "Asia/Taipei",
         "--bar-magnifier", "true", "--magnifier-samples", "6",
@@ -389,6 +392,8 @@ struct Totals {
     bool out_of_order_seen = false;  // a multi-worker run completed out of id order
     std::size_t swap_differs = 0;    // multi-worker swaps that changed a replayed proposal
     std::size_t prefix_differs = 0;  // multi-worker edits that changed a replayed proposal
+
+    bool exercised() const { return out_of_order_seen && swap_differs > 0 && prefix_differs > 0; }
 };
 
 void check_run(const Recording& recording, unsigned workers, Totals& totals) {
@@ -467,15 +472,19 @@ int main(int argc, char** argv) {
         write_bars(csv);
 
         Totals totals;
-        for (const unsigned workers : {1u, 2u, 4u}) {
-            const auto result = directory / ("result-" + std::to_string(workers) + ".json");
-            const int status =
-                run_native(native, native_arguments(plugin, csv, workers, result));
-            expect(status == 0, "the native run with " + std::to_string(workers) +
-                                    " worker(s) exited with status " + std::to_string(status));
-            if (status != 0)
-                continue;
-            check_run(load(result), workers, totals);
+        for (std::uint64_t round = 0; round < kRounds && !totals.exercised(); ++round) {
+            for (const unsigned workers : {1u, 2u, 4u}) {
+                if (round > 0 && workers == 1)
+                    continue;
+                const auto result = directory / ("result-" + std::to_string(round) + "-" +
+                                                 std::to_string(workers) + ".json");
+                const int status = run_native(
+                    native, native_arguments(plugin, csv, workers, kSeed + round, result));
+                expect(status == 0, "the native run with " + std::to_string(workers) +
+                                        " worker(s) exited with status " + std::to_string(status));
+                if (status == 0)
+                    check_run(load(result), workers, totals);
+            }
         }
         // Control (c), and the controls that need a replayed proposal (not only a refusal of the
         // log) to differ: with several workers there are unfinished trials at a proposal, so an
