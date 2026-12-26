@@ -20,6 +20,13 @@
   where the finished trials are. Before, it said that memory had run out.
 - When the engine rejects a trial's input as too small or too large, the trial names the input.
   Before, the message could say only that the value was below the minimum or above the maximum.
+- When the engine rejects a strategy override, the message names the setting and gives the
+  reason, for example `value below minimum for override 'initial_capital'`.
+- `pineforge-hpo run` and Python's `prepare_run()` report the largest trial budget,
+  `18446744073709551615`, when `sampler.trials` exceeds it. The same limit applies to
+  `--max-trials` when running a study in parts.
+- When `study export` has to write in place, an interruption can leave a partial export, but
+  rows from the previous export no longer appear after the new ones.
 - `--warm-start` compares the numbers of another symbol's facts by value. Before, a study that
   reads another symbol was refused when its result had been read as JSON and written again, because
   `1.0` became `1`.
@@ -67,9 +74,12 @@
   row on `--progress-fd` for every commit, the member `study_folder` in the result, and eight
   failure codes. `prepare_run` accepts `study_dir=`. Without `--study-dir` a search gives what it
   gave before. See `docs/study-folder.md`.
-- `--warm-start` refuses a Sobol study of an earlier version with a real setting, or an integer one
-  with `log`, with exit 4. Finish it with that version or begin it again; the same study gives the
-  same trials. For every other study nothing changes.
+- `--warm-start` goes on with a Sobol study of an earlier version also when it has a real setting,
+  or an integer one with `log`. It checks that every recorded trial has the point that this version
+  gives it. One warning says that the build has changed, and the result names the builds and the
+  trial from which each of them counts (`sobol_builds`); a study in a folder does the same. Later
+  points may differ from those that the earlier version would have proposed. Before, such a study
+  was refused with exit 4.
 - C++: `RandomSampler`, `TpeSampler` and `Pruner` give their state out and go on from it
   (`state`/`restore`, `study_state`/`restore_study_state`), and `TpeSampler::reserve_in` keeps the
   tried points of a finite policy in a set of the caller's own (`ReservedPoints`).
@@ -94,10 +104,17 @@
   engine's sentence on it in `read_first` at the very top, ahead of every figure.
   `pineforge-hpo run` now brings the warnings to the screen ahead of the result in any case. Before,
   the result of a search that took less than a second came first.
-- A price file with times in seconds, microseconds or nanoseconds is refused with the way out, and
-  so is one with finer bars or with those of another symbol, and a start of trading
-  (`trade_start_ms`) in such a unit. Before, the script got wrong dates, and the start had no
-  effect. For C++ callers, `Dataset::load_csv()` takes the timeframe of the bars as well.
+- `pineforge-hpo run` prints its closing messages even when a program reading the result closes
+  the pipe early. Before, a command such as `head` could hide the final warning count.
+- A price file with times in seconds, microseconds or nanoseconds is refused with the way out,
+  including files with finer bars or those of another symbol. Before, the script got wrong dates.
+  For C++ callers, `Dataset::load_csv()` takes the timeframe of the bars as well.
+- `trade_start_ms` now reads a day such as `20251201` as midnight UTC when that time falls
+  within the chart. Before, the number was read as milliseconds in January 1970. Seconds,
+  microseconds and nanoseconds are also converted when they place the start within the chart.
+  A start between milliseconds rounds up. A number already in range as milliseconds, or one
+  that fits none of these readings, stays unchanged. The runner reports each conversion once
+  and records the milliseconds used for trading in `applied_runtime.trade_start_ms`.
 - When a study names a compiled strategy (`artifact`) with another engine inside than the one that
   is installed, `pineforge-hpo run` and `walk-forward` say so on standard error and go on. Before,
   the older engine did the work without a word.

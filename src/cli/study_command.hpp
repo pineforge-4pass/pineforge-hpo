@@ -294,13 +294,10 @@ public:
 
     template <class Rows>
     void publish(Rows rows) {
-        const auto write_rows = [&] {
-            rows([&](const std::string& row) { write(row); });
-            finish();
-        };
         try {
             if (open_stream_or_temporary()) {
-                write_rows();
+                rows([&](const std::string& row) { write(row); });
+                finish();
                 return;
             }
         } catch (const NoRoom&) {
@@ -315,8 +312,14 @@ public:
                 fail("the file size limit is too small for");
             remaining -= row.size() + 1;
         });
-        open_in_place();
-        write_rows();
+        rows([&](const std::string& row) {
+            if (!stream_)
+                open_in_place();
+            write(row);
+        });
+        if (!stream_)
+            open_in_place();
+        finish();
     }
 
 private:
@@ -391,6 +394,8 @@ private:
             fail("the output changed during study export:");
         cli::say("writing " + path_.string() +
                  " in place; if the export stops early, the file may be incomplete");
+        if (::ftruncate(::fileno(stream_), 0) != 0)
+            fail("cannot set the length of");
     }
 
     [[noreturn]] void write_failed(int error) const {
@@ -410,11 +415,6 @@ private:
         errno = 0;
         if (std::fflush(stream_) != 0 || std::ferror(stream_))
             write_failed(errno);
-        if (temporary_.empty() && S_ISREG(created_.st_mode)) {
-            const auto size = ::ftello(stream_);
-            if (size < 0 || ::ftruncate(::fileno(stream_), size) != 0)
-                fail("cannot set the length of");
-        }
         if (!temporary_.empty() && replacing_) {
             const int descriptor = ::fileno(stream_);
             if ((before_.st_uid != created_.st_uid || before_.st_gid != created_.st_gid) &&
