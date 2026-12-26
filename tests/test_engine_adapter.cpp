@@ -768,7 +768,8 @@ PF_API int strategy_set_override_checked(
     if (std::strcmp(key, "unknown_override") == 0)
         return checked_refusal(strategy, "strategy_set_override", PF_SETTINGS_INVALID_ARGUMENT,
                                "unknown_key", "unknown override key", error, capacity);
-    if (std::strcmp(key, "initial_capital") == 0 && std::strtod(value, nullptr) < 0.0)
+    if ((std::strcmp(key, "initial_capital") == 0 || std::strcmp(key, "commission_value") == 0) &&
+        std::strtod(value, nullptr) < 0.0)
         return checked_refusal(strategy, "strategy_set_override", PF_SETTINGS_INVALID_ARGUMENT,
                                "value_below_minimum", "value below minimum", error, capacity);
     if (std::strcmp(key, "commission_type") == 0 && std::strcmp(value, "percent") != 0)
@@ -2046,9 +2047,16 @@ void test_checked_input_diagnostic(const std::filesystem::path& coded_path) {
                                  {{"initial_capital", "123456"}}, "strategy_set_input");
     require(message == "value below minimum for input 'FixedNumber'",
             "input refusal did not identify just the rejected input and reason");
-    require(refusal({{"Length", "14"}}, {{"initial_capital", "-27"}}, "strategy_set_override") ==
-                "value below minimum",
-            "input context changed an override diagnostic");
+    const ParameterValues valid{{"commission_value", "0"}, {"initial_capital", "123456"}};
+    require(executor.execute({{"Length", "14"}}, valid).succeeded(),
+            "a zero commission was rejected");
+    for (const std::string key : {"initial_capital", "commission_value"}) {
+        auto overrides = valid;
+        overrides[key] = "-27";
+        const auto reason = refusal({{"Length", "14"}}, overrides, "strategy_set_override");
+        require(reason == "value below minimum for override '" + key + "'",
+                "expected the rejected override '" + key + "', got: " + reason);
+    }
     require(executor.execute({{"Length", "101"}}).succeeded(),
             "an unbounded strategy inherited another trial's input limits");
 }

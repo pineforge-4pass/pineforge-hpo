@@ -18,6 +18,7 @@
 #include "early_stop.hpp"
 #include "failure_json.hpp"
 #include "json.hpp"
+#include "moment.hpp"
 #include "run_room.hpp"
 #include "runner_seccomp.hpp"
 #include "say.hpp"
@@ -454,7 +455,8 @@ void print_help() {
               << "  --syminfo FILE              flat or wrapped instrument JSON\n"
               << "  --session-calendar FILE     engine session calendar JSON\n"
               << "  --input-tf TF --script-tf TF --chart-timezone TZ\n"
-              << "  --trade-start-ms MS         orders only on bars from this Unix time on\n"
+              << "  --trade-start-ms MS         orders from this Unix time in milliseconds or\n"
+              << "                              YYYYMMDD at midnight UTC (1900-2099)\n"
               << "  --aux-security-feed FILE    the chart symbol's finer CSV bars for"
                  " request.security\n"
               << "  --aux-security-input-tf TF  timeframe of these bars; both or neither\n"
@@ -2314,32 +2316,6 @@ pfh::MetricMap collect_metrics(const pfh::ReportSnapshot& report,
     return metrics;
 }
 
-// A start of trading in seconds lies before every bar, so it would do nothing, and one in
-// microseconds or nanoseconds behind them, so no trial would trade.
-void check_trade_start(std::int64_t start_ms, const pfh::Dataset& prices) {
-    constexpr std::int64_t kMost = std::numeric_limits<std::int64_t>::max() / 1000;
-    const auto within = [&](std::int64_t time) {
-        return prices.data()[0].timestamp <= time &&
-               time <= prices.data()[prices.size() - 1].timestamp;
-    };
-    const auto refuse_as = [&](const std::string& unit, const std::string& way_out) {
-        throw pfh::TypedHpoError<std::invalid_argument>(
-            "hpo_study_spec_invalid", {{"reason", "study"}},
-            "trade_start_ms " + std::to_string(start_ms) + " looks like " + unit +
-                ", and it is in milliseconds; " + way_out);
-    };
-    if (within(start_ms))
-        return;
-    if (-kMost <= start_ms && start_ms <= kMost && within(start_ms * 1000))
-        refuse_as("seconds", "multiply it by 1000");
-    if (!pfh::detail::StampUnits::too_late(start_ms))
-        return;
-    if (within(start_ms / 1000))
-        refuse_as("microseconds", "divide it by 1000");
-    if (within(start_ms / 1'000'000))
-        refuse_as("nanoseconds", "divide it by 1000000");
-}
-
 void validate_metric_identifiers(const std::vector<const pfh::MetricExpression*>& expressions) {
     const pfh::ReportSnapshot schema;
     for (const auto* expression : expressions) {
@@ -2948,12 +2924,18 @@ pfh::detail::ResultDocument render_results(
         out << ", \"numeric_build_identity\": \""
             << json_escape(std::string(pfh::return_stats_numeric_build_identity())) << "\"}";
     }
-    if (options.sobol_descriptor && archive.sobol_part())
+    if (options.sobol_descriptor && archive.sobol_part()) {
         out << ",\n  \"sobol\": "
             << pfh::detail::render_sobol_block(
                    *options.sobol_descriptor,
                    archive.sobol_part()->summary(options.sobol_first_index,
                                                  options.sobol_parent_exact));
+        if (!options.sobol_builds.items.empty()) {
+            const auto builds = pfh::detail::dump_json(options.sobol_builds);
+            out << ",\n  \"sobol_builds\": " << builds
+                << ",\n  \"sobol_builds_sha256\": \"" << pfh::detail::sha256(builds) << "\"";
+        }
+    }
     if (options.candidate_list && archive.coverage())
         out << ",\n  \"candidate_list\": "
             << pfh::detail::candidate_list_json(*options.candidate_list, *archive.coverage());
@@ -3481,6 +3463,8 @@ PreparedStudy prepare(Options options) {
                 options.output);
             options.sobol_first_index = admission.next_id;
             options.sobol_parent_exact = admission.parent_exact;
+            options.sobol_builds = std::move(admission.builds);
+            options.sobol_build_changed = admission.build_changed;
             warm = std::make_shared<pfh::detail::WarmHistory>(std::move(admission.history));
         } else {
             warm = std::make_shared<pfh::detail::WarmHistory>(pfh::detail::load_warm_history(
@@ -3580,7 +3564,8 @@ PreparedStudy prepare(Options options) {
         ? pfh::Dataset::load_csv(options.ohlcv, options.input_timeframe)
         : pfh::Dataset::load_bin(options.ohlcv_bin, options.verify_bin));
     if (options.trade_start_ms)
-        check_trade_start(*options.trade_start_ms, *dataset);
+        options.trade_start_ms =
+            normalize_moment_ms("trade_start_ms", *options.trade_start_ms, *dataset);
     pfh::BacktestConfiguration configuration;
     configuration.input_timeframe = options.input_timeframe;
     configuration.script_timeframe = options.script_timeframe;
@@ -3870,6 +3855,12 @@ void admit_context_continuation(Options& options, const pfh::SearchSpace& space,
     }
 }
 
+void warn_sobol_build(const Options& options) {
+    if (options.sobol_build_changed)
+        say("Sobol is continuing with a different numeric build. New points may differ from "
+            "what the earlier build would have proposed.");
+}
+
 StudyResult run_study_contexts(
     const PreparedStudy& prepared, std::optional<pfh::DatasetView> single_view,
     std::shared_ptr<const ContextSelector> selector,
@@ -3933,6 +3924,7 @@ StudyResult run_study_contexts(
             options.context_selector->catalogue().verify_unchanged();
     };
 
+    warn_sobol_build(options);
     TrialArchive archive(options, space, finite_cardinality.has_value());
     pfh::detail::EarlyStop early_stop(options.no_improvement_trials, options.fail_fast,
                                       options.direction == Direction::kMinimize);
@@ -4533,6 +4525,8 @@ StudyResult run_in_folder(PreparedStudy& prepared, pfh::study::StudyWriter& fold
          options.direction == Direction::kMinimize},
         part, points.proposer(), pruner, points.tried());
     study::note_strategy(session, strategy);
+    study::note_sobol_builds(session, options);
+    warn_sobol_build(options);
 
     auto committed = StudyClock::now();
     const auto commit = [&](bool last, bool may_join) {

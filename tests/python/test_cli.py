@@ -2470,6 +2470,47 @@ class CliTests(unittest.TestCase):
         start_process.assert_not_called()
 
     @mock.patch("pineforge_hpo.cli.ArtifactBuilder")
+    def test_prepare_run_checks_the_trial_limit_before_building(
+        self, builder_type: mock.Mock
+    ) -> None:
+        import pineforge_hpo
+
+        maximum = (1 << 64) - 1
+        builder_type.return_value.build.return_value = self._artifact()
+        self._write_study(sampler={"kind": "grid", "seed": 7, "trials": maximum})
+        command, _ = pineforge_hpo.prepare_run(
+            self.study_path, self.root, native=self.native
+        )
+        self.assertEqual(command[command.index("--max-trials") + 1], str(maximum))
+        builder_type.reset_mock()
+
+        self._write_study(sampler={"kind": "grid", "seed": 7, "trials": maximum + 1})
+        with self.assertRaises((CliError, StudySpecError)) as raised:
+            pineforge_hpo.prepare_run(self.study_path, self.root, native=self.native)
+        self.assertIn("sampler.trials", str(raised.exception))
+        self.assertIn(str(maximum), str(raised.exception))
+        builder_type.assert_not_called()
+
+    def test_part_trial_limit_names_the_largest_accepted_budget(self) -> None:
+        maximum = (1 << 64) - 1
+        options = self._run_arguments(
+            "--study-dir", str(self.root / "study"), "--max-trials"
+        )
+        parser = _parser()
+        self.assertEqual(
+            parser.parse_args([*options, str(maximum)]).max_trials, maximum
+        )
+        stderr = io.StringIO()
+        with (
+            contextlib.redirect_stderr(stderr),
+            self.assertRaises(SystemExit) as raised,
+        ):
+            parser.parse_args([*options, str(maximum + 1)])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("--max-trials", stderr.getvalue())
+        self.assertIn(str(maximum), stderr.getvalue())
+
+    @mock.patch("pineforge_hpo.cli.ArtifactBuilder")
     def test_prepare_exhaustive_continuation_uses_remaining_budget(
         self, builder_type: mock.Mock
     ) -> None:

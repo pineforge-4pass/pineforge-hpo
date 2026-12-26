@@ -838,11 +838,12 @@ dimensions 2 to 1024, dimension 1 implicit; see `NOTICE`). It is native `--sampl
   hash, the numeric identity and the mapper revision); `next_index` is one more than this part's
   largest terminal trial ID and counts every terminal trial whether or not its row is retained
   (`trials_out` best-k and none included, and a timed-out or fatal result too).
-- **Continuation.** `--warm-start` accepts only a complete Sobol result (`trials_out` all, earlier
-  parts in `warm_start_trials`) whose identity equals the new run's. Rows-only
-  files, arrays, JSONL, binary history, results of other samplers, summaries and any identity
-  mismatch are refused with exit 4 (`hpo_warm_start_rejected`), with no fallback mode and no new
-  checkpoint format. Every parent row, ancestors included, must equal the generator at its trial
+- **Continuation.** `--warm-start` needs a complete Sobol result (`trials_out` all, earlier
+  parts in `warm_start_trials`). The runner checks the result against its own descriptor hash.
+  Only the `build_sha256` field of a bound numeric identity may differ from the current run.
+  Rows-only files, arrays, JSONL, binary history, results of other samplers, summaries and
+  incompatible descriptors are refused with exit 4 (`hpo_warm_start_rejected`).
+  Every parent row, ancestors included, must equal the current generator at its trial
   ID, and the claimed indices and `exact_stream` are recomputed from the rows: a claim that
   contradicts them is refused in either direction. An unsorted row array is accepted (row order
   has no meaning), a repeated ID is not, a parent with no row at all is refused, and a parent
@@ -850,6 +851,16 @@ dimensions 2 to 1024, dimension 1 implicit; see `NOTICE`). It is native `--sampl
   the parent's largest ID plus one and never refills a hole. The generic loader's own limits
   (subnormal parameters, capacity) still apply and are not relaxed; this is not a
   claim that arbitrary history continues exactly.
+- **A change of numeric build.** The runner warns once on standard error when it changes
+  builds, including when it reopens a study folder. The result keeps the builds in
+  `sobol_builds`, in order, each with its `numeric_build_identity` and the first proposal
+  ID `from_id` as a decimal string. `sobol_builds_sha256` covers that array as compact JSON
+  with sorted keys. These fields appear only for a change of build and travel with later
+  imports. If an older folder already marked a change without naming the builds, the list
+  starts at the next known change. For a JSON import, `exact_stream` describes the recorded
+  points against the current generator. It cannot tell whether the earlier build would have
+  proposed the same points next. A folder uses its saved state without replaying the rows and reports
+  `study_folder.exact: false` and `sobol.exact_stream: false` after a build change.
 - **What the claims are.** (P) A row with trial ID `t` holds the point fixed by the run identity
   and `t` alone, whatever the workers, batch size, lag, failures or other rows. (E) If the parent
   rows are exactly IDs 0 to `m - 1` and the identities match, the continuation's rows equal rows

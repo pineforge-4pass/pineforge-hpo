@@ -190,8 +190,7 @@ inline std::string sobol_identity(const SobolDescriptor& descriptor) {
 ///        for a space with a stepped-real, linear-real, log-real or log-integer column; std::nullopt
 ///        for a discrete-only space. Passing it for a discrete-only space, or omitting it for a space
 ///        that needs it, is an integrator bug and throws hpo_invariant. The identity string is bound
-///        verbatim and is never interpreted here, except that continuation refuses a string containing
-///        kSobolFlagsUnavailable (see admit_sobol_parent()).
+///        verbatim. Only continuation can allow a change of the build digest.
 /// @throws TypedHpoError<std::logic_error> (hpo_invariant) on an integrator bug.
 inline SobolDescriptor make_sobol_descriptor(const SobolSampler& sampler,
                                              std::string space_hash,
@@ -325,6 +324,8 @@ struct SobolAdmission {
     /// Rows inherited from earlier parts (`warm_start_trials`) and rows of the parent's own part.
     std::uint64_t ancestor_rows = 0;
     std::uint64_t part_rows = 0;
+    Json builds = array_json();
+    bool build_changed = false;
 };
 
 namespace sobol_detail {
@@ -363,6 +364,80 @@ inline bool string_member(const Json& object, const char* key, std::string& out)
         return false;
     out = found->second.value;
     return true;
+}
+
+inline bool compatible_build(std::string_view earlier, std::string_view current) {
+    constexpr std::string_view marker = ";build_sha256:";
+    const auto at = current.find(marker);
+    if (at == std::string_view::npos || earlier.size() != current.size())
+        return false;
+    const auto start = at + marker.size();
+    const auto end = start + 64;
+    return current.rfind("portable-sobol-v1;", 0) == 0 &&
+           end < current.size() && current[end] == ';' &&
+           current.substr(0, start) == earlier.substr(0, start) &&
+           sobol_is_sha256_hex(current.substr(start, 64)) &&
+           sobol_is_sha256_hex(earlier.substr(start, 64)) &&
+           current.substr(end) == earlier.substr(end);
+}
+
+inline Json build_entry(std::uint64_t from, const std::string& identity) {
+    auto entry = object_json();
+    entry.members["from_id"] = Json::string(std::to_string(from));
+    entry.members["numeric_build_identity"] = Json::string(identity);
+    return entry;
+}
+
+inline void change_build(Json& builds, std::uint64_t from, const std::string& earlier,
+                         const std::string& current) {
+    auto& entries = builds.items;
+    if (from == 0)
+        return;
+    if (entries.empty())
+        entries.push_back(build_entry(0, earlier));
+    if (field(entries.back(), "from_id").value == std::to_string(from))
+        entries.pop_back();
+    if (entries.empty() || field(entries.back(), "numeric_build_identity").value != current)
+        entries.push_back(build_entry(from, current));
+    if (entries.size() == 1 && field(entries.front(), "from_id").value == "0")
+        entries.clear();
+}
+
+inline bool valid_builds(const Json& list, const std::string& current, std::uint64_t first,
+                         const std::vector<std::uint64_t>* ids = nullptr) {
+    if (list.kind != Json::Kind::Array || list.items.empty() ||
+        (ids && (list.items.size() < 2 || list.items.size() > ids->size() + 1)))
+        return false;
+    std::optional<std::uint64_t> last;
+    std::string previous;
+    for (const auto& entry : list.items) {
+        std::string start, build;
+        if (!has_exact_keys(entry, {"from_id", "numeric_build_identity"}) ||
+            !string_member(entry, "from_id", start) ||
+            !string_member(entry, "numeric_build_identity", build) ||
+            !compatible_build(build, current) || build == previous)
+            return false;
+        const auto from = parse_sobol_decimal(start);
+        if (!from || *from > first || (last ? *from <= *last : ids && *from != 0) ||
+            (ids && *from && !std::binary_search(ids->begin(), ids->end(), *from - 1)))
+            return false;
+        previous = std::move(build);
+        last = from;
+    }
+    return previous == current;
+}
+
+inline Json parent_builds(const Json& document, const SobolDescriptor& parent,
+                         std::uint64_t first, const std::vector<std::uint64_t>& ids) {
+    const auto* list = document.find("sobol_builds");
+    const auto* sum = document.find("sobol_builds_sha256");
+    if (!list && !sum)
+        return array_json();
+    if (!parent.numeric_build_identity || !list || !sum || sum->kind != Json::Kind::String ||
+        !valid_builds(*list, *parent.numeric_build_identity, first, &ids) ||
+        sum->value != sha256(dump_json(*list)))
+        sobol_refuse(sobol_refusal::kBlockInvalid);
+    return *list;
 }
 
 /// A parsed `sobol` block; every field already shape-checked, none yet compared to a run.
@@ -480,7 +555,7 @@ inline bool same_point(const Candidate& left, const Candidate& right) noexcept {
 ///
 /// Accepted: a JSON object (the full-result form; rows-only arrays, JSONL, binary v2, foreign-sampler
 /// and summary / best-k / none results are refused, with no fallback) with sampler "sobol",
-/// trials_out "all", an exact-key `sobol` block, the same descriptor and identity as @p expected,
+/// trials_out "all", an exact-key `sobol` block, the same descriptor except for a bound build digest,
 /// consistent counts and indices, and every row (ancestors from `warm_start_trials` plus the part's
 /// `trials`) equal to SobolSampler::at(trial_id) under the descriptor.
 ///
@@ -571,7 +646,11 @@ inline SobolAdmission admit_sobol_parent(const std::filesystem::path& path,
         if (parent.seed != expected.seed) differs("seed");
         if (parent.columns != expected.columns) differs("columns");
         if (parent.space_hash != expected.space_hash) differs("space_hash");
-        if (parent.numeric_build_identity != expected.numeric_build_identity) sobol_refuse(kForeignBuild);
+        const bool changed = parent.numeric_build_identity != expected.numeric_build_identity;
+        if (changed && (!parent.numeric_build_identity || !expected.numeric_build_identity ||
+                        !compatible_build(*parent.numeric_build_identity,
+                                          *expected.numeric_build_identity)))
+            sobol_refuse(kForeignBuild);
         if (parent.mapper_contract != expected.mapper_contract || parent.mapper_revision != expected.mapper_revision)
             differs("mapper");
         if (expected.scramble == SobolScramble::DigitalShift) {
@@ -586,7 +665,7 @@ inline SobolAdmission admit_sobol_parent(const std::filesystem::path& path,
             sobol_refuse(kNumericUnavailable);
         if (parent.identity != sobol_identity(parent))
             sobol_refuse(kIdentityForged);
-        if (parent.identity != expected.identity)
+        if (!changed && parent.identity != expected.identity)
             sobol_refuse(kIdentityMismatch);
 
         // (3) Rows, partition, counts and indices.
@@ -644,6 +723,7 @@ inline SobolAdmission admit_sobol_parent(const std::filesystem::path& path,
         const bool exact = ancestors_exact && part_exact;
         if (block_facts.exact_stream != exact)
             sobol_refuse(kExactClaim);
+        auto builds = parent_builds(document, parent, first_index, all_ids);
 
         // (4) Generic validation (space, objective, symbol feeds, statuses, parameters).
         auto history = admit_json_parent(std::move(parsed), path, space, recorded_space);
@@ -652,10 +732,26 @@ inline SobolAdmission admit_sobol_parent(const std::filesystem::path& path,
 
         // (5) Generator agreement for every row, ancestors included.
         const SobolSampler verifier(space, expected.seed.value_or(0), expected.scramble);
+        const bool check_original = changed || !builds.items.empty() || std::any_of(
+            space.dimensions().begin(), space.dimensions().end(), [](const auto& dimension) {
+                const auto* real = std::get_if<RealDimension>(&dimension);
+                return real && (real->step() || real->low() == real->high());
+            });
         for (std::uint64_t row = 0; row < history.size(); ++row) {
             const auto point = history.trials->observation(space, row).candidate;
             if (!same_point(point, verifier.at(point.id)))
                 sobol_refuse(kRowForged);
+            if (check_original) {
+                const auto record = history.trials->record(row);
+                const auto& values = field(record, "parameters");
+                for (const auto& [name, value] : point.values) {
+                    const auto& original = field(values, name);
+                    const auto scalar = std::holds_alternative<double>(value)
+                        ? ParameterValue(original.real()) : scalar_value(original);
+                    if (!same_parameter(value, scalar))
+                        sobol_refuse(kRowForged);
+                }
+            }
         }
 
         // (6) Trial-ID budget (same rule and text as the generic preflight).
@@ -668,6 +764,11 @@ inline SobolAdmission admit_sobol_parent(const std::filesystem::path& path,
         admission.parent_exact = exact;
         admission.ancestor_rows = ancestors.count;
         admission.part_rows = part.count;
+        if (changed)
+            change_build(builds, next_index, *parent.numeric_build_identity,
+                         *expected.numeric_build_identity);
+        admission.builds = std::move(builds);
+        admission.build_changed = changed;
         admission.history = std::move(history);
         return admission;
     } catch (const WarmStartError&) {
