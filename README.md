@@ -495,9 +495,10 @@ pineforge-hpo run study.json --warm-start parent.warm > continued.result.json
 ```
 
 Continue a study with the release that began it; after an upgrade, start a new one. A
-continuation does not compare versions, and engine 2.0.0 gives some strategies other trades
-than 1.16.0: TPE would learn from scores that the new engine does not give, and grid and
-random would skip the combinations that the old one tried.
+continuation says when the older trials come from another engine or codegen, but it goes on, and
+engine 2.0.0 gives some strategies other trades than 1.16.0: TPE would learn from scores that
+the new engine does not give, and grid and random would skip the combinations that the old one
+tried. The result's `strategies` names the versions.
 
 `pineforge-hpo run` accepts `--trials-out all|best-k|none` and `--best-k N`
 (default 10); omitted flags preserve all-trial retention.

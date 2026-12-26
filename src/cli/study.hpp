@@ -123,6 +123,8 @@ struct Options {
     std::string sampler = "grid";
     CandidatePolicy candidate_policy = CandidatePolicy::SamplerDefault;
     std::string artifact_key;
+    // Which builds of the strategy have made the trials, for the result (strategy_builds.hpp).
+    detail::Json strategies;
     std::string input_timeframe;
     std::string script_timeframe;
     std::string chart_timezone;
@@ -281,6 +283,10 @@ struct StudyOutputs {
 };
 
 PreparedStudy prepare(Options options);
+
+// Puts the build of the strategy into the study's options, behind those of its older trials, for
+// the result. Tells the user if the older trials come from other versions.
+void name_strategies(PreparedStudy& prepared);
 
 // Each invocation owns and destroys its sampler, pruner history, archive, spool, progress writer
 // and workers, plus any explicit trial/proof output resources through publication. The

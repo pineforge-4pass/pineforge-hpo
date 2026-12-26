@@ -16,6 +16,7 @@ import random
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -80,12 +81,14 @@ def _fake_native(arguments: list[str]) -> int:
     parser.add_argument("--output", type=Path)
     parser.add_argument("--expect-output", type=Path)
     parser.add_argument("--expect-arena")
+    parser.add_argument("--wait-for", type=Path)
     args = parser.parse_args(arguments)
     _fixture_paths(
         _SCRIPT,
         *([args.trials_file] if args.trials_file else []),
         *([args.output] if args.output else []),
         *([args.expect_output] if args.expect_output else []),
+        *([args.wait_for] if args.wait_for else []),
         announce=False,
     )
     if args.crash:
@@ -123,6 +126,13 @@ def _fake_native(arguments: list[str]) -> int:
     sys.stderr.write(args.stderr)
     for _ in range(args.stderr_mib * 16):
         sys.stderr.write("e" * (64 * 1024))
+    if args.wait_for:
+        sys.stderr.flush()
+        end = time.monotonic() + 20
+        while not args.wait_for.exists():
+            if time.monotonic() > end:
+                raise RuntimeError("nobody has answered the note")
+            time.sleep(0.01)
     return args.exit_code
 
 
@@ -889,6 +899,44 @@ class RunStreamingTests(unittest.TestCase):
         self.assertEqual({name: published[name] for name in document}, document)
         self.assertEqual(self.errors.getvalue(), line)
         self._assert_clean()
+
+    def test_a_note_of_the_native_runner_arrives_while_the_search_goes_on(self) -> None:
+        answer = self.root / "answer"
+        note = "pineforge-hpo-native: memory is short\n"
+
+        class Reader(io.StringIO):
+            """Answers as soon as the note is there; the runner waits for that."""
+
+            def write(self, value: str) -> int:
+                if "memory is short" in value:
+                    answer.touch()
+                return super().write(value)
+
+        said = "a warning of the strategy library\n" + note + "another one"
+        runner = ("--stderr", said, "--wait-for", str(answer))
+        self.errors = Reader()
+        self.assertEqual(self._run(_native_command(*runner)), 0)
+        self.assertEqual(self.errors.getvalue(), note)  # once
+        self._assert_clean()
+        # A failure keeps the whole text, whatever the user has read already.
+        answer.unlink()
+        self.errors = Reader()
+        with self.assertRaises(cli.CliError) as caught:
+            self._run(_native_command(*runner, "--exit-code", "1"))
+        self.assertIn(said, str(caught.exception))
+        self.assertEqual(self.errors.getvalue(), note)
+        # Where nobody reads standard error any more, the search goes on.
+        answer.unlink()
+
+        class Gone(Reader):
+            def write(self, value: str) -> int:
+                super().write(value)
+                raise BrokenPipeError
+
+        self.errors = Gone()
+        self.output = io.StringIO()
+        self.assertEqual(self._run(_native_command(*runner)), 0)
+        self.assertEqual(json.loads(self.output.getvalue())["strategy_id"], "strategy")
 
     def test_exit_three_without_a_study_result_stays_an_error(self) -> None:
         result = '"ok":true,"stop_reason":"trial_timeout","trials":[]'

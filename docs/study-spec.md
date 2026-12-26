@@ -1395,6 +1395,18 @@ behavior: the caller is responsible for keeping observations semantically compar
 Engine 2.0.0 gives some strategies other trades than 1.16.0, so start a new study after
 that upgrade instead of continuing an old one.
 
+A result says which engine and codegen its trials come from, and which version of the
+optimizer ran them. `strategies` has an entry for each build of the strategy that has made
+some of them, and a new one where another version of the optimizer goes on: `artifact_key`;
+`engine` and `codegen`, the two versions, or `"unknown"` where the library and the manifest
+beside it don't tell them; `pineforge_hpo_version`; `from_id`, the entry's first trial, as a
+decimal string; and `library_sha256`, which is `null` where the key names the build. A run
+that goes on with an older result begins with the entries of that one. If one of them has
+another engine or codegen, the runner says so on standard error before its first trial. It
+says so too if the older trials don't tell where they come from: a trials file, a binary
+history, or a result of an earlier release, which has no such list. The run goes on in every
+case. Whether the old numbers still count is for you to decide.
+
 The input is auto-detected as binary v2 blocks (0.6.0), terminal-trial JSONL,
 a standalone trial array, or a complete result object. Result objects combine
 `warm_start_trials` with new `trials`.

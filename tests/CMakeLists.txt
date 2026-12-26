@@ -621,7 +621,8 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t* bars, int bar_co
         endif()
     endforeach()
 
-    foreach(extension CODED STATUS CHECKED BAD_ABI SCRATCH SCRATCH_NO_TABLES SCRATCH_NO_ARENA)
+    foreach(extension CODED STATUS CHECKED BAD_ABI VERSIONED
+                      SCRATCH SCRATCH_NO_TABLES SCRATCH_NO_ARENA)
         string(TOLOWER "${extension}" extension_name)
         add_library(pineforge_hpo_fake_strategy_${extension_name} SHARED test_engine_adapter.cpp)
         target_compile_definitions(pineforge_hpo_fake_strategy_${extension_name} PRIVATE
@@ -1391,6 +1392,11 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t* bars, int bar_co
             set_property(TEST pineforge_hpo_study_dir APPEND PROPERTY
                 ENVIRONMENT "PFH_RUNS_HAVE_PROCESSES=1")
         endif()
+        add_test(NAME pineforge_hpo_strategy_builds
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_strategy_builds.py"
+                $<TARGET_FILE:pineforge-hpo-native>
+                $<TARGET_FILE:pineforge_hpo_fake_strategy_versioned>
+                $<TARGET_FILE:pineforge_hpo_fake_strategy>)
         add_test(NAME pineforge_hpo_streamed_trial_retention
             COMMAND "${Python3_EXECUTABLE}" -I
                 "${CMAKE_CURRENT_SOURCE_DIR}/test_streamed_trial_retention.py"

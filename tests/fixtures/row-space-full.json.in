@@ -7,6 +7,7 @@
   "sampler_implementation": "pineforge_grid_v2_finite",
   "ok": true,
   "artifact_key": "",
+  "strategies": [{"artifact_key":null,"codegen":"unknown","engine":"unknown","from_id":"0","library_sha256":"@LIBRARY_SHA256@","pineforge_hpo_version":"@VERSION@"}],
   "sampler": "grid",
   "candidate_policy": "sampler_default",
   "candidate_policy_implementation": "sampler_default",

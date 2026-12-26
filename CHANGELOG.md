@@ -64,6 +64,12 @@
 - C++: `RandomSampler`, `TpeSampler` and `Pruner` give their state out and go on from it
   (`state`/`restore`, `study_state`/`restore_study_state`), and `TpeSampler::reserve_in` keeps the
   tried points of a finite policy in a set of the caller's own (`ReservedPoints`).
+- A result says which engine and codegen its trials come from, and which version of the optimizer
+  ran them: the new member `strategies`, which `study.json` has too. When a run goes on with trials
+  of another engine or codegen, or with ones that don't say from which they come, `pineforge-hpo`
+  says so once on standard error. Before, old numbers stood beside new ones without a word.
+- `pineforge-hpo run` passes on what its runner says while the search still goes on, such as that
+  memory is short. Before, it came with the result.
 
 ## 2.0.2 (2026-12-25)
 

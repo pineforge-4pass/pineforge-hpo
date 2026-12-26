@@ -133,6 +133,7 @@ void send_row(int descriptor, const std::string& row, const std::function<bool()
 PreparedStudy prepare_study(Options options) {
     PreparedStudy study = prepare(std::move(options));
     study.plugin->require_selected_window();
+    name_strategies(study);
     return study;
 }
 

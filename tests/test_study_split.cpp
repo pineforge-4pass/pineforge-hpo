@@ -223,7 +223,10 @@ std::vector<std::string> ordinary_command(const Path& native, const Path& plugin
 // Independent wire pin, not rendered by production code and never recorded from a runner.
 // For v=1..9 the fixture contributes 16*v+20 per bar: sum=900. With capital=100000,
 // candidate Length=L scores 1000+L; IDs are L-1. Every number below is integer-exact.
-std::string ordinary_expected() {
+// The library tells no version and has no key, so its SHA-256 names it: only that comes from
+// outside, by the hash that test_symbol_bindings.cpp holds against published digests.
+std::string ordinary_expected(const Path& plugin) {
+    const std::string library_sum = detail::sha256(read_file(plugin));
     // SHA-256 independently computed with Python hashlib; AR-CX recomputed it on 2026-10-25
     // and matched the literal below. Canonical preimage bytes (no trailing newline):
     // {"objective":{"constraints":[],"direction":"maximize","expression":"metrics.all.net_profit"},"parameters":{"Length":{"high":"9","kind":"integer","log":false,"low":"1","step":"1"}},"space_hash_version":1}
@@ -242,6 +245,9 @@ std::string ordinary_expected() {
         << "  \"sampler_implementation\": \"pineforge_grid_v2_finite\",\n"
         << "  \"ok\": true,\n"
         << "  \"artifact_key\": \"\",\n"
+        << "  \"strategies\": [{\"artifact_key\":null,\"codegen\":\"unknown\","
+           "\"engine\":\"unknown\",\"from_id\":\"0\",\"library_sha256\":\""
+        << library_sum << "\",\"pineforge_hpo_version\":\"" << PINEFORGE_HPO_VERSION << "\"}],\n"
         << "  \"sampler\": \"grid\",\n"
         << "  \"candidate_policy\": \"sampler_default\",\n"
         << "  \"candidate_policy_implementation\": \"sampler_default\",\n"
@@ -795,7 +801,7 @@ void suite(const Path& self, const Path& native, const Path& plugin, const Path&
     const auto output = root / "ordinary.json";
     const auto pin = run_child(root, "ordinary", ordinary_command(native, plugin, csv, output),
                                {plugin, manifest, csv, output});
-    const auto expected = ordinary_expected();
+    const auto expected = ordinary_expected(plugin);
     write_file(root / "ordinary.expected.json", expected);
     require(pin.code == 0 && read_file(pin.errors).empty(), "ordinary study changed exit/stderr");
     require(read_file(pin.output) == expected && read_file(output) == expected,
