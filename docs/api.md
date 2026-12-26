@@ -509,7 +509,9 @@ options and are not passed to the native command.
   using the chunk size, with each extracted metadata field also capped by
   `--diagnostic-bytes`. Oversized failure args become `null` while the code and origin
   are retained when they fit the bound; oversized stderr is drained and its captured
-  prefix has `\n[native stderr truncated]` appended. A very small `--diagnostic-bytes`
+  prefix has `\n[native stderr truncated]` appended. The runner's own lines, which begin
+  with `pineforge-hpo-native: `, have a bound of the same size for themselves: what a
+  strategy logs hides none of them. A very small `--diagnostic-bytes`
   can make a failure's `code` or `origin` oversized, in which case the failure is
   reported as `hpo_unclassified_error` and the stdout fallback is shortened to
   the bound.

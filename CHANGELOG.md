@@ -70,7 +70,10 @@
   of another engine or codegen, or with ones that don't say from which they come, `pineforge-hpo`
   says so once on standard error. Before, old numbers stood beside new ones without a word.
 - `pineforge-hpo run` passes on what its runner says while the search still goes on, such as that
-  memory is short. Before, it came with the result.
+  memory is short. Before, it came with the result, and not at all when a script had logged more
+  than 64 KiB by then.
+- `pineforge-hpo run` shows the warning that some facts of another symbol, those in its
+  `_pineforge_runner_syminfo`, have no effect. Before, only the native runner did.
 
 ## 2.0.2 (2026-12-25)
 

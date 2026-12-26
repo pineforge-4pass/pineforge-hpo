@@ -65,8 +65,10 @@ def _fixture_paths(*paths: Path, announce: bool = True) -> None:
 def _fake_native(arguments: list[str]) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--payload", default="{}")
+    parser.add_argument("--log-lines", type=int, default=0)
     parser.add_argument("--stderr", default="")
     parser.add_argument("--stderr-mib", type=int, default=0)
+    parser.add_argument("--last-stderr", default="")
     parser.add_argument("--exit-code", type=int, default=0)
     parser.add_argument("--mib", type=int)
     parser.add_argument("--crash", action="store_true")
@@ -123,16 +125,19 @@ def _fake_native(arguments: list[str]) -> int:
                 b'"args":{},"exit_code":1}'
             )
         sys.stdout.buffer.write(b"}\n")
-    sys.stderr.write(args.stderr)
+    log_line = "[INFO] a bar\n" if args.log_lines else ""
+    sys.stderr.write(log_line * args.log_lines + args.stderr)
     for _ in range(args.stderr_mib * 16):
         sys.stderr.write("e" * (64 * 1024))
     if args.wait_for:
-        sys.stderr.flush()
         end = time.monotonic() + 20
         while not args.wait_for.exists():
             if time.monotonic() > end:
                 raise RuntimeError("nobody has answered the note")
+            sys.stderr.write(log_line)
+            sys.stderr.flush()
             time.sleep(0.01)
+    sys.stderr.write(args.last_stderr)
     return args.exit_code
 
 
@@ -146,6 +151,19 @@ def _study(root: Path) -> SimpleNamespace:
 def _native_command(*arguments: str) -> list[str]:
     _fixture_paths(_SCRIPT)
     return [sys.executable, "-I", str(_SCRIPT), "--fake-native", *arguments]
+
+
+class _AnsweringReader(io.StringIO):
+    """The standard error of a user who answers a note at once; the runner waits for that."""
+
+    def __init__(self, answer: Path) -> None:
+        super().__init__()
+        self.answer = answer
+
+    def write(self, value: str) -> int:
+        if "memory is short" in value:
+            self.answer.touch()
+        return super().write(value)
 
 
 def _measure(arguments: list[str]) -> int:
@@ -903,24 +921,15 @@ class RunStreamingTests(unittest.TestCase):
     def test_a_note_of_the_native_runner_arrives_while_the_search_goes_on(self) -> None:
         answer = self.root / "answer"
         note = "pineforge-hpo-native: memory is short\n"
-
-        class Reader(io.StringIO):
-            """Answers as soon as the note is there; the runner waits for that."""
-
-            def write(self, value: str) -> int:
-                if "memory is short" in value:
-                    answer.touch()
-                return super().write(value)
-
         said = "a warning of the strategy library\n" + note + "another one"
         runner = ("--stderr", said, "--wait-for", str(answer))
-        self.errors = Reader()
+        self.errors = _AnsweringReader(answer)
         self.assertEqual(self._run(_native_command(*runner)), 0)
         self.assertEqual(self.errors.getvalue(), note)  # once
         self._assert_clean()
         # A failure keeps the whole text, whatever the user has read already.
         answer.unlink()
-        self.errors = Reader()
+        self.errors = _AnsweringReader(answer)
         with self.assertRaises(cli.CliError) as caught:
             self._run(_native_command(*runner, "--exit-code", "1"))
         self.assertIn(said, str(caught.exception))
@@ -928,15 +937,70 @@ class RunStreamingTests(unittest.TestCase):
         # Where nobody reads standard error any more, the search goes on.
         answer.unlink()
 
-        class Gone(Reader):
+        class Gone(_AnsweringReader):
             def write(self, value: str) -> int:
                 super().write(value)
                 raise BrokenPipeError
 
-        self.errors = Gone()
+        self.errors = Gone(answer)
         self.output = io.StringIO()
         self.assertEqual(self._run(_native_command(*runner)), 0)
         self.assertEqual(json.loads(self.output.getvalue())["strategy_id"], "strategy")
+
+    def test_no_line_of_the_native_runner_is_lost_in_the_log_of_a_script(self) -> None:
+        # The log is longer than what is kept of it, has begun a line when the runner writes its
+        # own, and goes on without a pause until the user has read that.
+        answer = self.root / "answer"
+        note = "pineforge-hpo-native: memory is short\n"
+        last = "pineforge-hpo-native: 1 of 8 trials ended because memory ran out\n"
+        runner = _native_command(
+            *("--log-lines", "6000", "--stderr", "[INFO] " + note),
+            *("--wait-for", str(answer), "--last-stderr", last),
+        )
+        self.errors = _AnsweringReader(answer)
+        self.assertEqual(self._run(runner), 0)
+        self.assertEqual(self.errors.getvalue(), note + last)
+        self._assert_clean()
+        # A failure has the first part of the log and all that the runner has said.
+        answer.unlink()
+        self.errors = _AnsweringReader(answer)
+        with self.assertRaises(cli.CliError) as caught:
+            self._run([*runner, "--exit-code", "1"])
+        self.assertEqual(self.errors.getvalue(), note)
+        said = str(caught.exception)
+        self.assertIn("exit 1: [INFO] a bar\n[INFO] a bar\n", said)
+        end = "\n[native stderr truncated]\n" + note + last.rstrip()
+        self.assertEqual(said[-len(end) :], end)
+        self.assertLess(len(said), 64 * 1024 + 256)
+
+    def test_lines_of_the_native_runner_are_found_wherever_a_read_ends(self) -> None:
+        draw = random.Random(20261226)
+        texts = ("[INFO] ", "a bar\n", "é🚀" * 9, "pineforge-hpo-native", "\n")
+        for number in range(200):
+            said = ""
+            notes = []
+            for _ in range(draw.randrange(24)):
+                if len(notes) < 6 and draw.random() < 0.25:
+                    notes.append(f"pineforge-hpo-native: note {len(notes)}\n")
+                    said += notes[-1]
+                else:
+                    said += draw.choice(texts)
+            raw = said.encode("utf-8")
+            bound = draw.choice((200, 500, 5000))
+            kept = set()
+            for size in (1, 2, 21, 22, 23, 100, 5000):
+                words = cli._NativeWords(bound)
+                for start in range(0, len(raw), size):
+                    words.add(raw[start : start + size])
+                words.end()
+                kept.add(cli._decoded(words.everything))
+            with self.subTest(number=number, bound=bound, said=said):
+                self.assertEqual(len(kept), 1)
+                lines = kept.pop().split("\n")
+                own = [
+                    line for line in lines if line.startswith("pineforge-hpo-native: ")
+                ]
+                self.assertEqual(own, [note.rstrip() for note in notes])
 
     def test_exit_three_without_a_study_result_stays_an_error(self) -> None:
         result = '"ok":true,"stop_reason":"trial_timeout","trials":[]'

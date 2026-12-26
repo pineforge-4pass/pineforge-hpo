@@ -1257,10 +1257,11 @@ Both options take decimal integers and are checked before starting the child or
 creating a wrapper spool. For both options, the largest accepted value is the platform's
 read-size limit, `sys.maxsize`; larger values are refused before the child starts.
 Oversized failure args become `null` while code and origin are retained when they fit;
-truncated stderr has `\n[native stderr truncated]` appended. A very small
-`--diagnostic-bytes` can make a failure's `code` or `origin` oversized, in which
-case the failure is reported as `hpo_unclassified_error` and the stdout fallback
-is shortened to the bound.
+truncated stderr has `\n[native stderr truncated]` appended. The runner's own lines, which
+begin with `pineforge-hpo-native: `, have a bound of the same size for themselves: what a
+strategy logs hides none of them. A very small `--diagnostic-bytes` can make a failure's
+`code` or `origin` oversized, in which case the failure is reported as
+`hpo_unclassified_error` and the stdout fallback is shortened to the bound.
 Both wrapper spools are closed on success or failure, with no retry in another directory
 or backend. Anonymous memory backing holds the complete raw and formatted results and can
 grow as O(output bytes). The chunk and diagnostic bounds do not cap total spool storage or

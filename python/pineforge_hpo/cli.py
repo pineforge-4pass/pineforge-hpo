@@ -1955,19 +1955,80 @@ _RUNNER_LINE = b"pineforge-hpo-native: "
 _NOTE_SECONDS = 1.0
 
 
-def _pass_notes_on(said: bytes) -> bytes:
-    """Print the runner's own lines, as far as they are whole; return everything else."""
-    *lines, rest = said.split(b"\n")
-    others = []
-    for line in lines:
-        if line.startswith(_RUNNER_LINE):
-            text = line.decode(locale.getpreferredencoding(False), "replace")
-            # Where nobody reads standard error any more, the search goes on all the same.
-            with contextlib.suppress(OSError, ValueError):
-                print(text, file=sys.stderr, flush=True)
-        else:
-            others.append(line)
-    return b"\n".join([*others, rest])
+class _NativeWords:
+    """What comes on the native runner's standard error.
+
+    The strategy library writes there too, for example every ``log.info()`` of a script, and
+    that can go on without an end. So the runner's own lines have a bound for themselves, and
+    none of them is lost behind the library's text.
+    """
+
+    def __init__(self, bound: int) -> None:
+        self._bound = bound
+        # For the runner's lines and for the rest.
+        self._room = {True: bound, False: bound}
+        self._line = b""  # the last one, as long as it has no end
+        # Of the first note that nobody has read yet.
+        self._note_time: float | None = None
+        self.everything: list[bytes] = []
+        self.untold: list[bytes] = []  # without the notes that the user has read
+
+    def add(self, chunk: bytes) -> None:
+        *lines, line = (self._line + chunk).split(b"\n")
+        for whole in lines:
+            self._take(whole + b"\n")
+        if len(line) > self._bound + len(_RUNNER_LINE):
+            # It is cut anyway. A line of the runner's can have begun in its last bytes.
+            rest = b"" if _RUNNER_LINE in line else line[1 - len(_RUNNER_LINE) :]
+            self._take(line[: len(line) - len(rest)])
+            line = rest
+        self._line = line
+
+    def end(self) -> None:
+        self._take(self._line)
+        self._line = b""
+
+    def seconds_to_a_note(self) -> float | None:
+        if self._note_time is None:
+            return None
+        return max(self._note_time + _NOTE_SECONDS - time.monotonic(), 0)
+
+    def pass_notes_on(self) -> None:
+        notes = [text for text in self.untold if text.startswith(_RUNNER_LINE)]
+        self.untold = [text for text in self.untold if text not in notes]
+        self._note_time = None
+        # Where nobody reads standard error any more, the search goes on all the same.
+        with contextlib.suppress(OSError, ValueError):
+            print(_decoded(notes), end="", file=sys.stderr, flush=True)
+
+    def _take(self, line: bytes) -> None:
+        # The library can be in the middle of a line when the runner writes one of its own.
+        before, own, words = line.partition(_RUNNER_LINE)
+        if before:
+            self._keep(before + b"\n" if own else before, False)
+        if own:
+            self._keep(own + words, True)
+            if self._note_time is None:
+                self._note_time = time.monotonic()
+
+    def _keep(self, text: bytes, own: bool) -> None:
+        if self._room[own] < 0:
+            return
+        kept = text[: self._room[own]]
+        self._room[own] -= len(kept)
+        if len(kept) < len(text):
+            # Nothing stays of a character that is cut in two.
+            encoding = locale.getpreferredencoding(False)
+            kept = kept.decode(encoding, "ignore").encode(encoding)
+            kept += b"\n[native stderr truncated]\n"
+            self._room[own] = -1
+        self.everything.append(kept)
+        self.untold.append(kept)
+
+
+def _decoded(texts: Sequence[bytes]) -> str:
+    said = b"".join(texts).decode(locale.getpreferredencoding(False), "replace")
+    return said.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _run_native(
@@ -1978,10 +2039,9 @@ def _run_native(
     chunk_bytes: int,
     diagnostic_bytes: int,
 ) -> subprocess.CompletedProcess:
-    # stdout cannot fill a pipe; drain stderr while the child runs, retaining only
-    # the requested prefix. Do not use communicate(), which accumulates pipe contents.
-    captured = untold = b""
-    truncated = False
+    # stdout cannot fill a pipe; drain stderr while the child runs, retaining only what
+    # is asked for. Do not use communicate(), which accumulates pipe contents.
+    words = _NativeWords(diagnostic_bytes)
     with (
         _native_process(
             command,
@@ -1996,31 +2056,25 @@ def _run_native(
         waiting.register(process.stderr, selectors.EVENT_READ)
         try:
             while True:
-                pause = _NOTE_SECONDS if _RUNNER_LINE in untold else None
-                if not waiting.select(pause):
-                    untold = _pass_notes_on(untold)
+                pause = words.seconds_to_a_note()
+                if pause == 0 or not waiting.select(pause):
+                    words.pass_notes_on()
                     continue
                 chunk = process.stderr.read(chunk_bytes)
                 if not chunk:
                     break
-                kept = chunk[: diagnostic_bytes - len(captured)]
-                captured += kept
-                untold += kept
-                truncated |= len(kept) < len(chunk)
+                words.add(chunk)
             process.wait()
         except BaseException:
             process.kill()
             process.wait()
             raise
-    if process.returncode in {0, 2, _ENDED_BY_TRIAL_EXIT}:
-        # A result follows. A failure keeps the notes, since one of them can say why.
-        captured = untold
-    decoder = codecs.getincrementaldecoder(locale.getpreferredencoding(False))()
-    diagnostic = decoder.decode(captured, final=not truncated)
-    diagnostic = diagnostic.replace("\r\n", "\n").replace("\r", "\n")
-    if truncated:
-        diagnostic += "\n[native stderr truncated]"
-    return subprocess.CompletedProcess(command, process.returncode, stderr=diagnostic)
+    words.end()
+    # In front of a result nothing is said twice. A failure keeps the notes, since one of
+    # them can say why.
+    follows = process.returncode in {0, 2, _ENDED_BY_TRIAL_EXIT}
+    said = _decoded(words.untold if follows else words.everything)
+    return subprocess.CompletedProcess(command, process.returncode, stderr=said)
 
 
 def _stdout_diagnostic(source: BinaryIO, *, diagnostic_bytes: int) -> str:

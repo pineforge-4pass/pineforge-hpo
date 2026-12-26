@@ -7,6 +7,7 @@
 
 #include "continuation.hpp"
 #include "folder_lock.hpp"
+#include "say.hpp"
 #include "study_points.hpp"
 #include "study_rows.hpp"
 #include "study_trials.hpp"
@@ -19,7 +20,6 @@
 #include <exception>
 #include <filesystem>
 #include <iomanip>
-#include <iostream>
 #include <iterator>
 #include <limits>
 #include <memory>
@@ -827,9 +827,8 @@ public:
                     return true;
             return false;
         };
-        const auto say = [](const char* why) {
-            std::cerr << "pineforge-hpo-native: " << why
-                      << "; the part goes on and leaves this join out\n";
+        const auto say = [](const std::string& why) {
+            cli::say(why + "; the part goes on and leaves this join out");
         };
         if (any([&](const std::string& name) { return !stands(folder_ / name); }))
             return std::nullopt;

@@ -3,6 +3,7 @@
 #include "failure_json.hpp"
 #include "program_limit.hpp"
 #include "run_memory.hpp"
+#include "say.hpp"
 #include "study.hpp"
 #include "trial_turns.hpp"
 #include "worker_processes.hpp"
@@ -17,7 +18,6 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
-#include <iostream>
 #include <limits>
 #include <mutex>
 #include <new>
@@ -140,13 +140,12 @@ public:
         static std::once_flag said;
         std::call_once(said, [&] {
             if (!holds)
-                std::cerr << "pineforge-hpo-native: PINEFORGE_MEMORY_LIMIT_BYTES has no effect: "
-                             "the engine of this strategy library can't limit the memory of a "
-                             "run\n";
+                say("PINEFORGE_MEMORY_LIMIT_BYTES has no effect: the engine of this strategy "
+                    "library can't limit the memory of a run");
             else
-                std::cerr << "pineforge-hpo-native: PINEFORGE_MEMORY_LIMIT_BYTES is "
-                          << *options_.memory_limit << ", and the smallest limit of a run is "
-                          << *holds << " bytes: that one holds\n";
+                say("PINEFORGE_MEMORY_LIMIT_BYTES is " + std::to_string(*options_.memory_limit) +
+                    ", and the smallest limit of a run is " + std::to_string(*holds) +
+                    " bytes: that one holds");
         });
     }
 
@@ -343,12 +342,12 @@ private:
         static std::atomic<bool> noted{false};
         if (noted.exchange(true))
             return;
-        std::cerr << "pineforge-hpo-native: memory is short. Trials run at most "
-                  << room_.processes() << " at a time, each with " << (part() >> 20U)
-                  << " MiB. What one needs beyond that goes to files"
-                  << (workers_ > 1 ? ", or it runs again alone" : "")
-                  << ". The results stay the same, but the study takes longer; with more memory"
-                  << (workers_ > 1 ? " or fewer workers" : "") << " it is faster\n";
+        say("memory is short. Trials run at most " + std::to_string(room_.processes()) +
+            " at a time, each with " + std::to_string(part() >> 20U) +
+            " MiB. What one needs beyond that goes to files" +
+            (workers_ > 1 ? ", or it runs again alone" : "") +
+            ". The results stay the same, but the study takes longer; with more memory" +
+            (workers_ > 1 ? " or fewer workers" : "") + " it is faster");
     }
 
     const RunRoom& room_;

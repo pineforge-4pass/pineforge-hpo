@@ -20,6 +20,7 @@
 #include "json.hpp"
 #include "run_room.hpp"
 #include "runner_seccomp.hpp"
+#include "say.hpp"
 #include "sobol_continuation.hpp"
 #include "symbol_feeds.hpp"
 #include "trial_spool.hpp"
@@ -2908,8 +2909,7 @@ void print_process_failure(std::exception_ptr failure) {
         try {
             std::rethrow_exception(failure);
         } catch (const std::exception& error) {
-            std::cerr << "pineforge-hpo-native: " << error.what() << '\n';
-            std::cerr.flush();
+            say(error.what());
         }
     }
 }
@@ -4621,10 +4621,10 @@ StudyResult run_in_folder(PreparedStudy& prepared, pfh::study::StudyWriter& fold
                                        rolling ? &log : nullptr);
         const auto missing = study::missing_rows(folder.folder(), *folder.study());
         if (!missing.empty())
-            std::cerr << "pineforge-hpo-native: " << missing.size() << " of "
-                      << folder.study()->rows.size()
-                      << " row files are not in the study folder, the first one is "
-                      << missing.front() << "; their trials count, but study export needs them\n";
+            say(std::to_string(missing.size()) + " of " +
+                std::to_string(folder.study()->rows.size()) +
+                " row files are not in the study folder, the first one is " + missing.front() +
+                "; their trials count, but study export needs them");
         const auto member = study::part_json(
             session, *folder.study(), first_new, last_id,
             study::file_changes(before ? &*before : nullptr, *folder.study()), missing, rolling,
@@ -4677,7 +4677,7 @@ void name_strategies(PreparedStudy& prepared) {
     if (older) {
         const auto note = pfh::study::note_on_older_trials(options.strategies, build);
         if (!note.empty())
-            std::cerr << "pineforge-hpo-native: " << note << '\n';
+            say(note);
     }
     pfh::study::add_build(options.strategies, std::move(build), older ? older->next_id : 0);
 }
@@ -4707,8 +4707,7 @@ int run(Options options) {
         ::_exit(3);
     };
     callbacks.timeout_failure = [](const std::exception& error) {
-        std::cerr << "pineforge-hpo-native: " << error.what() << '\n';
-        std::cerr.flush();
+        say(error.what());
         if (!result_publication_started.load())
             std::cout << pfh::detail::failure_document(error, 3);
         std::cout.flush();
@@ -4720,9 +4719,9 @@ int run(Options options) {
     if (result.progress_failure)
         print_process_failure(result.progress_failure);
     if (result.trials_out_of_room)
-        std::cerr << "pineforge-hpo-native: " << result.trials_out_of_room << " of "
-                  << result.trials_completed
-                  << " trials ended because memory or disk space ran out; they are not ranked\n";
+        say(std::to_string(result.trials_out_of_room) + " of " +
+            std::to_string(result.trials_completed) +
+            " trials ended because memory or disk space ran out; they are not ranked");
     return result.exit_code;
 }
 
@@ -4864,19 +4863,19 @@ int main(int argc, char** argv) {
 #endif
         return run(std::move(options));
     } catch (const pfh::detail::WarmStartError& error) {
-        std::cerr << "pineforge-hpo-native: " << error.what() << '\n';
+        say(error.what());
         std::cout << pfh::detail::failure_document(error, 4);
         return 4;
     } catch (const pfh::study::OtherStudy& error) {
-        std::cerr << "pineforge-hpo-native: " << error.what() << '\n';
+        say(error.what());
         std::cout << pfh::detail::failure_document(error, 4);
         return 4;
     } catch (const pfh::detail::SpaceExhausted& error) {
-        std::cerr << "pineforge-hpo-native: " << error.what() << '\n';
+        say(error.what());
         std::cout << pfh::detail::failure_document(error, 5);
         return 5;
     } catch (const std::exception& error) {
-        std::cerr << "pineforge-hpo-native: " << error.what() << '\n';
+        say(error.what());
         if (!result_publication_started.load())
             std::cout << pfh::detail::failure_document(error, 1);
         return 1;

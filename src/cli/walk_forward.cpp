@@ -3,6 +3,7 @@
 #include "command.hpp"
 #include "failure_json.hpp"
 #include "json_object.hpp"
+#include "say.hpp"
 #include "trial_spool.hpp"
 #include "walk_account.hpp"
 #include "walk_calendar.hpp"
@@ -521,8 +522,8 @@ int WalkForward::run() {
         if (ended)
             throw;
         if (open_mode_)
-            std::cerr << "pineforge-hpo-native: window " << open_index_ + 1 << " of "
-                      << plan_.windows.size() << " (" << open_mode_->name << ") broke off\n";
+            say("window " + std::to_string(open_index_ + 1) + " of " +
+                std::to_string(plan_.windows.size()) + " (" + open_mode_->name + ") broke off");
         status_ = "incomplete";
         failure_ = error_json(error);
         try {
@@ -536,10 +537,9 @@ int WalkForward::run() {
     for (const ModeRun& mode : modes_)
         out_of_room += mode.windows_out_of_room;
     if (out_of_room != 0)
-        std::cerr << "pineforge-hpo-native: memory or disk space ran out in " << out_of_room
-                  << (out_of_room == 1 ? " window" : " windows")
-                  << "; trials that ended so are not ranked, and a test that ended so is not "
-                     "traded\n";
+        say("memory or disk space ran out in " + std::to_string(out_of_room) +
+            (out_of_room == 1 ? " window" : " windows") +
+            "; trials that ended so are not ranked, and a test that ended so is not traded");
     if (out_of_room != 0 || (!stop_reason_.empty() && stop_reason_ != "cancelled"))
         return 3;
     const bool feasible = std::any_of(modes_.begin(), modes_.end(),
@@ -727,8 +727,7 @@ void WalkForward::leave_out_of_time(const std::string& reason) {
 }
 
 void WalkForward::leave_broken(const std::exception& error) {
-    std::cerr << "pineforge-hpo-native: " << error.what() << '\n';
-    std::cerr.flush();
+    say(error.what());
     if (!result_publication_started.load())
         std::cout << detail::failure_document(error, 3);
     std::cout.flush();
