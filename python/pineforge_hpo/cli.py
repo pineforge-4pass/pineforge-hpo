@@ -1481,13 +1481,23 @@ _RUN_DIAGNOSTIC_BYTES_DEFAULT = 64 * 1024
 _JSON_STRING_SPECIAL = re.compile(rb'["\\\x00-\x1f]')
 _JSON_WHITESPACE = re.compile(rb"[ \t\r\n]*")
 _JSON_TOKEN_END = re.compile(rb"[ \t\r\n,\]}]")
+_JSON_COMMA = re.compile(r"[ \t\r\n]*,[ \t\r\n]*")
+_JSON_BEHIND_A_VALUE = frozenset(" \t\r\n,]}")
+_JSON_VALUE = json.JSONDecoder().raw_decode
+
+
+def _printed(value: Any, level: int) -> bytes:
+    """A decoded value as it stands in a result at this depth."""
+    text = json.dumps(value, indent=2, sort_keys=True, allow_nan=False)
+    return text.replace("\n", "\n" + "  " * level).encode("ascii")
 
 
 class _ResultJson:
     """Seekable JSON reader; arrays and even checkpoint strings stay on disk.
 
-    Only an object's member names and file spans are indexed for sorting. Native
-    result/trial objects have a fixed schema; no index is built for array entries.
+    What fits into the buffer, such as a trial, is decoded and printed at once. Only what
+    is larger is taken apart: of an object the member names and file spans are indexed for
+    sorting, and no index is built for array entries.
     Rendering uses the previous json.dumps(indent=2, sort_keys=True) spelling.
     """
 
@@ -1521,6 +1531,65 @@ class _ResultJson:
             self.buffer = retained + self.source.read(self.chunk_bytes - len(retained))
             self.position = len(retained)
         return self.buffer[self.position : self.position + 1]
+
+    def fill(self) -> bool:
+        """Read on until the buffer is full and begins here; False when nothing came."""
+        rest = self.buffer[self.position :]
+        missing = self.chunk_bytes - len(rest)
+        more = self.source.read(missing) if missing else b""
+        if not more:
+            return False
+        self.buffer_start += self.position
+        self.buffer = rest + more
+        self.position = 0
+        return True
+
+    def small_values(self, many: bool = False) -> list[Any]:
+        """The value that begins here, decoded, if the buffer can hold all of it.
+
+        With `many` also those that follow it in its array, as far as the buffer holds
+        them. The reader stands behind the last one. The list is empty for a value that is
+        too large or wrong, and the reader stays: the caller takes it apart, which also
+        finds the place of a fault.
+        """
+        while True:
+            raw = self.buffer[self.position : self.position + self.diagnostic_bytes]
+            text = self.decoded(raw)
+            values: list[Any] = []
+            end = place = 0
+            while True:
+                try:
+                    value, place = _JSON_VALUE(text, place)
+                except (ValueError, RecursionError):
+                    break
+                # At the end of the buffer a number can be cut off: 12 or 12. of 12.5.
+                if text[place : place + 1] not in _JSON_BEHIND_A_VALUE:
+                    break
+                values.append(value)
+                end = place
+                comma = _JSON_COMMA.match(text, place) if many else None
+                if comma is None:
+                    break
+                place = comma.end()
+            if values:
+                self.position += end if raw.isascii() else len(text[:end].encode())
+                return values
+            if len(raw) == self.diagnostic_bytes or not self.fill():
+                return values
+
+    def decoded(self, raw: bytes) -> str:
+        """The text of these bytes, without a character that is cut off at their end.
+
+        Empty where bytes can't be counted back from the text, or don't hold any.
+        """
+        if raw.isascii():
+            return raw.decode("ascii")
+        if codecs.lookup(locale.getpreferredencoding(False)).name != "utf-8":
+            return ""
+        try:
+            return codecs.getincrementaldecoder("utf-8")().decode(raw)
+        except UnicodeDecodeError:
+            return ""
 
     def invalid(self, message: str) -> None:
         raise json.JSONDecodeError(message, "", self.tell())
@@ -1586,6 +1655,10 @@ class _ResultJson:
 
     def skip(self) -> None:
         self.whitespace()
+        if not self.small_values():
+            self.skip_parts()
+
+    def skip_parts(self) -> None:
         kind = self.peek()
         if kind == b'"':
             for _ in self.string_chunks():
@@ -1603,7 +1676,9 @@ class _ResultJson:
                         pass
                     self.whitespace()
                     self.take(b":")
-                self.skip()
+                    self.skip()
+                elif not self.small_values(many=True):
+                    self.skip_parts()
                 self.whitespace()
                 if self.peek() == closing:
                     self.position += 1
@@ -1666,6 +1741,17 @@ class _ResultJson:
         overrides: Mapping[str, Any] | None = None,
     ) -> None:
         self.whitespace()
+        if overrides is None and (values := self.small_values()):
+            output.write(_printed(values[0], level))
+        else:
+            self.render_parts(output, level, overrides)
+
+    def render_parts(
+        self,
+        output: BinaryIO,
+        level: int,
+        overrides: Mapping[str, Any] | None = None,
+    ) -> None:
         kind = self.peek()
         indent = b"  " * level
         if kind == b"{":
@@ -1695,16 +1781,20 @@ class _ResultJson:
             output.write(b"[")
             self.whitespace()
             if self.peek() != b"]":
-                output.write(b"\n")
                 while True:
-                    output.write(indent + b"  ")
-                    self.render(output, level + 1)
+                    if values := self.small_values(many=True):
+                        # A list of them, without its brackets.
+                        output.write(_printed(values, level)[1 : -len(indent) - 2])
+                    else:
+                        output.write(b"\n" + indent + b"  ")
+                        self.render_parts(output, level + 1)
                     self.whitespace()
                     if self.peek() == b"]":
                         output.write(b"\n" + indent)
                         break
                     self.take(b",")
-                    output.write(b",\n")
+                    self.whitespace()
+                    output.write(b",")
             self.take(b"]")
             output.write(b"]")
         elif kind == b'"':

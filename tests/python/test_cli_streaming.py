@@ -12,6 +12,7 @@ import io
 import json
 import os
 from pathlib import Path
+import random
 import subprocess
 import sys
 import tempfile
@@ -266,6 +267,116 @@ class RunStreamingTests(unittest.TestCase):
     def _assert_clean(self) -> None:
         self.assertEqual(list(self.spools.iterdir()), [])
         self.assertTrue(all(source.closed for source in self.files))
+
+    def test_a_trial_is_not_taken_apart(self) -> None:
+        # Looking at each name and number alone cost 27 seconds for 10,000 trials.
+        result = {
+            "completion_order": list(range(2048)),
+            "trials": [
+                {
+                    "trial_id": index,
+                    "status": "ok",
+                    "parameters": {"Length": 21, "長度": index / 8},
+                    "metrics": {"all": {"net_profit": 12.5, "trades": 3}},
+                    "warnings": [],
+                }
+                for index in range(2048)
+            ],
+        }
+        calls = []
+
+        def counted(name):
+            plain = getattr(cli._ResultJson, name)
+
+            def call(reader, *arguments):
+                calls.append(name)
+                return plain(reader, *arguments)
+
+            return mock.patch.object(cli._ResultJson, name, call)
+
+        with counted("members"), counted("scalar"), counted("string_chunks"):
+            payload = json.dumps(result, ensure_ascii=False).encode("utf-8")
+            self.assertEqual(self._run_payload(payload), 0)
+        self.assertLess(len(calls), 20)
+        printed = json.loads(self.output.getvalue())
+        self.assertEqual({name: printed[name] for name in result}, result)
+        self._assert_clean()
+
+    def test_every_result_is_printed_as_json_dumps_prints_it(self) -> None:
+        draw = random.Random(20261226)
+        gaps = ("", "", " ", "\n", "\t \r\n")
+        numbers = ("0", "-0", "-0.0", "7", "12.5", "1e-7", "-1E+20", "9" * 40)
+        words = ("true", "false", "null")
+        parts = (
+            "Length",
+            "長度",
+            "🚀",
+            "\\ud83d\\ude80",
+            "\\ud83d",
+            'é\\n\\"',
+            "\x7f\u2028",
+        )
+        all_bounds = (
+            (2, 64),
+            (7, 64),
+            (64, 50),
+            (500, 64),
+            (500, 9999),
+            (65536, 65536),
+        )
+
+        def text(*lengths: int) -> str:
+            many = draw.choice(lengths)
+            return '"' + "".join(draw.choice(parts) for _ in range(many)) + '"'
+
+        def value(depth: int) -> str:
+            kind = draw.randrange(6 if depth else 4)
+            if kind < 3:
+                return draw.choice(numbers + words)
+            if kind == 3:
+                return text(0, 1, 2, 30)
+            items = [value(depth - 1) for _ in range(draw.choice((0, 1, 2, 3, 12)))]
+            if kind == 5:
+                items = [
+                    text(0, 1, 2) + draw.choice(gaps) + ":" + draw.choice(gaps) + item
+                    for item in items
+                ]
+            comma = draw.choice(gaps) + "," + draw.choice(gaps)
+            inside = draw.choice(gaps) + comma.join(items) + draw.choice(gaps)
+            return "{" + inside + "}" if kind == 5 else "[" + inside + "]"
+
+        def printed(raw: bytes, chunk_bytes: int, diagnostic_bytes: int) -> bytes:
+            output = io.BytesIO()
+            reader = cli._ResultJson(
+                io.BytesIO(raw),
+                chunk_bytes=chunk_bytes,
+                diagnostic_bytes=diagnostic_bytes,
+            )
+            reader.render(output)
+            reader.finish()
+            return output.getvalue()
+
+        # Every place at which the end of the buffer can cut a number off.
+        document = '[12.5,-1.25e-07,0,[3.75E+20],{"a":-0.5e1,"b":[10,2.5]},"é",1e2]'
+        for chunk_bytes in range(2, len(document) + 2):
+            with self.subTest(chunk_bytes=chunk_bytes):
+                self.assertEqual(
+                    printed(document.encode("utf-8"), chunk_bytes, 9999),
+                    json.dumps(json.loads(document), indent=2).encode("ascii"),
+                )
+
+        for number in range(60):
+            document = "[" + value(3) + "," + value(3) + ', {"a": ' + value(3) + "}]"
+            raw = document.encode("utf-8")
+            expected = json.dumps(
+                json.loads(document), indent=2, sort_keys=True, allow_nan=False
+            ).encode("ascii")
+            cut = raw[: draw.randrange(len(raw))]
+            for bounds in all_bounds:
+                with self.subTest(number=number, bounds=bounds, document=document):
+                    self.assertEqual(printed(raw, *bounds), expected)
+                    with self.assertRaises(ValueError):
+                        printed(cut, *bounds)
 
     def test_result_spool_reads_stay_within_four_times_its_size(self) -> None:
         result = {

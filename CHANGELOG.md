@@ -15,6 +15,8 @@
 - `--warm-start` compares the numbers of another symbol's facts by value. Before, a study that
   reads another symbol was refused when its result had been read as JSON and written again, because
   `1.0` became `1`.
+- `pineforge-hpo run` writes its result faster: 10,000 trials in half a second, which took 27
+  seconds. The file is the same, byte for byte.
 - A list of candidates may have any length. Before, it could have 50,000 lines and 32 MiB.
 - `--warm-start` takes a JSON parent of any length: a complete result, its `trials` array or a
   trials file. Before, one above 256 MiB was refused with exit 4. A search now keeps a few words a
