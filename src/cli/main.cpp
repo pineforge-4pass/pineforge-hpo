@@ -18,15 +18,13 @@
 #include "early_stop.hpp"
 #include "failure_json.hpp"
 #include "json.hpp"
-#include "run_memory.hpp"
+#include "run_room.hpp"
 #include "runner_seccomp.hpp"
 #include "sobol_continuation.hpp"
 #include "symbol_feeds.hpp"
 #include "trial_spool.hpp"
 #include "trial_turns.hpp"
 #include "study.hpp"
-
-#include <pineforge/hpo/jailed_profile.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -65,9 +63,6 @@
 #include <cstring>
 #endif
 
-#ifdef __GLIBC__
-#include <malloc.h>
-#endif
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <poll.h>
@@ -1737,10 +1732,11 @@ public:
         RunState& state_;
     };
 
-    void finish(const TrialRecord& record) {
+    // False if a timeout has ended the study before: then the trial doesn't count.
+    bool finish(const TrialRecord& record) {
         std::unique_lock<std::mutex> lock(mutex_);
         if (timed_out_)
-            return;
+            return false;
         active_.erase(record.trial_id);
         FinishScope finish_scope(*this);
         if (streaming() && !progress_failed_) {
@@ -1783,6 +1779,7 @@ public:
             serialization_seconds_ += seconds_since(begin);
         }
         changed_.notify_all();
+        return true;
     }
 
     void skip(std::uint64_t trial_id) {
@@ -2066,12 +2063,6 @@ void validate_metric_identifiers(const std::vector<const pfh::MetricExpression*>
     }
 }
 
-// The codes with which the engine ends a run when memory or the room for its files runs out.
-bool ended_for_room(const pfh::detail::FailureDetails& failure) {
-    return failure.code == "out_of_memory" || failure.code == "scratch_io_failed" ||
-           failure.code == "report_sink_failed" || failure.code == "run_resource_quota_exceeded";
-}
-
 TrialRecord evaluate_candidate(TrialRecord record,
                                const pfh::SearchSpace& space,
                                const Options& options,
@@ -2180,8 +2171,7 @@ TrialRecord evaluate_candidate(TrialRecord record,
         record.status = "trial_error";
         record.error = error.what();
         record.failure = pfh::detail::exception_failure(error);
-        record.out_of_room = ended_for_room(record.failure) ||
-                             dynamic_cast<const std::bad_alloc*>(&error) != nullptr;
+        record.out_of_room = ended_for_room(error);
     }
     return record;
 }
@@ -3268,16 +3258,49 @@ PreparedStudy prepare(Options options) {
 }
 
 struct TrialContextPlan {
-    TrialContextPlan(pfh::TrialExecutor beside_others, pfh::TrialExecutor alone_there,
-                     const pfh::Pruner& pruner)
-        : executor(std::move(beside_others)), alone(std::move(alone_there)),
-          bar_counts(pruner.bar_counts(executor.view().size())) {}
+    TrialContextPlan(RunRoom::Executors executors, const pfh::Pruner& pruner)
+        : runs(std::move(executors)),
+          bar_counts(pruner.bar_counts(runs.beside_others.view().size())) {}
 
-    const pfh::TrialExecutor executor;
-    // The same runs with the memory of all workers for each.
-    const pfh::TrialExecutor alone;
+    const RunRoom::Executors runs;
     const std::vector<std::size_t> bar_counts;
 };
+
+// A trial that has ended, and whether the study counts it: not one that was skipped because the
+// study had stopped, and not one that came after a timeout.
+struct TrialEnd {
+    TrialRecord trial;
+    bool counts = false;
+};
+
+// Runs one trial, or skips it once the study has stopped, and tells the study's state of it. One
+// that ended because memory or disk space ran out runs once more when no other trial does, with
+// the room of all of them. A limit on the files of each single run stays the same then, so that
+// failure stands. `evaluate` makes the finished record with the executor that it gets.
+template <class Evaluate>
+TrialEnd run_trial(const TrialRecord& record, const TrialContextPlan& context, unsigned workers,
+                   RunState& state, pfh::detail::TrialTurns& turns, const Evaluate& evaluate) {
+    // The trial begins with its turn: the wait for another one that runs alone is not its time.
+    std::optional<pfh::detail::TrialTurns::Turn> turn;
+    turn.emplace(turns, false);
+    if (!state.begin(record)) {
+        state.skip(record.trial_id);
+        return {record, false};
+    }
+    auto trial = evaluate(context.runs.beside_others);
+    turn.reset();
+    if (trial.out_of_room && workers > 1 && trial.failure.code != "run_resource_quota_exceeded") {
+        state.wait_to_repeat(record.trial_id);
+        turn.emplace(turns, true);
+        release_free_heap();
+        if (state.repeat(record.trial_id))
+            trial = evaluate(context.runs.alone);
+        turn.reset();
+    }
+    // Without a turn: finish() can wait for a trial that still waits for its own.
+    const bool counts = state.finish(trial);
+    return {std::move(trial), counts};
+}
 
 bool restore_context_tpe_history(
     pfh::TpeSampler& sampler, const pfh::detail::WarmHistory& history,
@@ -3386,40 +3409,16 @@ StudyResult run_study_contexts(
 #endif
         return configuration;
     };
-    const auto worker_count = static_cast<unsigned>(std::min<std::uint64_t>(
-        options.workers, options.max_trials ? options.max_trials :
-            (options.sampler == "sobol" ? options.workers :
-                finite_cardinality.value_or(options.workers))));
-    // Runs at the engine's usual sizes can need more memory together than there is. Each gets an
-    // equal part of what is free then, unless the user set a limit. A jail has its own share.
-    const auto free_bytes = options.memory_limit || pfh::detail::jailed_profile_requested()
-        ? std::nullopt : pfh::detail::free_memory();
+    const auto worker_count = workers_of(prepared);
+    const RunRoom room(options, worker_count);
     // All executors and their validation handles are prepared on the coordinator thread.
     // Workers only borrow const plans; no shared configuration changes between trials.
     std::vector<std::unique_ptr<const TrialContextPlan>> contexts;
     const auto add_context = [&](pfh::DatasetView view, pfh::BacktestConfiguration configuration) {
-        const pfh::TrialExecutor executor(prepared.plugin, std::move(view),
-                                          study_configuration(std::move(configuration)));
-        const auto plan = free_bytes ? executor.memory_plan(options.strategy_overrides)
-                                     : std::nullopt;
-        const auto for_runs = [&](unsigned runs) {
-            auto limit = options.memory_limit;
-            if (limit) {  // for a run beside those of all other workers; alone it has their parts
-                const std::uint64_t parts = worker_count / runs;
-                limit = std::min(*limit, std::numeric_limits<std::uint64_t>::max() / parts) * parts;
-            } else if (plan) {
-                limit = pfh::detail::store_share(*free_bytes, runs, *plan);
-            }
-            if (!limit)
-                return executor;
-            try {
-                return executor.with_memory_limit(*limit);
-            } catch (const std::exception&) {
-                return executor;  // a library of an older engine: its runs stay as they were
-            }
-        };
         contexts.push_back(std::make_unique<const TrialContextPlan>(
-            for_runs(worker_count), for_runs(1), pruner));
+            room.executors(pfh::TrialExecutor(prepared.plugin, std::move(view),
+                                              study_configuration(std::move(configuration)))),
+            pruner));
     };
     if (options.context_selector) {
         const auto& catalogue = options.context_selector->catalogue();
@@ -3431,14 +3430,7 @@ StudyResult run_study_contexts(
     } else {
         add_context(*single_view, prepared.configuration);
     }
-    const auto memory_limit = contexts.front()->executor.configuration().memory_limit;
-    if (options.memory_limit && !memory_limit)
-        std::cerr << "pineforge-hpo-native: PINEFORGE_MEMORY_LIMIT_BYTES has no effect: the engine "
-                     "of this strategy library can't limit the memory of a run\n";
-    else if (options.memory_limit && memory_limit != options.memory_limit)
-        std::cerr << "pineforge-hpo-native: PINEFORGE_MEMORY_LIMIT_BYTES is "
-                  << *options.memory_limit << ", and the smallest limit of a run is "
-                  << *memory_limit << " bytes: that one holds\n";
+    room.note_limit(contexts.front()->runs.beside_others);
 #ifdef PINEFORGE_HPO_PROOF_CURVES
     if (outputs && !options.proof_curves.empty())
         options.proof_curve_writer = std::make_shared<ProofCurveWriter>(options.proof_curves, true);
@@ -3501,48 +3493,18 @@ StudyResult run_study_contexts(
     const auto available_ids = std::numeric_limits<std::uint64_t>::max() -
         (options.warm_history ? options.warm_history->next_id : 0);
     pfh::detail::TrialTurns turns;
-    // Runs one trial, or skips it once the study has stopped. One that ended because memory or
-    // disk space ran out runs once more when no other trial does, with the room of all of them. A
-    // limit on the files of each single run stays the same then, so that failure stands.
-    const auto run_trial = [&](const TrialRecord& record,
-                               const std::vector<std::optional<double>>& cuts) {
+    const auto run_one = [&](const TrialRecord& record,
+                             const std::vector<std::optional<double>>& cuts) {
         const auto& context = context_for(record);
-        const auto evaluate = [&](const pfh::TrialExecutor& executor) {
-            return evaluate_candidate(record, space, options, executor, objective, constraints,
-                                      expressions, constraint_policy, pruner, context.bar_counts,
-                                      cuts);
-        };
-        // The trial begins with its turn: the wait for another one that runs alone is not its time.
-        std::optional<pfh::detail::TrialTurns::Turn> turn;
-        turn.emplace(turns, false);
-        if (!state.begin(record)) {
-            state.skip(record.trial_id);
-            return record;
-        }
-        auto trial = evaluate(context.executor);
-        turn.reset();
-        if (trial.out_of_room && worker_count > 1 &&
-            trial.failure.code != "run_resource_quota_exceeded") {
-            state.wait_to_repeat(record.trial_id);
-            turn.emplace(turns, true);
-#ifdef __GLIBC__
-            malloc_trim(0);  // what the other runs gave back goes to the system, so it is free now
-#endif
-            if (state.repeat(record.trial_id))
-                trial = evaluate(context.alone);
-            turn.reset();
-        }
-        // Without a turn: finish() can wait for a trial that still waits for its own.
-        state.finish(trial);
-        return trial;
+        return run_trial(record, context, worker_count, state, turns,
+                         [&](const pfh::TrialExecutor& executor) {
+                             return evaluate_candidate(record, space, options, executor, objective,
+                                                       constraints, expressions, constraint_policy,
+                                                       pruner, context.bar_counts, cuts);
+                         })
+            .trial;
     };
-#ifdef __GLIBC__
-    // Where the process's own limit is small for all runs, the workers share one heap: what one run
-    // gives back, another can take. With a heap for each thread a run alone would get none of it.
-    if (!pfh::detail::jailed_profile_requested() &&
-        pfh::detail::short_of_memory(pfh::detail::left_by_own_limit(), worker_count))
-        mallopt(M_ARENA_MAX, 1);
-#endif
+    share_heap_if_short(worker_count);
     pfh::BatchExecutor<TrialRecord> workers(worker_count);
     double proposal_seconds = 0.0;
     double barrier_seconds = 0.0;
@@ -3574,7 +3536,7 @@ StudyResult run_study_contexts(
                 ++proposed;
                 auto record = make_trial_record(*candidate, options);
                 batch.push_back(workers.submit([&, record = std::move(record), cuts] {
-                    return run_trial(record, cuts);
+                    return run_one(record, cuts);
                 }));
             }
             if (!batch.empty())
@@ -3665,7 +3627,7 @@ StudyResult run_study_contexts(
             auto record = make_trial_record(*candidate, options);
             // Every task takes its finish number as its last step, whichever way it returns.
             inflight.push_back(workers.submit([&, record = std::move(record), cuts] {
-                auto trial = run_trial(record, cuts);
+                auto trial = run_one(record, cuts);
                 rolling_finish.stamp(trial.trial_id);
                 return trial;
             }));
