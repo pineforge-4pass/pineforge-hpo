@@ -96,7 +96,8 @@ int main() {
                         path + " not listed with its digest");
             }
             for (const char* header :
-                 {"include/pineforge/hpo/return_stats.hpp", "src/core/civil_calendar.hpp"})
+                 {"include/pineforge/hpo/return_stats.hpp", "src/core/chart_clock.hpp",
+                  "src/core/civil_calendar.hpp"})
                 require(contains(descriptor, std::string("\nheader <src>/") + header + " sha256="),
                         std::string(header) + " not listed with its digest");
             // The per-source options of the real core reach the generated command.

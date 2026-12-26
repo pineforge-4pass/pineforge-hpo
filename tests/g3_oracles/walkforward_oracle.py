@@ -11,7 +11,8 @@ Usage: python3 tests/g3_oracles/walkforward_oracle.py [--no-module]
 Exit 0: all comparisons made and agreed, including the module. Exit 1: failure.
 Exit 2: usage error or unavailable module. Exit 3: phase 1 only, module not compared.
 
-v1 analyses finished studies; native in-loop walk-forward comes later.
+v1 analyses finished studies; pineforge-hpo walk-forward searches and tests window by
+window.
 """
 
 from __future__ import annotations

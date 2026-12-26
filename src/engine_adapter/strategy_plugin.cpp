@@ -299,6 +299,14 @@ StrategyPlugin::StrategyPlugin(std::filesystem::path path) : path_(std::move(pat
             library_handle_, "strategy_get_last_error_args");
         strategy_last_run_status_ = load_optional_symbol<StrategyLastRunStatusFn>(
             library_handle_, "strategy_last_run_status");
+        strategy_closed_trade_names_.entry_id = load_optional_symbol<StrategyTradeNameFn>(
+            library_handle_, "strategy_closed_trade_entry_id");
+        strategy_closed_trade_names_.entry_comment = load_optional_symbol<StrategyTradeNameFn>(
+            library_handle_, "strategy_closed_trade_entry_comment");
+        strategy_closed_trade_names_.exit_id = load_optional_symbol<StrategyTradeNameFn>(
+            library_handle_, "strategy_closed_trade_exit_id");
+        strategy_closed_trade_names_.exit_comment = load_optional_symbol<StrategyTradeNameFn>(
+            library_handle_, "strategy_closed_trade_exit_comment");
         strategy_create_checked_ = load_optional_symbol<StrategyCreateCheckedFn>(
             library_handle_, "strategy_create_checked");
         strategy_set_input_checked_ = load_optional_symbol<StrategySetCheckedFn>(
@@ -373,6 +381,7 @@ StrategyPlugin::StrategyPlugin(StrategyPlugin&& other) noexcept
       strategy_get_last_error_code_(other.strategy_get_last_error_code_),
       strategy_get_last_error_args_(other.strategy_get_last_error_args_),
       strategy_last_run_status_(other.strategy_last_run_status_),
+      strategy_closed_trade_names_(other.strategy_closed_trade_names_),
       strategy_create_checked_(other.strategy_create_checked_),
       strategy_set_input_checked_(other.strategy_set_input_checked_),
       strategy_set_override_checked_(other.strategy_set_override_checked_),
@@ -419,6 +428,7 @@ StrategyPlugin::StrategyPlugin(StrategyPlugin&& other) noexcept
     other.strategy_get_last_error_code_ = nullptr;
     other.strategy_get_last_error_args_ = nullptr;
     other.strategy_last_run_status_ = nullptr;
+    other.strategy_closed_trade_names_ = {};
     other.strategy_create_checked_ = nullptr;
     other.strategy_set_input_checked_ = nullptr;
     other.strategy_set_override_checked_ = nullptr;
@@ -473,6 +483,7 @@ StrategyPlugin& StrategyPlugin::operator=(StrategyPlugin&& other) noexcept {
     strategy_get_last_error_code_ = other.strategy_get_last_error_code_;
     strategy_get_last_error_args_ = other.strategy_get_last_error_args_;
     strategy_last_run_status_ = other.strategy_last_run_status_;
+    strategy_closed_trade_names_ = other.strategy_closed_trade_names_;
     strategy_create_checked_ = other.strategy_create_checked_;
     strategy_set_input_checked_ = other.strategy_set_input_checked_;
     strategy_set_override_checked_ = other.strategy_set_override_checked_;
@@ -520,6 +531,7 @@ StrategyPlugin& StrategyPlugin::operator=(StrategyPlugin&& other) noexcept {
     other.strategy_get_last_error_code_ = nullptr;
     other.strategy_get_last_error_args_ = nullptr;
     other.strategy_last_run_status_ = nullptr;
+    other.strategy_closed_trade_names_ = {};
     other.strategy_create_checked_ = nullptr;
     other.strategy_set_input_checked_ = nullptr;
     other.strategy_set_override_checked_ = nullptr;
@@ -1081,6 +1093,21 @@ std::optional<std::int32_t> StrategyPlugin::last_run_status(pf_strategy_t strate
     if (!strategy_last_run_status_)
         return std::nullopt;
     return strategy_last_run_status_(strategy);
+}
+
+TradeNames StrategyPlugin::trade_names(pf_strategy_t strategy, std::int32_t index) const {
+    if (strategy == nullptr) {
+        throw TypedHpoError<std::invalid_argument>("hpo_invariant", {},
+                                                   "cannot read trades of a null strategy handle");
+    }
+    const auto name = [strategy, index](StrategyTradeNameFn getter) {
+        const char* const text = getter ? getter(strategy, index) : nullptr;
+        return std::string(text ? text : "");
+    };
+    return {name(strategy_closed_trade_names_.entry_id),
+            name(strategy_closed_trade_names_.entry_comment),
+            name(strategy_closed_trade_names_.exit_id),
+            name(strategy_closed_trade_names_.exit_comment)};
 }
 
 bool StrategyPlugin::selected_window_available() const noexcept {

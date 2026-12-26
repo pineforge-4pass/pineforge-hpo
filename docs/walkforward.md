@@ -17,7 +17,9 @@ Version 1 is post hoc. It **runs no window and evaluates nothing**: it starts no
 strategy, writes no file, keeps no state and changes no native result or trials file. The only side
 effect is reading the files named. It is a library function; there is no command-line flag and no
 field in a native result.
-v1 analyses finished studies; native in-loop walk-forward comes later.
+v1 analyses finished studies; `pineforge-hpo walk-forward` searches and tests window by window.
+[Native walk-forward](native-walkforward.md) describes that command. The `study.json` files that it
+leaves for the windows of one mode can be read here as well.
 
 ```python
 from pineforge_hpo.walkforward import WalkforwardError, walkforward
@@ -238,7 +240,7 @@ Not part of this contract: a native runner change, a multi-dataset runner, runni
 study, evaluating a parameter vector, an out-of-sample measure, a threshold, a verdict, a robustness
 score, a command-line flag, a field in a native result, several sources per window, and any
 clustering or averaging of parameters.
-v1 analyses finished studies; native in-loop walk-forward comes later.
+v1 analyses finished studies; `pineforge-hpo walk-forward` searches and tests window by window.
 
 ## What is not claimed
 
@@ -250,7 +252,7 @@ The `interpretation` field of every result holds this text, word for word.
 (c) Each window's selected value is in-sample for that window: it is the best scored row of that window's rows.
 (d) A carry-over value is a row that the user's own study recorded, for the vector this contract's rule selects in the previous window, and nothing more. No value here is claimed to be out of sample. When the previous window has a selected vector the pair is always reported, and a target window that holds no eligible row with that vector is reported with row_found false and a reason: that is not a zero and not a drop.
 (e) The number of windows is small. The stability table is a summary of the selected values in window order; it is not a trajectory, not a robustness measure, and no threshold and no verdict is produced.
-(f) v1 analyses finished studies; native in-loop walk-forward comes later.
+(f) v1 analyses finished studies; pineforge-hpo walk-forward searches and tests window by window.
 ```
 
 ## What an independent oracle confirms

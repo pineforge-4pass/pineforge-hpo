@@ -1,13 +1,14 @@
 {
   "schema": "pineforge-hpo-failure-catalog-diff/v1",
   "from": {
-    "version": "2.0.1",
-    "tag": "v2.0.1",
+    "version": "2.0.2",
+    "tag": "v2.0.2",
     "catalogSha256": "9fae09b7d86e9155c2711f94875e8650d2e6c6be8baa81a63dd478e5c030445a"
   },
   "to": {
-    "version": "2.0.2",
-    "catalogSha256": "9fae09b7d86e9155c2711f94875e8650d2e6c6be8baa81a63dd478e5c030445a"
+    "version": null,
+    "unreleased": true,
+    "catalogSha256": "70ebcf5315bb09222e501ecba1b63a16fb334b27b64c4829bb19c9d470352b2a"
   },
   "catalogSchema": {
     "before": "pineforge-hpo-failure-catalog/v1",
@@ -15,7 +16,76 @@
   },
   "metadataChanges": [],
   "added": [],
-  "changed": [],
+  "changed": [
+    {
+      "code": "hpo_walkforward_unavailable",
+      "collection": "codes",
+      "fields": [
+        {
+          "path": "args.reason.values",
+          "beforePresent": true,
+          "afterPresent": true,
+          "before": [
+            "engine_identity",
+            "engine_revision",
+            "engine_version_invalid",
+            "engine_version_missing",
+            "execution_observer_contract",
+            "execution_observer_version",
+            "missing_pf_execution_observer_version",
+            "missing_pf_selected_window_version",
+            "missing_strategy_execution_observation_v1",
+            "missing_strategy_selected_window_counts_v1",
+            "missing_strategy_set_execution_observer_v1",
+            "missing_strategy_set_selected_window_v1",
+            "selected_window_contract",
+            "selected_window_version",
+            "window_plan_changed",
+            "window_plan_hash_mismatch",
+            "window_plan_identity",
+            "window_plan_load",
+            "window_plan_manifest_invalid",
+            "window_plan_manifest_missing",
+            "window_plan_missing",
+            "window_plan_missing_pf_plan_selected_primary_v1",
+            "window_plan_missing_pf_selected_plan_version",
+            "window_plan_path",
+            "window_plan_self_test",
+            "window_plan_version"
+          ],
+          "after": [
+            "engine_identity",
+            "engine_revision",
+            "engine_version_invalid",
+            "engine_version_missing",
+            "execution_observer_contract",
+            "execution_observer_version",
+            "missing_pf_execution_observer_version",
+            "missing_pf_selected_window_version",
+            "missing_strategy_execution_observation_v1",
+            "missing_strategy_selected_window_counts_v1",
+            "missing_strategy_set_execution_observer_v1",
+            "missing_strategy_set_selected_window_v1",
+            "selected_window_contract",
+            "selected_window_version",
+            "window_plan_changed",
+            "window_plan_hash_mismatch",
+            "window_plan_identity",
+            "window_plan_load",
+            "window_plan_manifest_invalid",
+            "window_plan_manifest_missing",
+            "window_plan_missing",
+            "window_plan_missing_pf_plan_selected_primary_v1",
+            "window_plan_missing_pf_plan_selected_primary_with_days_v1",
+            "window_plan_missing_pf_selected_plan_version",
+            "window_plan_path",
+            "window_plan_self_test",
+            "window_plan_version"
+          ]
+        }
+      ]
+    }
+  ],
   "removed": [],
   "deprecated": []
 }

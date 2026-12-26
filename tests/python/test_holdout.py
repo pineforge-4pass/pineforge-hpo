@@ -67,7 +67,8 @@ FIXED_ITEMS = (
     "(e) The selection side is the best of many trials, so its values are optimistic; "
     "every number is in-sample for the selection source and only as held-out as the "
     "caller made it for the other.",
-    "(f) v1 analyses finished studies; native in-loop walk-forward comes later.",
+    "(f) v1 analyses finished studies; pineforge-hpo walk-forward searches and tests "
+    "window by window.",
     "(g) The scoring-context check is necessary, not sufficient, and it runs on each "
     "source on its own, never between the two studies: a space hash names the "
     "parameter space and the objective, not the data, so an equal hash says nothing "

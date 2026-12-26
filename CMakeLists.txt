@@ -205,9 +205,21 @@ if(PINEFORGE_HPO_BUILD_ENGINE_ADAPTER)
         -Wall -Wextra -Wpedantic)
 endif()
 
+# The command line without main.cpp, which some tests build into a program of their own.
+set(PINEFORGE_HPO_CLI_SOURCES
+    "${PROJECT_SOURCE_DIR}/src/cli/runner_seccomp.cpp"
+    "${PROJECT_SOURCE_DIR}/src/cli/walk_account.cpp"
+    "${PROJECT_SOURCE_DIR}/src/cli/walk_calendar.cpp"
+    "${PROJECT_SOURCE_DIR}/src/cli/walk_folder.cpp"
+    "${PROJECT_SOURCE_DIR}/src/cli/walk_forward.cpp"
+    "${PROJECT_SOURCE_DIR}/src/cli/walk_options.cpp"
+    "${PROJECT_SOURCE_DIR}/src/cli/walk_report.cpp"
+    "${PROJECT_SOURCE_DIR}/src/cli/walk_window.cpp"
+    "${PROJECT_SOURCE_DIR}/src/cli/walk_windows.cpp")
+
 if(PINEFORGE_HPO_BUILD_NATIVE_CLI)
     find_package(Threads REQUIRED)
-    add_executable(pineforge-hpo-native src/cli/main.cpp src/cli/runner_seccomp.cpp)
+    add_executable(pineforge-hpo-native src/cli/main.cpp ${PINEFORGE_HPO_CLI_SOURCES})
     target_compile_definitions(pineforge-hpo-native PRIVATE
         PINEFORGE_HPO_VERSION="${PINEFORGE_HPO_VERSION}")
     target_include_directories(pineforge-hpo-native PRIVATE
@@ -259,7 +271,8 @@ endif()
 pfh_return_stats_identity(
     TARGET pineforge_hpo_core
     SOURCES src/core/return_stats.cpp src/core/chart_months.cpp
-    HEADERS include/pineforge/hpo/return_stats.hpp src/core/civil_calendar.hpp
+    HEADERS include/pineforge/hpo/return_stats.hpp src/core/chart_clock.hpp
+        src/core/civil_calendar.hpp
     CONTRACT "pineforge-hpo-return-stats/v1"
     SOURCE_OPTIONS -fno-fast-math -ffp-contract=off -frounding-math -fno-builtin -fno-lto
     ${PFH_RSI_CONSUMER_ARGUMENTS})

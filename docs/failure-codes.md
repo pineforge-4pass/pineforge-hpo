@@ -181,7 +181,8 @@ The native loader (`WindowPlanHelper::load`, see `docs/native-walkforward.md`) a
 these reasons. It also reports `window_plan_path` (a relative or NUL-containing helper
 path) and `window_plan_hash_mismatch` (a malformed expected hash, or a snapshot whose
 bytes differ from it), but never `window_plan_missing`: an absent or unreadable source
-is `window_plan_load`.
+is `window_plan_load`. The native `walk-forward` command itself is refused with
+`window_plan_missing` when it is started without `--window-plan`.
 
 | Reason | Refusal |
 | --- | --- |
@@ -189,6 +190,7 @@ is `window_plan_load`.
 | `window_plan_load` | The source is absent, unreadable or not a regular file, the snapshot could not be created, `dlopen` refused it (for example a `noexec` run directory), the platform has no POSIX loader, or the helper returned an invalid descriptor, option or bridge status. The same reason covers a run directory that is not an absolute, resolvable, private, user-owned directory with safe ancestry, a request string containing NUL, a helper object with no bound bridge (for example moved from), and an unexpected exception while loading. |
 | `window_plan_missing_pf_selected_plan_version` | The loaded library lacks the `pf_selected_plan_version` export. |
 | `window_plan_missing_pf_plan_selected_primary_v1` | The loaded library lacks the `pf_plan_selected_primary_v1` export. |
+| `window_plan_missing_pf_plan_selected_primary_with_days_v1` | The loaded library lacks the `pf_plan_selected_primary_with_days_v1` export. |
 | `window_plan_version` | The helper does not report bridge version 1. |
 | `window_plan_self_test` | The load-time golden self-test (`selected-plan-utc-six-hours/v3`) failed. |
 
@@ -220,11 +222,12 @@ Its template is `Selected-window plan refused ({status}: {option}).`; both argum
 are required closed strings. The `option` values are `calendar`, `end_ms`,
 `engine_timezone`, `fed_start_ms`, `input_tf`, `none`, `preroll_bars`, `rows`,
 `script_tf`, `session`, `start_ms`, `timeframes`, and `timezone`. `none` represents
-an empty engine option.
+an empty engine option. The `walk-forward` command gives the same code, before its first
+search, for a chart from which the planner can't cut windows.
 
 | Status | Planner refusal |
 | --- | --- |
-| `boundary_unaligned` | E or F is not a nominal script open; neither is ever snapped. A start T inside a script bar is not refused since `2.0.0`: that bar is the last pre-roll bar, and the window's script bars start with the next one. |
+| `boundary_unaligned` | Not given by the planner of engine `2.0.0`, where a bound can lie anywhere; a script bar that a start T lies in is the last pre-roll bar, and the window's script bars start with the next one. Up to `1.16.0`: E or F is not a nominal script open; neither is ever snapped. |
 | `calendar_unsupported` | The clock, session, native calendar or timeframe pairing cannot serve the request. |
 | `feed_range_invalid` | A supplied row is below F or at/after E; the bounded DatasetView route excludes these rows before calling the planner. |
 | `internal_error` | The engine planner reports an internal exception or disagreement. |

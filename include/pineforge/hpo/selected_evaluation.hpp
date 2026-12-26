@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace pineforge {
 namespace hpo {
@@ -33,6 +34,8 @@ struct SelectedExpectedCounts {
 struct SelectedEvaluationResult {
     /// Full owning snapshot, always including resident trades and the equity curve.
     ReportSnapshot report;
+    /// Names of the report's trades: one entry per trade, in the same order.
+    std::vector<TradeNames> trade_names;
     /// Native counts correlated against the observation and supplied plan.
     pf_selected_window_counts_v1 counts{};
     /// Native execution identities and successful Results state.

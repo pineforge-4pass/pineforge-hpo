@@ -26,6 +26,8 @@
 #include "trial_turns.hpp"
 #include "worker_processes.hpp"
 #include "study.hpp"
+#include "command.hpp"
+#include "walk_forward.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -339,6 +341,8 @@ void print_help() {
               << "Usage:\n"
               << "  pineforge-hpo-native run --strategy FILE (--ohlcv FILE | --ohlcv-bin FILE) "
                  "--objective EXPR [options]\n"
+              << "  pineforge-hpo-native walk-forward --output-dir DIR --wf-train LENGTH "
+                 "--wf-test LENGTH [options]\n"
               << "  pineforge-hpo-native space-info --spec FILE [--warm-start FILE] "
               << "[--symbol-feeds FILE]\n"
               << "  pineforge-hpo-native warm-encode --spec FILE --input FILE "
@@ -437,6 +441,7 @@ void print_help() {
               << "  --magnifier-samples N\n"
               << "  --magnifier-distribution "
                  "uniform|cosine|triangle|endpoints|front_loaded|back_loaded\n\n"
+              << walk_forward_help()
               << "Output options:\n"
               << "  --output FILE               also write the result JSON to FILE\n"
               << "  --progress-fd N             terminal trial JSONL; drain while running\n"
@@ -1545,12 +1550,13 @@ public:
         return records;
     }
 
-    std::optional<pfh::Candidate> selected_candidate() const {
+    // The best feasible trial, owned by the archive; nullptr without one.
+    const TrialRecord* selected() const {
         if (!best_trial_id)
-            return std::nullopt;
+            return nullptr;
         for (const auto& record : best_) {
             if (record.trial_id == *best_trial_id)
-                return record.candidate;  // Deep copy of Candidate.values; no archive borrowing.
+                return &record;
         }
         throw pfh::TypedHpoError<std::logic_error>(
             "hpo_invariant", {}, "selected trial is absent from the retained winners");
@@ -1845,14 +1851,19 @@ private:
     void write_progress(const std::string& line) {
         if (line.empty())
             return;
+        // A row of one of several studies names it first, on this stream only.
+        std::string named;
+        if (!options_.progress_fields.empty())
+            named = "{" + options_.progress_fields + line.substr(1);
+        const std::string& sent = named.empty() ? line : named;
         std::size_t written = 0;
         std::optional<Clock::time_point> stopped_at;
-        while (options_.progress_fd >= 0 && written < line.size()) {
-            const auto remaining = line.size() - written;
+        while (options_.progress_fd >= 0 && written < sent.size()) {
+            const auto remaining = sent.size() - written;
             const auto chunk_size = progress_atomic_limit_ > 0
                 ? std::min(remaining, static_cast<std::size_t>(progress_atomic_limit_))
                 : remaining;
-            const auto count = ::write(options_.progress_fd, line.data() + written,
+            const auto count = ::write(options_.progress_fd, sent.data() + written,
                                        chunk_size);
             if (count < 0 && errno == EINTR)
                 continue;
@@ -2217,19 +2228,12 @@ void name_run_without_room(TrialRecord& record, const char* error) {
 
 // The process of a run has ended in place of an answer.
 void name_ended_process(TrialRecord& record, int status) {
-    record.killed = WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL;
-    if (record.killed ||
-        (WIFEXITED(status) && WEXITSTATUS(status) == pfh::detail::WorkerProcesses::kNoRoom)) {
-        name_run_without_room(
-            record, "the process of this run was ended, most often because memory ran out");
-        return;
-    }
+    auto ended = ended_process(status);
     record.status = "engine_error";
-    record.error = "the strategy library ended the process of its run, " +
-        (WIFSIGNALED(status) ? "signal " + std::to_string(WTERMSIG(status)) + " (" +
-                                   ::strsignal(WTERMSIG(status)) + ")"
-                             : "exit code " + std::to_string(WEXITSTATUS(status)));
-    record.failure = {"engine_unclassified_error", "{}", "engine"};
+    record.error = std::move(ended.error);
+    record.failure = std::move(ended.failure);
+    record.out_of_room = ended.out_of_room;
+    record.killed = ended.killed;
 }
 
 // Study-level completion log of the rolling schedule. `order` lists the finished trial ids, each
@@ -3550,7 +3554,7 @@ StudyResult run_study_contexts(
             pfh::detail::MessageWriter answer;
             exchange_result(answer, trial);
             return answer.take();
-        });
+        }, options.only_here);
     RunPlaces places(room, worker_count, processes != nullptr);
     const auto evaluate_in_process = [&](const TrialRecord& record, const Cuts& cuts, bool alone) {
         pfh::detail::MessageWriter request;
@@ -3964,10 +3968,18 @@ StudyResult run_study_contexts(
     else if (stop_reason.empty() && stop.trigger_trial_id)
         stop_reason = "no_improvement";
     StudyResult result;
-    result.best_candidate = archive.selected_candidate();
+    if (const auto* best = archive.selected()) {
+        result.best_candidate = best->candidate;
+        result.best_trial_id = best->trial_id;
+        result.best_net_profit = best->net_profit;
+        result.best_total_trades = best->total_trades;
+        result.best_metrics = best->metrics;
+    }
     result.best_value = archive.best_value;
     result.trials_completed = archive.completed;
     result.trials_out_of_room = archive.out_of_room;
+    result.stop_reason = stop_reason;
+    result.failed_trial_id = stop.failed_trial_id;
     result.progress_failure = progress_failure;
     result.exit_code = progress_failure ? 1
                        : stop.failed_trial_id || archive.out_of_room ? 3
@@ -4205,6 +4217,8 @@ int main(int argc, char** argv) {
         if (::sigaction(SIGPIPE, &action, nullptr) != 0)
             throw pfh::TypedHpoError<std::runtime_error>(
                 "hpo_invariant", {}, "cannot install progress I/O error handler");
+        if (argc > 1 && std::string(argv[1]) == "walk-forward")
+            return walk_forward(argc, argv);
         auto options = parse_options(argc, argv);
 #if defined(PINEFORGE_HPO_PROOF_CURVES)
         options.processes = options.proof_curves.empty();  // one writer has all their file

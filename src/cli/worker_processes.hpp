@@ -36,6 +36,10 @@
 
 namespace pineforge::hpo::detail {
 
+// A row of the engine's report, which goes as it lies in memory.
+template <class T>
+inline constexpr bool is_c_struct = std::is_aggregate_v<T> && std::is_trivially_copyable_v<T>;
+
 // The fields of a message between two processes of one program, one behind the other. The writer
 // and the reader are called with the same fields in the same order.
 class MessageWriter final {
@@ -64,8 +68,11 @@ private:
     template <class T>
     void put(const std::vector<T>& values) {
         put(static_cast<std::uint64_t>(values.size()));
-        for (const auto& value : values)
-            put(value);
+        if constexpr (is_c_struct<T>)
+            bytes_.append(reinterpret_cast<const char*>(values.data()), values.size() * sizeof(T));
+        else
+            for (const auto& value : values)
+                put(value);
     }
     template <class K, class V>
     void put(const std::map<K, V>& values) {
@@ -110,8 +117,14 @@ private:
     template <class T>
     void get(std::vector<T>& values) {
         values.assign(static_cast<std::size_t>(size()), T{});
-        for (auto& value : values)
-            get(value);
+        if constexpr (is_c_struct<T>) {
+            const auto rows = cut(values.size() * sizeof(T));
+            if (!rows.empty())
+                std::memcpy(values.data(), rows.data(), rows.size());
+        } else {
+            for (auto& value : values)
+                get(value);
+        }
     }
     template <class K, class V>
     void get(std::map<K, V>& values) {
@@ -173,17 +186,34 @@ public:
 
 #ifdef __linux__
     // Splits off the keeper, which makes the workers. Nothing where this process has threads
-    // already or the system refuses a process.
-    static std::unique_ptr<WorkerProcesses> start(const Serve& serve) {
+    // already or the system refuses a process. The files `only_here` stay with this process.
+    static std::unique_ptr<WorkerProcesses> start(const Serve& serve,
+                                                  const std::vector<int>& only_here = {}) {
+        // A thread that has just been joined can stand in the list for a moment more, and for a
+        // longer one where other programs keep the processors busy. A command that runs several
+        // studies had one thread before the first of them, so there the others are such.
+        static bool alone_before = false;
         struct stat threads {};
-        if (::stat("/proc/self/task", &threads) != 0 || threads.st_nlink != 3)
-            return nullptr;
+        for (int look = 0;; ++look) {
+            if (::stat("/proc/self/task", &threads) != 0)
+                return nullptr;
+            if (threads.st_nlink == 3)
+                break;
+            if (look == (alone_before ? 2000 : 20)) {
+                alone_before = false;  // one of them lasts: nobody waits so long for it again
+                return nullptr;
+            }
+            ::usleep(500);
+        }
+        alone_before = true;
         int ends[2];
         if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, ends) != 0)
             return nullptr;
         const auto keeper = ::fork();
         if (keeper == 0) {
             ::close(ends[0]);
+            for (const int file : only_here)
+                ::close(file);
             keep(ends[1], serve);
         }
         ::close(ends[1]);
@@ -508,7 +538,9 @@ private:
     std::mutex mutex_;  // for the keeper and the list
     std::vector<Worker> idle_;
 #else
-    static std::unique_ptr<WorkerProcesses> start(const Serve&) { return nullptr; }
+    static std::unique_ptr<WorkerProcesses> start(const Serve&, const std::vector<int>& = {}) {
+        return nullptr;
+    }
     Answer ask(const std::string&, std::uint64_t) { return {}; }
     void dismiss() {}
     void let_go() {}

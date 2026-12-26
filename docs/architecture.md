@@ -546,9 +546,7 @@ objective, and constraint inputs.
 - distributed execution or process-worker recovery;
 - CMA-ES, evolutionary, or other additional Optuna-style samplers;
 - conditional/hierarchical spaces and multi-objective Pareto studies;
-- walk-forward and multi-dataset executable studies (a post hoc analysis of finished per-window
-  studies exists outside the runner: v1 analyses finished studies; native in-loop walk-forward comes
-  later);
+- multi-dataset executable studies;
 - process-worker recovery.
 
 ## Licensing boundary

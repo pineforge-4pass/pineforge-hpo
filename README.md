@@ -374,11 +374,12 @@ feasible, instead of trading another market than the declared one.
 
 SIGTERM and SIGINT produce cooperative `cancelled` stops; a wall limit produces
 `deadline`. In-flight trials may finish, but unstarted candidates are not reported.
-The Python `run` passes both signals on to the native runner, publishes its result, and ends
-with its exit code. Another signal, at least one second after the first, kills the runner, and
-then there is no result. A signal that was ignored when the command started stays ignored, as
-SIGINT is for the background jobs of a script. Give `--trials-file FILE` to keep every
-finished trial on disk in any case; a new study can go on from that file with `--warm-start`.
+The Python commands `run` and `walk-forward` pass both signals on to the native runner, publish
+its result, and end with its exit code. Another signal, at least one second after the first,
+kills the runner, and then a `run` has no result. A signal that was ignored when the command
+started stays ignored, as SIGINT is for the background jobs of a script. Give
+`--trials-file FILE` to keep every finished trial of a `run` on disk in any case; a new study can
+go on from that file with `--warm-start`.
 Use the per-trial cap to bound a non-returning engine call. All trials now include
 `backtest.magnifier_sample_ticks_total`, including zero when no report is available.
 
@@ -656,7 +657,8 @@ report; the objective of a study file is always an expression.
 ## Interfaces and API documentation
 
 - **Python CLI:** `pineforge-hpo compile` and `pineforge-hpo run` initialize artifacts and
-  studies.
+  studies. `pineforge-hpo walk-forward` searches and tests one window of the price file after the
+  other; see [Native walk-forward](docs/native-walkforward.md).
 - **Native CLI:** `build/bin/pineforge-hpo-native` runs a compiled plugin and normalized
   OHLCV directly. Use `--help` for its lower-level flags.
 - **Python API:** `ArtifactBuilder`, `StudySpec`, validation models, and transpiler bridge
@@ -777,14 +779,14 @@ Implemented today:
 - worker-independent logical batches, optional fixed-lag pipelining, and prefix pruning;
 - expression objectives, comparison constraints, runtime inputs, and runtime strategy
   overrides;
+- walk-forward over one price file, with a training window that moves along or one that grows;
 - content-addressed artifact compilation and provenance.
 
 Not implemented yet:
 
 - multiple-strategy shared cash/margin/order sequencing and portfolio CLI execution;
 - durable study storage, resume/checkpointing, or distributed workers;
-- conditional/hierarchical spaces, multi-objective Pareto optimization, and walk-forward
-  orchestration;
+- conditional/hierarchical spaces and multi-objective Pareto optimization;
 - custom C++ objectives in study files.
 
 Independent strategy reports must not be described as a shared-account simulation. See

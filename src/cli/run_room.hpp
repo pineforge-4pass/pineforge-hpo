@@ -5,22 +5,28 @@
 #include "run_memory.hpp"
 #include "study.hpp"
 #include "trial_turns.hpp"
+#include "worker_processes.hpp"
 
 #include <pineforge/hpo/jailed_profile.hpp>
 #include <pineforge/hpo/trial_executor.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <iostream>
 #include <limits>
 #include <mutex>
 #include <new>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
+#include <sys/wait.h>
 #ifdef __GLIBC__
 #include <malloc.h>
 #endif
@@ -42,6 +48,26 @@ inline bool ended_for_room(const detail::FailureDetails& failure) {
 inline bool ended_for_room(const std::exception& error) {
     return dynamic_cast<const std::bad_alloc*>(&error) != nullptr ||
            ended_for_room(detail::exception_failure(error));
+}
+
+// What a run's process says by its end, where it has ended in place of an answer.
+struct EndedProcess {
+    std::string error;
+    detail::FailureDetails failure;
+    bool out_of_room = false;
+    bool killed = false;  // by the system, which can do so for the sake of another program
+};
+
+inline EndedProcess ended_process(int status) {
+    const bool killed = WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL;
+    if (killed || (WIFEXITED(status) && WEXITSTATUS(status) == detail::WorkerProcesses::kNoRoom))
+        return {"the process of this run was ended, most often because memory ran out",
+                {"out_of_memory", "{}", "engine"}, true, killed};
+    return {"the strategy library ended the process of its run, " +
+                (WIFSIGNALED(status) ? "signal " + std::to_string(WTERMSIG(status)) + " (" +
+                                           ::strsignal(WTERMSIG(status)) + ")"
+                                     : "exit code " + std::to_string(WEXITSTATUS(status))),
+            {"engine_unclassified_error", "{}", "engine"}, false, false};
 }
 
 // How many trials of a study can run at the same time.
@@ -106,15 +132,22 @@ public:
     }
 
     // Says on standard error what became of the user's limit, unless it holds as it was given.
+    // Once is enough for a command that runs several studies.
     void note_limit(const TrialExecutor& beside_others) const {
         const auto& holds = beside_others.configuration().memory_limit;
-        if (options_.memory_limit && !holds)
-            std::cerr << "pineforge-hpo-native: PINEFORGE_MEMORY_LIMIT_BYTES has no effect: the "
-                         "engine of this strategy library can't limit the memory of a run\n";
-        else if (options_.memory_limit && holds != options_.memory_limit)
-            std::cerr << "pineforge-hpo-native: PINEFORGE_MEMORY_LIMIT_BYTES is "
-                      << *options_.memory_limit << ", and the smallest limit of a run is "
-                      << *holds << " bytes: that one holds\n";
+        if (!options_.memory_limit || holds == options_.memory_limit)
+            return;
+        static std::once_flag said;
+        std::call_once(said, [&] {
+            if (!holds)
+                std::cerr << "pineforge-hpo-native: PINEFORGE_MEMORY_LIMIT_BYTES has no effect: "
+                             "the engine of this strategy library can't limit the memory of a "
+                             "run\n";
+            else
+                std::cerr << "pineforge-hpo-native: PINEFORGE_MEMORY_LIMIT_BYTES is "
+                          << *options_.memory_limit << ", and the smallest limit of a run is "
+                          << *holds << " bytes: that one holds\n";
+        });
     }
 
 private:
@@ -286,8 +319,10 @@ private:
         turns_.move(place, place == Place::kThread ? detail::TrialTurns::kAll : room_.processes());
     }
 
+    // Once is enough for a command that runs several studies.
     void note_short() {
-        if (std::exchange(noted_, true))
+        static std::atomic<bool> noted{false};
+        if (noted.exchange(true))
             return;
         std::cerr << "pineforge-hpo-native: memory is short. Trials run at most "
                   << room_.processes() << " at a time, each with " << (part() >> 20U)
@@ -304,7 +339,6 @@ private:
     bool processes_;
     Place place_ = Place::kThread;
     bool stays_ = false;
-    bool noted_ = false;
     unsigned in_processes_ = 0;  // the runs that are there now
     std::uint64_t peak_ = 0;
     Duration took_{};

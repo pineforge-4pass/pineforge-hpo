@@ -133,6 +133,29 @@ class ExecutionSpec:
 
 
 @dataclass(frozen=True)
+class WalkLengthSpec:
+    """A stretch of the price file: a number of months, weeks, days, or bars."""
+
+    count: int
+    unit: str
+
+
+@dataclass(frozen=True)
+class WalkForwardSpec:
+    """How ``walk-forward`` cuts the price file; ``None`` is the runner's default."""
+
+    train: WalkLengthSpec
+    test: WalkLengthSpec
+    mode: str = "rolling"
+    step: WalkLengthSpec | None = None
+    gap: WalkLengthSpec | None = None
+    start_ms: int | None = None
+    end_ms: int | None = None
+    warmup_bars: int | None = None
+    train_warmup_bars: int | None = None
+
+
+@dataclass(frozen=True)
 class StudySpec:
     """Fully validated and path-resolved executable StudySpec v1."""
 
@@ -145,6 +168,7 @@ class StudySpec:
     execution: ExecutionSpec
     spec_path: Path
     symbol_feeds: Path | Mapping[str, Any] | None = None
+    walk_forward: WalkForwardSpec | None = None
 
     @property
     def search_space(self) -> Mapping[str, ParameterSpec]:
@@ -236,6 +260,18 @@ def _resolve_path(
         return None
     candidate = Path(text).expanduser()
     return (candidate if candidate.is_absolute() else base_dir / candidate).resolve()
+
+
+def _unix_milliseconds(
+    raw: Mapping[str, Any], name: str, path: str, issues: list[ValidationIssue]
+) -> int | None:
+    value = raw.get(name)
+    if value is None or (_is_int(value) and -(1 << 63) <= value < 1 << 63):
+        return value
+    issues.append(
+        ValidationIssue(f"{path}.{name}", "must be an integer of Unix milliseconds")
+    )
+    return None
 
 
 def _scalar_map(
@@ -541,16 +577,7 @@ def _parse_dataset(
     chart_timezone = _nonempty_string(
         raw.get("chart_timezone", "UTC"), f"{path}.chart_timezone", issues
     )
-    trade_start_ms = raw.get("trade_start_ms")
-    if trade_start_ms is not None and not (
-        _is_int(trade_start_ms) and -(1 << 63) <= trade_start_ms < 1 << 63
-    ):
-        issues.append(
-            ValidationIssue(
-                f"{path}.trade_start_ms", "must be an integer of Unix milliseconds"
-            )
-        )
-        trade_start_ms = None
+    trade_start_ms = _unix_milliseconds(raw, "trade_start_ms", path, issues)
     has_finer = "aux_security_feed" in raw
     if has_finer != ("aux_security_input_tf" in raw):
         issues.append(
@@ -1167,6 +1194,100 @@ def _parse_execution(value: Any, issues: list[ValidationIssue]) -> ExecutionSpec
     )
 
 
+_WALK_UNITS = ("months", "weeks", "days", "bars")
+_WALK_LENGTH_BOUND = 10**9
+
+
+def _parse_walk_length(
+    raw: Mapping[str, Any],
+    name: str,
+    path: str,
+    issues: list[ValidationIssue],
+    *,
+    least: int = 1,
+) -> WalkLengthSpec | None:
+    value = raw.get(name)
+    unit = next(iter(value)) if isinstance(value, Mapping) and len(value) == 1 else None
+    if unit not in _WALK_UNITS:
+        issues.append(
+            ValidationIssue(
+                f"{path}.{name}",
+                "must be an object with exactly one of months, weeks, days, and bars",
+            )
+        )
+        return None
+    count = value[unit]
+    if not _is_int(count) or not least <= count < _WALK_LENGTH_BOUND:
+        issues.append(
+            ValidationIssue(
+                f"{path}.{name}.{unit}",
+                f"must be an integer in [{least}, {_WALK_LENGTH_BOUND - 1}]",
+            )
+        )
+        return None
+    return WalkLengthSpec(count, unit)
+
+
+def _parse_warmup_bars(
+    raw: Mapping[str, Any], name: str, path: str, issues: list[ValidationIssue]
+) -> int | None:
+    value = raw.get(name)
+    if value is None or (_is_int(value) and 0 <= value < _WALK_LENGTH_BOUND):
+        return value
+    issues.append(
+        ValidationIssue(
+            f"{path}.{name}", f"must be an integer in [0, {_WALK_LENGTH_BOUND - 1}]"
+        )
+    )
+    return None
+
+
+def _parse_walk_forward(value: Any, issues: list[ValidationIssue]) -> WalkForwardSpec:
+    path = "$.walk_forward"
+    raw = _object(value, path, issues)
+    _check_unknown(
+        raw,
+        {
+            "mode",
+            "train",
+            "test",
+            "step",
+            "gap",
+            "start_ms",
+            "end_ms",
+            "warmup_bars",
+            "train_warmup_bars",
+        },
+        path,
+        issues,
+    )
+    mode = raw.get("mode", "rolling")
+    if mode not in ("rolling", "anchored", "both"):
+        issues.append(
+            ValidationIssue(f"{path}.mode", "must be rolling, anchored, or both")
+        )
+        mode = "rolling"
+    return WalkForwardSpec(
+        mode=mode,
+        train=_parse_walk_length(raw, "train", path, issues),
+        test=_parse_walk_length(raw, "test", path, issues),
+        step=(
+            None
+            if raw.get("step") is None
+            else _parse_walk_length(raw, "step", path, issues)
+        ),
+        gap=(
+            None
+            if raw.get("gap") is None
+            else _parse_walk_length(raw, "gap", path, issues, least=0)
+        ),
+        start_ms=_unix_milliseconds(raw, "start_ms", path, issues),
+        end_ms=_unix_milliseconds(raw, "end_ms", path, issues),
+        warmup_bars=_parse_warmup_bars(raw, "warmup_bars", path, issues),
+        train_warmup_bars=_parse_warmup_bars(raw, "train_warmup_bars", path, issues),
+    )
+
+
 def load_study_spec(
     path: str | Path,
     *,
@@ -1219,6 +1340,7 @@ def load_study_spec(
             "sampler",
             "execution",
             "symbol_feeds",
+            "walk_forward",
         },
         "$",
         issues,
@@ -1279,6 +1401,18 @@ def load_study_spec(
     sampler = _parse_sampler(root.get("sampler"), spec_path.parent, issues)
     _validate_candidate_policy(strategy, sampler, issues, continuation=continuation)
     execution = _parse_execution(root.get("execution"), issues)
+    walk_forward: WalkForwardSpec | None = None
+    if root.get("walk_forward") is not None:
+        walk_forward = _parse_walk_forward(root["walk_forward"], issues)
+        issues.extend(
+            ValidationIssue(
+                f"$.datasets[{index}].trade_start_ms",
+                "cannot be combined with walk_forward: every window has its own start "
+                "of trading",
+            )
+            for index, dataset in enumerate(datasets)
+            if dataset.trade_start_ms is not None
+        )
     if sampler.kind == "candidates" and execution.pruner != "none":
         # A pruned row has only a prefix score, so a listed vector could end without a
         # full-window score. The native runner refuses the combination as well.
@@ -1357,6 +1491,7 @@ def load_study_spec(
         execution=execution,
         spec_path=spec_path,
         symbol_feeds=symbol_feeds,
+        walk_forward=walk_forward,
     )
 
 
@@ -1371,5 +1506,7 @@ __all__ = [
     "StudySpecError",
     "TpeSamplerConfig",
     "ValidationIssue",
+    "WalkForwardSpec",
+    "WalkLengthSpec",
     "load_study_spec",
 ]

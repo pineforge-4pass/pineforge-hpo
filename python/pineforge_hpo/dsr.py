@@ -59,8 +59,8 @@ Under the paper's assumptions the DSR reads as the probability that the selected
 trial's true Sharpe exceeds the expected maximum of N unskilled trials. Tuned
 trials are correlated, so this is a deflated reading under a stated N, not a
 significance test. Recorded data is taken as given, no threshold is applied and
-no out-of-sample performance is claimed. v1 analyses finished studies; native
-in-loop walk-forward comes later.
+no out-of-sample performance is claimed. v1 analyses finished studies;
+pineforge-hpo walk-forward searches and tests window by window.
 """
 
 from __future__ import annotations
@@ -113,7 +113,8 @@ INTERPRETATION = (
     "and the module reports a number only. "
     "(e) The number is in-sample: it says nothing about how the strategy would perform "
     "on data the study did not see, and no out-of-sample performance is claimed. "
-    "(f) v1 analyses finished studies; native in-loop walk-forward comes later."
+    "(f) v1 analyses finished studies; pineforge-hpo walk-forward searches and tests "
+    "window by window."
 )
 
 _G = 0.5772156649015329

@@ -128,6 +128,15 @@ struct RunMemoryPlan {
     std::uint64_t most = 0;
 };
 
+/// Names of one trade as the report's list of trades shows them. A name is empty when the script
+/// gave none or the plugin can't tell it.
+struct TradeNames {
+    std::string entry_id;       ///< Id of the order that opened the trade.
+    std::string entry_comment;  ///< Comment of that order.
+    std::string exit_id;        ///< Name of the exit.
+    std::string exit_comment;   ///< Comment of the exit.
+};
+
 /// @brief RAII wrapper around one compiled PineForge strategy plugin.
 ///
 /// The dynamic library is loaded and ABI-validated once. It may serve concurrent calls made with
@@ -278,6 +287,11 @@ public:
     /// Returns the optional run status; status 1 denotes a failed execution.
     std::optional<std::int32_t> last_run_status(pf_strategy_t strategy) const;
 
+    /// Returns the names of trade @p index of the last run's report. Read them before the next
+    /// run and before free_strategy().
+    /// @throws std::invalid_argument for a null handle.
+    TradeNames trade_names(pf_strategy_t strategy, std::int32_t index) const;
+
     /// Returns whether all six selected-window/observer exports exist; does not admit a revision.
     bool selected_window_available() const noexcept;
 
@@ -371,6 +385,13 @@ private:
     using StrategyDeclarationFn = int (*)();
     using StrategyGetLastErrorFn = const char* (*)(pf_strategy_t);
     using StrategyLastRunStatusFn = int (*)(pf_strategy_t);
+    using StrategyTradeNameFn = const char* (*)(pf_strategy_t, int);
+    struct TradeNameFns {
+        StrategyTradeNameFn entry_id = nullptr;
+        StrategyTradeNameFn entry_comment = nullptr;
+        StrategyTradeNameFn exit_id = nullptr;
+        StrategyTradeNameFn exit_comment = nullptr;
+    };
     using StrategyCreateCheckedFn = int (*)(const char*, pf_strategy_t*, char*, std::size_t);
     using StrategySetCheckedFn =
         int (*)(pf_strategy_t, const char*, const char*, char*, std::size_t);
@@ -421,6 +442,7 @@ private:
     StrategyGetLastErrorFn strategy_get_last_error_code_ = nullptr;
     StrategyGetLastErrorFn strategy_get_last_error_args_ = nullptr;
     StrategyLastRunStatusFn strategy_last_run_status_ = nullptr;
+    TradeNameFns strategy_closed_trade_names_;
     StrategyCreateCheckedFn strategy_create_checked_ = nullptr;
     StrategySetCheckedFn strategy_set_input_checked_ = nullptr;
     StrategySetCheckedFn strategy_set_override_checked_ = nullptr;

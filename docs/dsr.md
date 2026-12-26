@@ -16,7 +16,7 @@ and not a significance test of the strategy. It runs no
 trial, writes no file, keeps no state and changes no native result: the only side effect is
 reading the one file named. It is a library function; there is no command-line flag and no field
 in a native result.
-v1 analyses finished studies; native in-loop walk-forward comes later.
+v1 analyses finished studies; `pineforge-hpo walk-forward` searches and tests window by window.
 
 ```python
 from pineforge_hpo.dsr import DsrError, dsr
@@ -270,14 +270,14 @@ the `D` of the PBO page.
 Not part of this contract: the probabilistic Sharpe ratio, an annualised Sharpe ratio, a Sharpe
 ratio taken from the objective, several sources at once, a sweep read as one call, any threshold
 or pass/fail verdict, and any out-of-sample reading.
-v1 analyses finished studies; native in-loop walk-forward comes later.
+v1 analyses finished studies; `pineforge-hpo walk-forward` searches and tests window by window.
 
 ## What is not claimed
 
 The `interpretation` field of every result holds this text, word for word:
 
 ```text
-(a) The number is conditional on the trial count N and on the variance V, and both are read from the finished rows of this one source: the default N is the number of rows read, every trial of the record whatever its status, so it is the conservative count of the trials this file holds, and V uses only the eligible rows. If the selection was made over trials this source does not hold — a sweep split over several studies, or a grid whose other arms were written elsewhere — then N counts only the trials this file holds, and the number is too favourable, unless the caller passes n_trials. (b) The module assumes that the returns of the selected trial are the ones its sharpe_per_period was computed on; it reads a recorded number and cannot check what data any trial saw, so the recording is taken as given. (c) The trials of a tuned study are not independent: the search correlates them, the runs share a dataset and a window the module cannot see, and the N of the paper is an effective number of independent trials, not a count of runs. The number is therefore a deflated reading under a stated N, and it is not a significance test of the strategy. (d) No threshold is applied: 0.95 and every other level are the caller's to set, and the module reports a number only. (e) The number is in-sample: it says nothing about how the strategy would perform on data the study did not see, and no out-of-sample performance is claimed. (f) v1 analyses finished studies; native in-loop walk-forward comes later.
+(a) The number is conditional on the trial count N and on the variance V, and both are read from the finished rows of this one source: the default N is the number of rows read, every trial of the record whatever its status, so it is the conservative count of the trials this file holds, and V uses only the eligible rows. If the selection was made over trials this source does not hold — a sweep split over several studies, or a grid whose other arms were written elsewhere — then N counts only the trials this file holds, and the number is too favourable, unless the caller passes n_trials. (b) The module assumes that the returns of the selected trial are the ones its sharpe_per_period was computed on; it reads a recorded number and cannot check what data any trial saw, so the recording is taken as given. (c) The trials of a tuned study are not independent: the search correlates them, the runs share a dataset and a window the module cannot see, and the N of the paper is an effective number of independent trials, not a count of runs. The number is therefore a deflated reading under a stated N, and it is not a significance test of the strategy. (d) No threshold is applied: 0.95 and every other level are the caller's to set, and the module reports a number only. (e) The number is in-sample: it says nothing about how the strategy would perform on data the study did not see, and no out-of-sample performance is claimed. (f) v1 analyses finished studies; pineforge-hpo walk-forward searches and tests window by window.
 ```
 
 In plain words: The number is conditional on the trial count N and on the variance V, and both

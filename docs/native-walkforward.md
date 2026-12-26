@@ -1,5 +1,330 @@
 # Native walk-forward
 
+A walk-forward cuts one price file into windows. In every window it searches for the best
+parameters over the training bars and runs them once over the test bars behind them, which the
+search has never seen. What counts in the end is the account over all the tests.
+
+The first two chapters are for whoever runs the command and for whoever shows its results. The
+chapters after them describe the library pieces below it.
+
+## The command {#walk-forward-command}
+
+```bash
+pineforge-hpo walk-forward path/to/study.json --output-dir path/to/results \
+  --engine-root external/pineforge-engine \
+  --native ./build/bin/pineforge-hpo-native
+```
+
+The study file is an ordinary one with a `walk_forward` section; [StudySpec](study-spec.md) lists
+its members. The folder `examples/walk_forward` holds a complete small one. The Python command
+compiles the strategy, finds the planner library that its artifact records, and starts
+`pineforge-hpo-native walk-forward`. It cuts no window and computes no figure itself.
+
+The native command takes the options of `run` and these:
+
+| Option | Meaning |
+| --- | --- |
+| `--output-dir DIR` | Required. Folder for the results of every window. It is made when it is missing; a folder with other files in it is refused. |
+| `--wf-mode MODE` | `rolling` (default): the training keeps its length and moves along. `anchored`: it keeps its start and grows. `both`: the two side by side. |
+| `--wf-train LENGTH` | Required. Length of a training, with `anchored` of the first one. |
+| `--wf-test LENGTH` | Required. Length of the test behind it. |
+| `--wf-step LENGTH` | From one test's start to the next one's. Default: the length of the test. |
+| `--wf-gap LENGTH` | Left out between a training and its test, so that a trade of the training doesn't reach into the test. Default: none. |
+| `--wf-start-ms MS`, `--wf-end-ms MS` | The part of the price file that is used, from the first and up to the second, in Unix milliseconds. Default: all of it. |
+| `--wf-warmup-bars N` | Chart bars before a test that only warm the strategy up. Default: every one since the first training began. |
+| `--wf-train-warmup-bars N` | The same before a training. Default: 0. |
+| `--window-plan FILE`, `--window-plan-sha256 HEX` | Required. The planner library of the strategy's artifact and its SHA-256. |
+
+A LENGTH is a whole number with a unit: `12mo`, `8w`, `90d` or `5000bars`. Bars are rows of the
+price file. Months, weeks and days are steps of the calendar in the chart's timezone.
+
+The planner library is built together with the engine and lies beside the engine's library. Python
+takes it from there; `pineforge-hpo walk-forward --window-plan FILE` names it for a precompiled
+artifact without a local engine tree. Either way it has to be the library that the artifact
+records. The command loads a copy that nobody else can change. The copy lies among the results or,
+where others may write into a folder above them, in `TMPDIR`, else in `/tmp`. If `TMPDIR` lies in
+such a folder too, the command stops with `planner snapshot ancestry is unsafe`; start it with
+`TMPDIR=/tmp` then.
+
+### How the windows are cut
+
+- Window 1 trains from the start on. Its test begins where the training ends, or a gap later. Every
+  further window lies one step later. Both modes have the same tests and the same first training.
+- Everything is counted from the start, not from the window before: one month after 31 January is
+  the last day of February, and two months after it is 31 March.
+- A chart bar belongs, with all of its rows, to the training or test in which it opens. So a week
+  that a boundary cuts counts whole for what lies before the boundary. With a step as long as the
+  test, every chart bar from the first test's start to the last test's end is in one test, and in
+  one only.
+- A test ends no later than the time up to which the file counts as complete. That is
+  `--wf-end-ms` where it is given. Without it, it is the end of the last row's chart bar or, if
+  this is later, as long after the last row as the longest pause between two rows, so that a
+  weekend after the last row doesn't cost the last window. A file that ends soon after a pause, on a
+  Monday morning for instance, can therefore have a last test with fewer bars than the others. Its
+  `chart_bars` and `last_row_ms` show it; its profit per day counts its whole length.
+- What no window takes at the beginning and at the end of the file stands in the result, with its
+  rows and times. A file that begins inside a chart bar loses the rest of that bar so. On a monthly
+  chart this can be the first month, if its bar opens on a day off that nobody lists; a start before
+  that opening (`--wf-start-ms`) keeps it. With a step longer than the test, the bars between two
+  tests belong to no test.
+- Refused before the first search: a step shorter than the test, because bars would be tested
+  twice; a file too short for one window; and a training without a bar.
+
+The engine's planner decides from which charts a window can be cut. A chart of bars of several days,
+such as `3D`, is refused: those bars are counted from the day on which the rows start, so they have
+no opening times of their own. For a chart that can't be cut, the command ends with
+`hpo_walkforward_plan_refused` and one sentence before the first search. Months, weeks and days are
+counted on the clock of the chart's timezone; the bars open by the symbol's, which is UTC without
+`--syminfo`. The planner is told the symbol's holidays, days with their own hours, trading days, type
+and kind of session, as each trial is, and it sees the rows around each boundary. So a window's bars
+are those the strategy sees.
+
+### What a window does
+
+The search is a plain study over the training bars, with the study's own seed and, in every window,
+its whole trial budget. So `run` on a price file that is cut to the training's rows finds the same
+best trial. Every sampler, constraints, early stop, pruners, both schedules, other symbols' feeds
+and finer bars work as in `run`. With `--wf-train-warmup-bars` it is a study with a later start of
+trading: the figures of its trials, such as `metrics.equity.time_in_market_pct` or
+`metrics.equity.cagr`, count the warm-up bars too, as bars without a trade. The figures of a test
+don't.
+
+Only the price file is cut. The bars of other symbols and `own_feeds` go whole to every run, so a
+script that requests them with `lookahead_on` and without `[1]` sees all of the week or month in
+which a training ends, also the days behind the training's end.
+
+Memory is shared as in `run`, too: the trials of a search share what is free, and one that ran out of
+it runs once more while no other trial does. The test of a window runs alone and has the memory of
+all workers. On Linux it has a process of its own: what a script keeps beyond the free memory goes to
+files there, a strategy library that ends its process ends that run alone, and when the system kills
+the process, the test runs once more. The trials have that as well, but not where they are short;
+the part on memory in the [README](../README.md) says when runs are on threads of the command, and
+there such a library ends the command. If a trial or a test still ends because memory or disk space
+ran out, the walk-forward goes on without it, names it in that window, writes a line to standard
+error at its end and ends with exit code 3.
+
+The best feasible trial then runs once over the test. Before the test come the warm-up bars: the
+strategy sees them but can't trade on them. They lie in the gap, in the training and before it.
+Without `--wf-warmup-bars` they are all bars since the first training began, so an indicator has
+the value in a test that it has in one run from there on. The constraints choose the trial; the
+test isn't held against them.
+
+Over a long file with very many short tests, these warm-ups can take longer than the searches, and
+a number helps then. It has to be large enough: what the strategy requests from other timeframes
+begins with the first warm-up bar, just as it begins with the first row in a plain run, and while
+an average of a longer timeframe lacks bars, a script may not trade at all. 5000 bars of five
+minutes are 17 days, too few for a daily average of 30.
+
+The engine runs a chart bar once it knows that the bar has ended: by its last row, by the days that
+the market lists, or by the first row of a later bar. The last bar of a test can have none of these,
+because a day closed early that isn't listed, or because its last row is missing. The test then gets
+one row more, with the time of a later row of the file, the last price and no volume. So the bar is
+run as it is in a run over the whole file, and only `report.input_bars_processed` counts the row. A
+training gets no such row, since a plain study over its rows has none, and neither does the last bar
+of the part of the file that is used.
+
+A last bar that is whole by its own rows needs no such row, and the test gets none. If the day closed
+early there and nobody lists it, the bar can't know that: `session.islastbar` is false, and requests
+of the day still give the day before.
+
+| `status` | What became of the window |
+| --- | --- |
+| `traded` | The best trial has run over the test. |
+| `no_feasible_trial` | No trial of the search was feasible, so nothing was traded. |
+| `failed` | The strategy failed in the test, and `failure` says why. With `--fail-fast` this ends the command. |
+| `out_of_room` | Memory or disk space ran out in the test, or in the run without trades that gives a window its points on the curve. `failure` says more. With `--fail-fast` such a test ends the command. |
+| `no_bars` | The test has no whole chart bar. |
+| `no_capital` | The windows before have left nothing, so this one is neither searched nor traded. |
+
+In every case but the first the account stays as it was. No window is left out silently.
+
+### The account over all tests
+
+The first test starts with the study's initial capital, each later one with what the account had at
+the end of the test before. A position that is open at a test's end counts with its open profit
+there and isn't carried on; `open_trades` counts these. The rules of `strategy.risk` begin anew
+with every test, so a stop for the rest of the run ends with its window. Every training starts with
+the study's own capital.
+
+The figures over all tests have the engine's names:
+
+- `net_profit`, `gross_profit`, `gross_loss` and the counts of trades are the sums of the windows'
+  own figures, added in the order of the windows. `net_profit` includes the profit that is open at
+  a window's end, and `net_profit_pct` is its share of the first capital. It is a sum of rounded
+  numbers, so `end_capital` minus `start_capital` can differ from it in the last digits.
+- `max_equity_drawdown` is measured as the engine measures it, from the highest account without its
+  open profit. Within a window it is the engine's own figure, which also sees the prices inside a
+  bar; from one window into a later one it is measured at the points of the joined curve.
+- `sharpe_monthly`, `sortino_monthly`, `sharpe_bar`, `sortino_bar` and `cagr` come from the joined
+  curve, with the formulas of the engine.
+
+With one window these are the engine's own figures; only the open profit in `net_profit` comes on
+top. There is no threshold and no verdict: the reader judges.
+
+### What the tests keep of the trainings {#walk-forward-profit}
+
+`profit` compares the closed trades of the tests with those of the trainings, for each window and
+for all of them together. It says what both sides made per day, in money and in percent of the
+capital that each began with: a training begins with the study's capital, a test with what the
+tests before it have left. Two figures give the share of the trainings' profit that the tests have
+kept:
+
+- `test_to_training` compares the percent. Read it when the size of a position follows the account,
+  as with `percent_of_equity`.
+- `test_to_training_money` compares the money. Read it when the size is fixed, because such a
+  position makes the same money with a small account as with a large one.
+
+The other of the two misleads. After good tests the account is larger: positions that follow it make
+more money with the same skill, and a fixed size makes a smaller percent of it. Both are `null`
+where the trainings made nothing.
+
+Windows that weren't traded count on neither side. What is open at an end isn't in `profit`, unlike
+in `summary`; that weighs more in a short test than in a long training.
+
+### What a walk-forward doesn't take
+
+`--trade-start-ms`, because every window has its own start of trading; `--warm-start`, because every
+window searches from the beginning; `--output` and `--trials-file`, because the results go into the
+folder; `--scheduler-stats`; and a sampler without `--max-trials` other than `grid` and
+`candidates`, because `--max-wall-seconds` is for all windows together. An artifact without a
+planner library is refused with `hpo_walkforward_unavailable`; see
+[failure codes](failure-codes.md).
+
+### A break {#walk-forward-break}
+
+A window counts as finished once its `test.json` stands, which is written last. The same command
+with the same folder takes over the finished windows and goes on with the next one; the finished
+folder is the same as without a break, the seconds aside. Only `schedule: "rolling"` can't promise
+that, because such a search never repeats itself exactly. The folder of an unfinished window is made
+anew; if a file of yours lies in it, the command names it and stops.
+
+A window in which memory or disk space ran out is finished too. To run it again with more room,
+remove its folder and start the same command again. It goes on with this window, and then it runs
+every window behind it again, in both modes, because each test begins with the account of the one
+before.
+
+The folder belongs to one request. Another strategy, price file, search or cutting is refused, and
+the message names the first thing that differs. The number of workers and the limits of time may
+change. Without a batch size of its own, though, a study has as many trials in a batch as it has
+workers, and another batch size is another search.
+
+Ctrl-C and SIGTERM end the command after the trials that are running; `--max-wall-seconds` does the
+same when the time is over. Both keep what is finished. For a trial that never returns, another
+Ctrl-C or SIGTERM, at least one second after the first, makes the Python command kill its runner. A
+command that was killed loses only the window it was in. A signal that was ignored when the command
+started stays ignored, as Ctrl-C is for the background jobs of a script.
+
+### Progress rows and exit codes
+
+The rows on `--progress-fd` are those of `run`, and each begins with its place:
+
+```json
+{"event": "window_started", "window": 1, "windows": 5, "mode": "rolling"}
+{"window": 1, "windows": 5, "mode": "rolling", "trial_id": 0, "status": "ok"}
+{"event": "window_finished", "window": 1, "windows": 5, "mode": "rolling", "status": "traded"}
+```
+
+The row of a trial has more members than shown here, the same as in `run`. Windows run one after
+the other, with `both` first the rolling and then the anchored one of the same number. The first
+window is run once for both.
+
+The exit code is 0 when a window had a feasible trial, 1 when the command was refused or broke off,
+2 when no window had a feasible trial, and 3 when the time was over, a trial timed out, memory or
+disk space ran out in a window or, with `--fail-fast`, a trial failed. With exit 1 the command
+prints the failure document that `run` prints too ([failure codes](failure-codes.md)); with any
+other exit it prints its `walk-forward.json`.
+
+## The results {#walk-forward-results}
+
+```text
+DIR/
+  walk-forward.json        what was asked, every window, and the figures over all tests
+  rolling/                 one folder for each mode
+    curve.jsonl            the account over all tests, one point per line
+    trades.jsonl           the trades of all tests, one per line
+    window-0001/
+      study.json           the result of the window's search, as `run` writes it
+      trials.jsonl         its trials, where --trials-out is all
+      test.json            the window: bounds, best trial, figures of its test
+  anchored/
+```
+
+A program that shows a walk-forward reads them in this order:
+
+1. `walk-forward.json`. The command prints the same document when it ends. `schema` is
+   `pineforge-hpo-walk-forward/v1`. `status` is `running`, `complete` or `incomplete`; when it is
+   `incomplete`, `stop_reason`, `stopped_at` and `failure` say why and where.
+2. `modes.rolling` and `modes.anchored`, whichever were asked for: `summary` has the figures over
+   all tests, and `windows` one entry for every window that was cut. A finished window's entry is
+   its `test.json`. One that is still to come has `status` `not_run` and its bounds, so a table of
+   all windows can stand from the first moment on.
+3. `curve.jsonl` for a chart of the account, and `trades.jsonl` for the list of trades.
+4. `study.json` and `trials.jsonl` of one window, for its search. `pineforge_hpo.walkforward` takes
+   the `study.json` of all windows of a mode; see [its page](walkforward.md).
+
+`walk-forward.json` and `test.json` are replaced as a whole, so a reader finds the old one or the
+new one, never half of one. While the command runs, `walk-forward.json` is written anew every few
+seconds, or more seldom when it has got long. The rows of a window reach `curve.jsonl` and
+`trades.jsonl` before its `test.json`. A program that reads along while the command runs therefore
+leaves out the rows of a window that isn't finished in `walk-forward.json`. After a kill `status`
+stays `running`, and the last finished windows can be missing there; the same command finds them by
+their `test.json`.
+
+All times are Unix milliseconds. A number that doesn't exist, such as a profit factor without a
+loss, is `null`.
+
+### walk-forward.json
+
+| Member | What it says |
+| --- | --- |
+| `request` | How the file was to be cut: `mode`, `train`, `test`, `step`, `gap`, `start_ms`, `end_ms`, `warmup_bars` (`null` without a number), `train_warmup_bars`. |
+| `identity` | What else the results depend on: versions, strategy, price file, inputs, search space, sampler, seed and budgets. |
+| `data` | The price file, the part of it that is used, the time up to which it counts as complete (`complete_until_ms`), and what no window takes (`unused_before`, `unused_after`). |
+| `window_count` | How many windows were cut. |
+| `modes.MODE.summary` | The figures over all tests: `start_capital`, `end_capital`, `net_profit`, `net_profit_pct`, `max_equity_drawdown`, `max_equity_drawdown_pct`, `num_trades`, `num_wins`, `num_losses`, `num_even`, `open_trades`, `gross_profit`, `gross_loss`, `profit_factor`, `sharpe_monthly`, `sortino_monthly`, `sharpe_bar`, `sortino_bar`, `cagr`. |
+| `modes.MODE.profit` | What the closed trades of the trainings and of the tests made, added up over the windows that were traded: `training`, `training_pct`, `training_days`, `test`, `test_pct`, `test_days`; the same per day: `training_per_day`, `test_per_day`, `training_pct_per_day`, `test_pct_per_day`; and `test_to_training` and `test_to_training_money`, [the share that the tests have kept](#walk-forward-profit). |
+| `modes.MODE.stability` | For every parameter its values from window to window, how many different ones, the lowest and the highest. |
+| `modes.MODE.windows` | One entry for every window; `windows_finished` and `windows_by_status` count them. |
+| `modes.MODE.trials_out_of_room` | How many trials of all searches ended because memory or disk space ran out. |
+| `comparison` | With `both`, every figure of `summary` and `profit` for the two modes and their difference; else `null`. A big difference says that the parameters aren't stable. |
+
+### test.json
+
+| Member | What it says |
+| --- | --- |
+| `window`, `mode`, `status` | Its number, counted from 1, its mode, and what became of it. |
+| `training`, `test` | `start_ms` and `end_ms`; the rows of the price file that belong to it, also those outside the market's hours (`rows`, `first_row_ms`, `last_row_ms`): the last ones can lie behind `end_ms`, and rows that bear only a date also before `start_ms`; the chart bars that were run (`chart_bars`); and the warm-up bars, asked for (`warmup_bars_asked`, `null` without a number) and given (`warmup_bars`). |
+| `trials_completed`, `trials_out_of_room` | How many trials the search ran, and how many of them ended because memory or disk space ran out. `study.json` has the ids of the latter. |
+| `best_trial` | The search's best trial: `trial_id`, `parameters`, `objective`, `net_profit`, `total_trades`, and the recorded metrics. |
+| `objective` | The study's objective on the test; `null` where a trial with this report would have failed. |
+| `metrics` | Every figure of the test's report, under the name that an objective uses for it, such as `metrics.all.net_profit`. |
+| `profit` | What the closed trades of the training and of the test made, with the same members as above. |
+| `open_trades` | Positions that were open at the test's end. |
+| `curve_points`, `trades` | How many rows the window has in the two joined files. |
+| `capital_before`, `capital_after` | The account before and after the test. |
+| `failure`, `seconds` | Why the test failed or the window has no points on the curve, else `null`; and how long the window took. |
+
+### curve.jsonl and trades.jsonl
+
+```json
+{"window": 1, "time_ms": 1704240000000, "equity": 10000, "open_profit": 0}
+```
+
+The first point of the curve is the first test's start with the first capital, or the opening of its
+first bar where that shows an earlier time. Then every chart bar of every test has one point, at the
+bar's opening time. `equity` is the account with what is open,
+and `open_profit` the part of it that is open. A test that wasn't traded has its bars too, with an
+unchanged account. Only a window with `no_bars` or `no_capital` has none, and one whose strategy
+fails even without trading: its `failure` says why.
+
+A trade has its `window`, its number `n` within the window, and the engine's names: `side`,
+`entry_time`, `exit_time`, `entry_price`, `exit_price`, `qty`, `pnl`, `pnl_pct`, `max_runup`,
+`max_drawdown`, `commission`, `entry_commission`, `entry_bar_index`, `exit_bar_index`,
+`open_at_end`, `entry_id`, `entry_comment`, `exit_id` and `exit_comment`. The bar indices count the
+bars of that window's own run, so place a trade by its times. A trade with `open_at_end` wasn't
+closed: its exit is the last close of the test, and its `pnl` already has an estimated fee for that
+exit, which the account doesn't have.
+
 ## Planner helper loader
 
 `WindowPlanHelper::load(absolute_path, expected_sha256_hex, private_run_directory)` loads the
@@ -53,8 +378,9 @@ throw typed runtime errors with `reason:window_plan_load`. Every returned descri
 the exact size, version 1, reserved 0, valid status/bound/mask/Boolean words, zero absent
 timestamps, and a NUL-terminated, zero-padded ASCII option. Malformed results also use
 `window_plan_load`; a failure during the load-time golden check uses `window_plan_self_test`.
-Missing exports have separate `window_plan_missing_pf_selected_plan_version` and
-`window_plan_missing_pf_plan_selected_primary_v1` reasons; a mismatched probe uses
+Missing exports have separate `window_plan_missing_pf_selected_plan_version`,
+`window_plan_missing_pf_plan_selected_primary_v1` and
+`window_plan_missing_pf_plan_selected_primary_with_days_v1` reasons; a mismatched probe uses
 `window_plan_version`, and a relative source uses `window_plan_path`.
 
 Keep the helper alive until all calls finish. Its destructor calls `dlclose` and never deletes
@@ -96,11 +422,13 @@ the helper unchanged; no boundary is snapped. An empty cut is passed to the plan
 a possibly null pointer with zero count. An invalid F/E relationship also reaches request
 admission without unsigned range underflow.
 
-E and F must be nominal script opens. T may lie inside a script bar: since engine 2.0.0 that
-bar is the last pre-roll bar and the window's script bars start with the next one, while each
-input row counts by its own time, before T as pre-roll and from T on as window. With a pre-roll
-of 0 the cut bar is not run at all: the tail starts with the next one. T itself is not moved.
-The planners of engines up to 1.16.0 refused such a start.
+E and F should be nominal script opens: the cut ends before E, so a bar that E lies in holds only
+its rows before E. T may lie inside a script bar: since engine 2.0.0 that bar is the last pre-roll
+bar and the window's script bars start with the next one, while each input row counts by its own
+time, before T as pre-roll and from T on as window. With a pre-roll of 0 the cut bar is not run at
+all: the tail starts with the next one. T itself is not moved. The planner of engine 2.0.0 also
+takes an E or an F inside a script bar. The planners of engines up to 1.16.0 refused both, and such
+a start.
 
 Binary search relies on Dataset's existing strict timestamp ordering: the
 `Dataset(std::vector<pf_bar_t>)` constructor checks it, CSV loading uses that constructor, and
@@ -156,8 +484,8 @@ The six execution expectations omit `trimmed_script_bars`, `available_script_bar
 `shortfall` and `complete_pending_preroll_at_horizon`; these remain in `plan.raw` for logging
 and caller policy. **A pre-roll shortfall is returned, not thrown.** An empty plan is also
 valid planner output; `SelectedEvaluation` separately requires nonempty executable input.
-This library function plans one request; inventory admission, CLI/StudySpec forwarding,
-objective scoring and the loop over windows belong to later integration.
+This library function plans one request. The `walk-forward` command calls it for every training and
+every test; scoring the objective and the loop over the windows belong to the command.
 
 The `pineforge_hpo_selected_planning` test uses the real helper with the same
 `PFH_WINDOW_PLAN_LIB` / `PFH_REQUIRE_WINDOW_PLAN=1` convention and private run directories
@@ -241,6 +569,9 @@ gate. The adapter and these native tests require the full dispatched CI build on
 macOS or a box; PR core CI does not compile this path.
 
 ## Request-feed inventory (producer and admission)
+
+The `walk-forward` command doesn't ask this inventory: a strategy that requests other timeframes is
+run. The inventory is for callers that want to admit a strategy before they run it.
 
 When the loaded codegen module provides `transpile_with_request_inventory`,
 the Python bridge calls it once for the strategy in place of `transpile_full`.

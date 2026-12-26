@@ -60,6 +60,7 @@ public:
         start_ = detail::listed_number("/proc/self/status", "VmData:") * 1024;
         // However full the runs make it, the program's own work beside them finds a little room.
         most_for_runs() = most() - (most() - std::min<rlim_t>(start_, most())) / 16;
+        step() = kHalfStep;  // each study of a command begins with small ones
         limit.rlim_cur = std::min<rlim_t>(start_ + bytes, most_for_runs());
         if (list_ < 0)
             list_ = ::open("/proc/self/statm", O_RDONLY | O_CLOEXEC);
@@ -124,10 +125,9 @@ private:
             throw std::bad_alloc();
         }
         const auto higher = [](rlim_t limit) {
-            static rlim_t step = rlim_t{32} << 20U;
-            step += std::min(step, std::numeric_limits<rlim_t>::max() - step);
+            step() += std::min(step(), std::numeric_limits<rlim_t>::max() - step());
             const auto left = most() - limit;
-            return limit + std::min(step, left - left / 2);
+            return limit + std::min(step(), left - left / 2);
         };
         if (!change(higher))
             throw std::bad_alloc();
@@ -178,6 +178,12 @@ private:
     }
     static rlim_t& most_for_runs() noexcept {
         static rlim_t value = 0;
+        return value;
+    }
+    // The last step, and half of the first one before that.
+    static constexpr rlim_t kHalfStep = rlim_t{32} << 20U;
+    static rlim_t& step() noexcept {
+        static rlim_t value = kHalfStep;
         return value;
     }
 

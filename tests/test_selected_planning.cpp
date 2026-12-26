@@ -464,10 +464,21 @@ void unit_rows() {
         raw.fed_first_data_ms = minute(29);
         raw.present_mask = 252;
     });
-    invalid_plan("unit-trim-open", "trim_start_ms differs from the first kept",
-                 [](Raw& raw, pfh::PlanRequest&) {
-        // Only trim_start's equality to the kept group's label breaks.
-        raw.trim_start_ms = minute(21);
+    invalid_plan("unit-trim-open", "trim_start_ms differs from T",
+                 [](Raw& raw, pfh::PlanRequest& wanted) {
+        // N=0 keeps no pre-roll. Everything is right for that but the start, which has to be T.
+        wanted.preroll_bars = 0;
+        raw.used_script_bars = 0;
+        raw.trimmed_script_bars = 4;
+        raw.trim_index = 20;
+        raw.fed_input_bars = 15;
+        raw.fed_script_bars = 3;
+        raw.preroll_input_bars = 0;
+        raw.trim_start_ms = minute(29);
+        raw.preroll_first_bar_ms = 0;
+        raw.preroll_last_bar_ms = 0;
+        raw.fed_first_data_ms = minute(30);
+        raw.present_mask = 252;
     });
     invalid_plan("unit-supplied-first-row", "supplied_first_data_ms differs from the first",
                  [](Raw& raw, pfh::PlanRequest&) {
@@ -547,11 +558,19 @@ void unit_rows() {
         raw.preroll_first_bar_ms = minute(26);
         raw.trim_start_ms = minute(26);
     });
-    invalid_plan("unit-preroll-label-below-F", "preroll_first_bar_ms is below F",
-                 [](Raw& raw, pfh::PlanRequest&) {
-        // Keep trim_start equal and labels ordered; only the F range check breaks.
+    row("unit-preroll-label-below-F", [] {
+        // F can lie inside the first chart bar, which shows its opening: 9 with F at 10. False
+        // pass: hold the label of a bar against F as if it were a row.
+        auto raw = first_plan();
         raw.preroll_first_bar_ms = minute(9);
         raw.trim_start_ms = minute(9);
+        const auto owner = std::make_shared<const pfh::Dataset>(bars());
+        Access::validate({raw}, pfh::DatasetView(owner, 10, 35), request());
+    });
+    invalid_plan("unit-fed-row-below-F", "supplied_first_data_ms is below F",
+                 [](Raw& raw, pfh::PlanRequest&) {
+        // Only the F range check breaks: a row has to be at or after F.
+        raw.supplied_first_data_ms = minute(9);
     });
     invalid_plan("unit-preroll-label-at-T", "preroll_last_bar_ms is at or after T",
                  [](Raw& raw, pfh::PlanRequest&) {
@@ -642,15 +661,11 @@ void unit_rows() {
     });
 }
 
-void lane3_equalities(const pfh::SelectedPlan& plan) {
+void lane3_equalities_of_counts(const pfh::SelectedPlan& plan) {
     // Written independently of SelectedEvaluation's validator: these are consumer constraints,
     // not predictions learned from the planner. A wrong field mapping must fail this check too.
     const auto& counts = plan.expected;
     require(counts.fed_input_bars == plan.retained.size(), "a retained row is not counted");
-    if (counts.window_input_bars != 0)
-        require(plan.retained.data()[counts.preroll_input_bars].timestamp ==
-                    plan.plan.raw.window_first_data_ms,
-                "the window does not start behind the pre-roll");
     require(counts.preroll_input_bars <= counts.fed_input_bars, "lane3: oversized pre input");
     require(counts.window_input_bars == counts.fed_input_bars - counts.preroll_input_bars,
             "lane3: input partition differs");
@@ -658,6 +673,14 @@ void lane3_equalities(const pfh::SelectedPlan& plan) {
     require(counts.window_script_bars == counts.fed_script_bars - counts.preroll_script_bars,
             "lane3: script partition differs");
     require(counts.fed_script_bars <= counts.fed_input_bars, "more groups than fed input rows");
+}
+
+void lane3_equalities(const pfh::SelectedPlan& plan) {
+    lane3_equalities_of_counts(plan);
+    if (plan.expected.window_input_bars != 0)
+        require(plan.retained.data()[plan.expected.preroll_input_bars].timestamp ==
+                    plan.plan.raw.window_first_data_ms,
+                "the window does not start behind the pre-roll");
 }
 
 void real_rows(const pfh::WindowPlanHelper& helper) {
@@ -937,6 +960,98 @@ void real_rows(const pfh::WindowPlanHelper& helper) {
         require(plan.retained.data() == tape.data() + 25 && plan.retained.size() == 9,
                 "an empty window changed the retained tail");
     });
+    row("real-months-of-days", [&] {
+        // A chart of months made from days, on a market that is closed at the weekend. June 2024
+        // begins on a Saturday, so its bar shows Monday the 3rd, and the period begins earlier.
+        // F is the 3rd of June, T the 1st of August, E Monday the 2nd of September, N=9: June with
+        // 20 days and July with 23 are the pre-roll, August with 22 is the window. False pass:
+        // take the period's beginning and the time that the bar shows for one and the same.
+        constexpr std::int64_t day = 24 * 60 * kMinute;
+        const std::int64_t june = kBase + 154 * day + 570 * kMinute;  // Monday the 3rd, 09:30
+        std::vector<pf_bar_t> days;
+        for (int number = 0; number < 91; ++number)
+            if (number % 7 < 5)
+                days.push_back({100, 101, 99, 100, 1, june + number * day});
+        require(days.size() == 65, "the days of three months are counted wrongly");
+        const auto months = std::make_shared<const pfh::Dataset>(std::move(days));
+        const pfh::PlanRequest wanted{
+            june + 59 * day, june + 91 * day, june, 9, "1D", "1M", "UTC", "UTC", "0930-1600", true};
+        plans.push_back(pfh::plan_selected_window(helper, pfh::DatasetView(months), wanted));
+        const auto& plan = plans.back();
+        const auto& raw = plan.plan.raw;
+        compare_counts(plan.expected, {65, 3, 43, 2, 22, 1});
+        require(raw.bound == -1 && raw.shortfall == 1 && raw.trim_index == 0,
+                "F or E is no opening, or a day was cut off");
+        require(raw.preroll_first_bar_ms == june && raw.preroll_last_bar_ms == june + 28 * day,
+                "June or July shows another day than its first trading day");
+        require(raw.trim_start_ms < june, "June's period doesn't begin before its bar");
+    });
+    row("real-weeks-of-dates", [&] {
+        // A chart of weeks made from days whose rows bear the date alone, at midnight, on a market
+        // that opens at 09:30. The engine counts each row at that opening. T is 05:00 on Monday the
+        // 17th of June 2024: behind that day's row, but before its opening, so the week is the
+        // window's. F is the 3rd, E the 29th, N=1: the week of the 10th is the pre-roll. False
+        // pass: hold a row's own time against T.
+        constexpr std::int64_t day = 24 * 60 * kMinute;
+        const std::int64_t june = kBase + 154 * day;  // Monday the 3rd, 00:00
+        std::vector<pf_bar_t> days;
+        for (int number = 0; number < 26; ++number)
+            if (number % 7 < 5)
+                days.push_back({100, 101, 99, 100, 1, june + number * day});
+        require(days.size() == 20, "the days of four weeks are counted wrongly");
+        const auto weeks = std::make_shared<const pfh::Dataset>(std::move(days));
+        const pfh::PlanRequest wanted{
+            june + 14 * day + 300 * kMinute, june + 26 * day, june, 1, "1D", "1W", "UTC", "UTC",
+            "0930-1600", true};
+        plans.push_back(pfh::plan_selected_window(helper, pfh::DatasetView(weeks), wanted));
+        const auto& plan = plans.back();
+        compare_counts(plan.expected, {15, 3, 5, 1, 10, 2});
+        require(plan.plan.raw.trim_index == 5 &&
+                    plan.plan.raw.window_first_data_ms == june + 14 * day,
+                "the window doesn't begin with Monday's row");
+    });
+    row("real-weeks-of-evening-dates", [&] {
+        // The same dates on a market that opens at 17:00 on the evening before. T is midnight on
+        // Monday the 17th, exactly at that day's row. But the day has opened on Sunday, so the week
+        // is the last pre-roll bar, and the window has the last week alone. False pass: take the
+        // row of T for the window's because it isn't before T.
+        constexpr std::int64_t day = 24 * 60 * kMinute;
+        const std::int64_t june = kBase + 154 * day;
+        std::vector<pf_bar_t> days;
+        for (int number = 0; number < 26; ++number)
+            if (number % 7 < 5)
+                days.push_back({100, 101, 99, 100, 1, june + number * day});
+        const auto weeks = std::make_shared<const pfh::Dataset>(std::move(days));
+        const pfh::PlanRequest wanted{
+            june + 14 * day, june + 26 * day, june, 1, "1D", "1W", "UTC", "UTC", "1700-1600", true};
+        const auto plan = pfh::plan_selected_window(helper, pfh::DatasetView(weeks), wanted);
+        require(plan.expected.preroll_script_bars == 1 && plan.expected.window_script_bars == 1 &&
+                    plan.plan.raw.preroll_first_bar_ms == june + 13 * day + 1020 * kMinute,
+                "the week that opened on Sunday isn't the pre-roll");
+        lane3_equalities(plan);
+    });
+    row("real-days-with-rows-outside-the-hours", [&] {
+        // A chart of days made from hours, from 05:00 to 20:00, on a market that is open from 09:00
+        // to 16:00. The engine leaves the other rows out of the bars, but counts them. T and E are
+        // midnights: Tuesday and Thursday, F is Monday, N=1. False pass: want the first or the last
+        // row of the window as its data times.
+        constexpr std::int64_t hour = 60 * kMinute;
+        const std::int64_t monday = kBase + 154 * 24 * hour;
+        std::vector<pf_bar_t> hours;
+        for (int number = 0; number < 72; ++number)
+            if (number % 24 >= 5 && number % 24 < 20)
+                hours.push_back({100, 101, 99, 100, 1, monday + number * hour});
+        const auto days = std::make_shared<const pfh::Dataset>(std::move(hours));
+        const pfh::PlanRequest wanted{
+            monday + 24 * hour, monday + 72 * hour, monday, 1, "60", "1D", "UTC", "UTC",
+            "0900-1600", true};
+        const auto plan = pfh::plan_selected_window(helper, pfh::DatasetView(days), wanted);
+        compare_counts(plan.expected, {45, 3, 15, 1, 30, 2});
+        require(plan.plan.raw.window_first_data_ms == monday + 33 * hour &&
+                    plan.plan.raw.window_last_data_ms == monday + 63 * hour,
+                "the data times aren't those of rows inside the hours");
+        lane3_equalities_of_counts(plan);
+    });
     row("real-owner-lifetime", [&] {
         // Proves the result alone keeps its owner alive; false pass: return a borrowed pointer.
         std::weak_ptr<const pfh::Dataset> weak;
@@ -958,7 +1073,7 @@ void real_rows(const pfh::WindowPlanHelper& helper) {
         // Proves all golden/empty/shortfall plans meet independent consumer equalities.
         // False pass: counts agree with a hand vector but disagree with retained size or
         // a planning call edits OHLCV to make grouping work.
-        require(plans.size() == 14, "a golden planning row was omitted");
+        require(plans.size() == 16, "a golden planning row was omitted");
         for (const auto& plan : plans)
             lane3_equalities(plan);
         require(std::memcmp(tape.data(), before.data(), before.size() * sizeof(pf_bar_t)) == 0,

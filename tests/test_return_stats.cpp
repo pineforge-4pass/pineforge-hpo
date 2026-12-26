@@ -1277,6 +1277,114 @@ void case_differential_sweep() {
     EXPECT(compared == 600);
 }
 
+// The engine's Sharpe and Sortino ratios, written the long way over a vector of returns.
+std::array<double, 2> oracle_ratios(const std::vector<double>& points, double periods_per_year) {
+    std::vector<double> returns;
+    for (std::size_t index = 1; index < points.size(); ++index) {
+        if (points[index - 1] > 0.0)
+            returns.push_back(points[index] / points[index - 1] - 1.0);
+    }
+    std::array<double, 2> ratios{kNaN, kNaN};
+    if (returns.size() < 2 || !std::isfinite(periods_per_year))
+        return ratios;
+    double sum = 0.0;
+    for (const double value : returns)
+        sum += value;
+    const double mean = sum / static_cast<double>(returns.size());
+    const double risk_free = 0.02 / periods_per_year;
+    double spread = 0.0, shortfall = 0.0;
+    for (const double value : returns) {
+        const double deviation = value - mean;
+        const double square = deviation * deviation;
+        const double below = value < risk_free ? value - risk_free : 0.0;
+        const double below_square = below * below;
+        spread += square;
+        shortfall += below_square;
+    }
+    const double deviation = std::sqrt(spread / static_cast<double>(returns.size() - 1));
+    const double downside = std::sqrt(shortfall / static_cast<double>(returns.size()));
+    if (deviation > 0.0)
+        ratios[0] = (mean - risk_free) / deviation * std::sqrt(periods_per_year);
+    if (downside > 0.0)
+        ratios[1] = (mean - risk_free) / downside * std::sqrt(periods_per_year);
+    return ratios;
+}
+
+void case_account_ratios() {
+    g_case = "yearly figures of an account";
+    const auto ratios = [](const Curve& curve, double initial, double ending,
+                           std::string_view tz = {},
+                           const std::vector<ChartMonth>* months = nullptr) {
+        return compute_account_ratios(make_equity_points_view(curve.data(), curve.size(),
+                                                              &Point::time_ms, &Point::equity),
+                                      initial, ending, tz, months);
+    };
+    constexpr std::int64_t year = 31557600000;
+    // The returns +1 and -0.5 have the mean 0.25 and a squared spread of 1.125. Two periods a
+    // year leave 0.01 of the risk-free rate to each, twelve leave a twelfth of 0.02.
+    const AccountRatios halves =
+        ratios(curve_of({100.0, 200.0, 100.0}, kBase, year / 2), 100.0, 121.0);
+    EXPECT_NEAR(halves.sharpe_bar, 0.32, 1e-14);
+    EXPECT_NEAR(halves.sortino_bar, 0.24 * 2.0 / 0.51, 1e-14);
+    const double monthly_rate = 0.02 / 12.0;
+    EXPECT_NEAR(halves.sharpe_monthly, (0.25 - monthly_rate) * std::sqrt(12.0 / 1.125), 1e-14);
+    EXPECT_NEAR(halves.sortino_monthly,
+                (0.25 - monthly_rate) * std::sqrt(24.0) / (0.5 + monthly_rate), 1e-14);
+    // The growth goes to the given amount, not to the last point: 21 % in one year, 10 % a year
+    // in two. A move of 1 % in half a day counts 730.5 times.
+    EXPECT_NEAR(halves.cagr, 21.0, 1e-13);
+    EXPECT_NEAR(ratios(curve_of({100.0, 200.0, 100.0}, kBase, year), 100.0, 121.0).cagr, 10.0,
+                1e-13);
+    const AccountRatios flat = ratios(curve_of({100.0, 100.0, 100.0}, kBase, 6 * kHour), 100.0,
+                                      101.0);
+    EXPECT_NEAR(flat.cagr, 730.5, 1e-12);
+    // Without any spread there is no Sharpe ratio, but every return falls short of the rate.
+    EXPECT_NULL(flat.sharpe_bar);
+    EXPECT_NEAR(flat.sortino_bar, -std::sqrt(1461.0), 1e-14);
+    EXPECT_NULL(flat.sharpe_monthly);
+    EXPECT_NULL(flat.sortino_monthly);
+
+    EXPECT_NULL(ratios(curve_of({100.0, 200.0}, kBase, year), 0.0, 121.0).cagr);
+    EXPECT_NULL(ratios(curve_of({100.0, 200.0}, kBase, year), 100.0, -1.0).cagr);
+    for (const Curve& curve : {Curve{}, curve_of({100.0}), curve_of({100.0, kNaN, 100.0})}) {
+        const AccountRatios none = ratios(curve, 100.0, 121.0);
+        EXPECT_NULL(none.sharpe_bar);
+        EXPECT_NULL(none.sortino_bar);
+        EXPECT_NULL(none.sharpe_monthly);
+        EXPECT_NULL(none.sortino_monthly);
+        EXPECT_NULL(none.cagr);
+    }
+
+    const std::vector<std::int64_t> starts = oracle_month_starts(1995, 2005);
+    const std::vector<ChartMonth> east =
+        chart_months("UTC+8", starts.front() - kDay, starts.back() + 31 * kDay);
+    Lcg rng(20261222);
+    for (int sample = 0; sample < 200; ++sample) {
+        const Curve curve = random_curve(rng, starts, true);
+        std::vector<double> equity;
+        for (const Point& point : curve)
+            equity.push_back(point.equity);
+        const auto bar = oracle_ratios(equity, oracle_bar_period(curve));
+        const auto monthly = oracle_ratios(oracle_month_ends(curve), 12.0);
+        const AccountRatios actual = ratios(curve, 100.0, 100.0);
+        EXPECT_BITS(actual.sharpe_bar, bar[0]);
+        EXPECT_BITS(actual.sortino_bar, bar[1]);
+        EXPECT_BITS(actual.sharpe_monthly, monthly[0]);
+        EXPECT_BITS(actual.sortino_monthly, monthly[1]);
+        // A clock to the east needs its list of months.
+        Curve earlier = curve;
+        for (Point& point : earlier)
+            point.time_ms -= 8 * kHour;
+        const AccountRatios listed = ratios(earlier, 100.0, 100.0, "UTC+8", &east);
+        EXPECT_BITS(listed.sharpe_monthly, monthly[0]);
+        EXPECT_BITS(listed.sortino_monthly, monthly[1]);
+        const AccountRatios unlisted = ratios(earlier, 100.0, 100.0, "UTC+8");
+        EXPECT_NULL(unlisted.sharpe_monthly);
+        EXPECT_NULL(unlisted.sortino_monthly);
+        EXPECT_BITS(unlisted.sharpe_bar, bar[0]);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1307,6 +1415,7 @@ int main() {
     case_precedence();
     case_repeats_and_threads();
     case_differential_sweep();
+    case_account_ratios();
     if (g_failures != 0) {
         std::cerr << g_failures << " of " << g_checks << " checks failed\n";
         return 1;

@@ -143,6 +143,14 @@ target_link_libraries(pineforge_hpo_test_chart_months PRIVATE PineForgeHPO::core
 target_compile_options(pineforge_hpo_test_chart_months PRIVATE -Wall -Wextra -Wpedantic)
 add_test(NAME pineforge_hpo_chart_months COMMAND pineforge_hpo_test_chart_months)
 
+add_executable(pineforge_hpo_test_walk_windows test_walk_windows.cpp
+    "${PROJECT_SOURCE_DIR}/src/cli/walk_windows.cpp")
+target_include_directories(pineforge_hpo_test_walk_windows PRIVATE
+    "${PROJECT_SOURCE_DIR}/src/cli")
+target_link_libraries(pineforge_hpo_test_walk_windows PRIVATE PineForgeHPO::core)
+target_compile_options(pineforge_hpo_test_walk_windows PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME pineforge_hpo_walk_windows COMMAND pineforge_hpo_test_walk_windows)
+
 # The block reducer lives in the same strict translation unit as the statistics reducer, and this
 # test freezes exact dyadic literals, so it needs the same two flags.
 add_executable(pineforge_hpo_test_return_blocks test_return_blocks.cpp)
@@ -447,6 +455,18 @@ if(UNIX AND TARGET PineForgeHPO::engine_adapter)
         COMMAND pineforge_hpo_test_selected_planning
             "${PFH_TEST_RUN_ROOT}/selected-planning-runs")
 
+    add_executable(pineforge_hpo_test_walk_calendar test_walk_calendar.cpp
+        "${PROJECT_SOURCE_DIR}/src/cli/walk_calendar.cpp"
+        "${PROJECT_SOURCE_DIR}/src/cli/walk_windows.cpp")
+    target_include_directories(pineforge_hpo_test_walk_calendar PRIVATE
+        "${PROJECT_SOURCE_DIR}/src/cli")
+    target_link_libraries(pineforge_hpo_test_walk_calendar PRIVATE
+        PineForgeHPO::engine_adapter ${CMAKE_DL_LIBS})
+    target_compile_options(pineforge_hpo_test_walk_calendar PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME pineforge_hpo_walk_calendar
+        COMMAND pineforge_hpo_test_walk_calendar
+            "${PFH_TEST_RUN_ROOT}/walk-calendar-runs")
+
     add_library(pineforge_hpo_fake_strategy_no_timezone SHARED
         test_engine_adapter.cpp)
     target_compile_definitions(pineforge_hpo_fake_strategy_no_timezone PRIVATE
@@ -573,9 +593,19 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t* bars, int bar_co
     set_target_properties(pineforge_hpo_memory_strategy PROPERTIES
         PREFIX "" OUTPUT_NAME "memory_strategy")
 
+    add_library(pineforge_hpo_walk_forward_strategy SHARED walk_forward_strategy.cpp)
+    target_include_directories(pineforge_hpo_walk_forward_strategy PRIVATE
+        "${PINEFORGE_ENGINE_SOURCE_INCLUDE}"
+        "${PINEFORGE_ENGINE_BUILD_INCLUDE}")
+    target_compile_options(pineforge_hpo_walk_forward_strategy PRIVATE
+        -Wall -Wextra -Wpedantic -ffp-contract=off)
+    set_target_properties(pineforge_hpo_walk_forward_strategy PROPERTIES
+        PREFIX ""
+        OUTPUT_NAME "walk_forward_strategy")
+
     foreach(plugin pineforge_hpo_fake_strategy pineforge_hpo_fake_strategy_no_timezone
                    pineforge_hpo_fake_strategy_no_metadata pineforge_hpo_no_improvement_strategy
-                   pineforge_hpo_memory_strategy)
+                   pineforge_hpo_memory_strategy pineforge_hpo_walk_forward_strategy)
         if(PINEFORGE_HPO_ENABLE_SANITIZERS)
             target_compile_options(${plugin} PRIVATE
                 -fsanitize=address,undefined -fno-omit-frame-pointer)
@@ -656,8 +686,7 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t* bars, int bar_co
     # receives no proof definition, dependency or installation change.
     find_package(Threads REQUIRED)
     add_executable(pineforge-hpo-native-proof EXCLUDE_FROM_ALL
-        "${PROJECT_SOURCE_DIR}/src/cli/main.cpp"
-        "${PROJECT_SOURCE_DIR}/src/cli/runner_seccomp.cpp")
+        "${PROJECT_SOURCE_DIR}/src/cli/main.cpp" ${PINEFORGE_HPO_CLI_SOURCES})
     target_compile_definitions(pineforge-hpo-native-proof PRIVATE
         PINEFORGE_HPO_PROOF_CURVES=1 PINEFORGE_HPO_VERSION="${PINEFORGE_HPO_VERSION}")
     target_link_libraries(pineforge-hpo-native-proof PRIVATE
@@ -670,7 +699,7 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t* bars, int bar_co
     # Like the proof CLI, this includes the real coordinator in a separate test translation.
     # Its hook definition and controlled clock never reach pineforge-hpo-native.
     add_executable(pineforge_hpo_test_evaluation_completion test_evaluation_completion.cpp
-        "${PROJECT_SOURCE_DIR}/src/cli/runner_seccomp.cpp")
+        ${PINEFORGE_HPO_CLI_SOURCES})
     target_compile_definitions(pineforge_hpo_test_evaluation_completion PRIVATE
         PINEFORGE_HPO_VERSION="${PINEFORGE_HPO_VERSION}")
     target_link_libraries(pineforge_hpo_test_evaluation_completion PRIVATE
@@ -764,7 +793,7 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t* bars, int bar_co
     # The private native hook includes the production entry point, like the existing
     # signal-macro fixture. No public CLI flag or installation target is added.
     add_executable(pineforge_hpo_test_study_split test_study_split.cpp
-        "${PROJECT_SOURCE_DIR}/src/cli/runner_seccomp.cpp")
+        ${PINEFORGE_HPO_CLI_SOURCES})
     target_compile_definitions(pineforge_hpo_test_study_split PRIVATE
         PINEFORGE_HPO_PROOF_CURVES=1 PINEFORGE_HPO_VERSION="${PINEFORGE_HPO_VERSION}")
     target_link_libraries(pineforge_hpo_test_study_split PRIVATE PineForgeHPO::engine_adapter)
@@ -835,7 +864,7 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t* bars, int bar_co
     target_compile_options(pineforge_hpo_fake_routing_strategy PRIVATE -Wall -Wextra -Wpedantic)
     set_target_properties(pineforge_hpo_fake_routing_strategy PROPERTIES PREFIX "")
     add_executable(pineforge_hpo_test_symbol_routing test_symbol_routing.cpp
-        "${PROJECT_SOURCE_DIR}/src/cli/runner_seccomp.cpp")
+        ${PINEFORGE_HPO_CLI_SOURCES})
     target_compile_definitions(pineforge_hpo_test_symbol_routing PRIVATE
         PINEFORGE_HPO_VERSION="${PINEFORGE_HPO_VERSION}")
     target_include_directories(pineforge_hpo_test_symbol_routing PRIVATE
@@ -852,7 +881,7 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t* bars, int bar_co
         "${CMAKE_CURRENT_BINARY_DIR}/symbol-routing")
 
     add_executable(pineforge_hpo_test_symbol_continuation test_symbol_continuation.cpp
-        "${PROJECT_SOURCE_DIR}/src/cli/runner_seccomp.cpp")
+        ${PINEFORGE_HPO_CLI_SOURCES})
     target_compile_definitions(pineforge_hpo_test_symbol_continuation PRIVATE
         PINEFORGE_HPO_VERSION="${PINEFORGE_HPO_VERSION}")
     target_include_directories(pineforge_hpo_test_symbol_continuation PRIVATE
@@ -1040,6 +1069,22 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t* bars, int bar_co
                 "${CMAKE_CURRENT_SOURCE_DIR}/test_native_cli.py"
                 $<TARGET_FILE:pineforge-hpo-native>
                 $<TARGET_FILE:pineforge_hpo_fake_strategy>)
+        add_test(NAME pineforge_hpo_walk_forward_cli
+            COMMAND "${Python3_EXECUTABLE}" -I
+                "${CMAKE_CURRENT_SOURCE_DIR}/test_walk_forward_cli.py"
+                $<TARGET_FILE:pineforge-hpo-native>
+                $<TARGET_FILE:pineforge_hpo_walk_forward_strategy>
+                "${PFH_TEST_RUN_ROOT}/walk-forward-runs" -v)
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT PINEFORGE_HPO_ENABLE_THREAD_SANITIZER)
+            set_tests_properties(pineforge_hpo_walk_forward_cli PROPERTIES
+                ENVIRONMENT "PFH_RUNS_HAVE_PROCESSES=1")
+        endif()
+        add_test(NAME pineforge_hpo_walk_forward_proof
+            COMMAND "${Python3_EXECUTABLE}" -I
+                "${CMAKE_CURRENT_SOURCE_DIR}/test_walk_forward_proof.py"
+                $<TARGET_FILE:pineforge-hpo-native>
+                $<TARGET_FILE:pineforge_hpo_walk_forward_strategy>
+                "${PFH_TEST_RUN_ROOT}/walk-forward-proof-runs" -v)
         foreach(tick_case legacy missing type short even exponent sign trailing_point unicode_digit
                           overflow tick threshold equal descending status order)
             set(tick_plugin pineforge_hpo_fake_strategy)

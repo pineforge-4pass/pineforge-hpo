@@ -1,0 +1,17 @@
+//@version=6
+strategy(
+    "PineForge HPO Average",
+    initial_capital=10000,
+    default_qty_type=strategy.percent_of_equity,
+    default_qty_value=50,
+    commission_type=strategy.commission.percent,
+    commission_value=0.1)
+
+length = input.int(4, "Length", minval=2, maxval=6)
+average = ta.sma(close, length)
+
+if close > average and strategy.position_size <= 0
+    strategy.entry("Long", strategy.long)
+
+if close < average and strategy.position_size > 0
+    strategy.close("Long")

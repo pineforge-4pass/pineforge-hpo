@@ -86,6 +86,28 @@ void check_plan_status(const PlanResult& plan, const PlanRequest& request) {
         "hpo_walkforward_plan_refused", {{"status", status}, {"option", option}}, message);
 }
 
+// How the engine reads the rows of a chart of days, weeks or months that is made from other bars.
+struct RowReading {
+    // A row of a day or longer counts at the opening of the session that its time stands for, since
+    // such a time can say no more than the date. So the row can count on the other side of T.
+    bool by_date = false;
+    // Shorter rows outside the market's hours are in no bar. They are counted among the input rows,
+    // but the window's data times are those of rows that are in one.
+    bool hours_alone = false;
+};
+
+RowReading reading_of(const PlanRequest& request) {
+    const auto by_calendar = [](const std::string& timeframe) {
+        const char unit = timeframe.empty() ? ' ' : timeframe.back();
+        return unit == 'D' || unit == 'W' || unit == 'M';
+    };
+    if (!request.feed_tolerant || !by_calendar(request.script_tf) ||
+        request.input_tf == request.script_tf)
+        return {};
+    const bool dates = by_calendar(request.input_tf);
+    return {dates, !dates};
+}
+
 struct TimestampGroup {
     unsigned first_bit;
     std::uint64_t count;
@@ -95,7 +117,8 @@ struct TimestampGroup {
     const char* last_name;
 };
 
-void validate_timestamps(const pf_selected_plan_result_v1& raw, const PlanRequest& request) {
+void validate_timestamps(const pf_selected_plan_result_v1& raw, const PlanRequest& request,
+                         const RowReading& reading) {
     // C descriptor bits follow these eight fields (selected_window_plan.h:70-77).
     // Pre-roll fields are SCRIPT OPEN LABELS; the other three pairs are INPUT ROW timestamps.
     // A window with rows but an unsealed tail still has window timestamps and zero script bars.
@@ -111,6 +134,10 @@ void validate_timestamps(const pf_selected_plan_result_v1& raw, const PlanReques
     for (const auto& group : groups) {
         const auto first_mask = std::uint32_t{1} << group.first_bit;
         const auto last_mask = first_mask << 1;
+        // All rows of the window can lie outside the hours.
+        if (reading.hours_alone && group.first_bit == 6 &&
+            (raw.present_mask & (first_mask | last_mask)) == 0)
+            continue;
         require(((raw.present_mask & first_mask) != 0) == (group.count != 0),
                 group.first_name, "present_mask disagrees with its count");
         require(((raw.present_mask & last_mask) != 0) == (group.count != 0),
@@ -122,14 +149,16 @@ void validate_timestamps(const pf_selected_plan_result_v1& raw, const PlanReques
             continue;
         }
         require(group.first <= group.last, group.first_name, "is after its last timestamp");
-        require(group.first >= request.fed_start_ms, group.first_name, "is below F");
+        // F can lie inside a chart bar, which shows its opening all the same.
+        require(group.first >= request.fed_start_ms || group.first_bit == 0, group.first_name,
+                "is below F");
         require(group.last < request.end_ms, group.last_name, "is at or after E");
     }
     if (raw.used_script_bars != 0)
         require(raw.preroll_last_bar_ms < request.start_ms,
                 "preroll_last_bar_ms", "is at or after T");
-    if (raw.window_input_bars != 0) {
-        require(raw.window_first_data_ms >= request.start_ms,
+    if ((raw.present_mask & 0xc0u) != 0) {
+        require(raw.window_first_data_ms >= request.start_ms || reading.by_date,
                 "window_first_data_ms", "is below T");
         require(raw.window_first_data_ms >= raw.fed_first_data_ms,
                 "window_first_data_ms", "is before fed_first_data_ms");
@@ -183,19 +212,21 @@ void validate_plan(const PlanResult& plan, const DatasetView& bounded,
     require(raw.fed_script_bars <= raw.fed_input_bars,
             "fed_script_bars", "exceeds retained input rows");
 
-    validate_timestamps(raw, request);
+    const RowReading reading = reading_of(request);
+    validate_timestamps(raw, request, reading);
     // These are input ROW endpoints, not the pre-roll group's potentially earlier open label.
     // plan_rows assigns them from these exact supplied indices. The window is the end of the
     // supplied rows and starts at or after T; the pre-roll starts at trim_index and ends before
     // T. If no row is skipped, these two rules put both ends exactly at the first row from T.
     const auto window_begin = lower_timestamp(bounded, request.start_ms);
-    require(raw.window_input_bars <= bounded.size() - window_begin,
+    require(raw.window_input_bars <= bounded.size() - window_begin || reading.by_date,
             "window_input_bars", "exceeds the number of rows at or after T");
     // Both sums are bounded: window <= fed <= supplied - trim, and pre-roll <= fed.
     const auto window_row = bounded.size() - static_cast<std::size_t>(raw.window_input_bars);
     const auto preroll_end = static_cast<std::size_t>(raw.trim_index + raw.preroll_input_bars);
     if (raw.preroll_input_bars != 0)
-        require(preroll_end <= window_begin, "preroll_input_bars", "includes rows at or after T");
+        require(preroll_end <= (reading.by_date ? window_row : window_begin),
+                "preroll_input_bars", "includes rows at or after T");
     else
         require(preroll_end == window_row, "trim_index", "differs from the first window row");
     if (!bounded.empty()) {
@@ -213,15 +244,18 @@ void validate_plan(const PlanResult& plan, const DatasetView& bounded,
         require(raw.fed_last_data_ms == bounded.data()[fed_end - 1].timestamp,
                 "fed_last_data_ms", "differs from the last fed row");
     }
-    if (raw.window_input_bars != 0) {
+    if (raw.window_input_bars != 0 && !reading.hours_alone) {
         require(raw.window_first_data_ms == bounded.data()[window_row].timestamp,
                 "window_first_data_ms", "differs from the first window row");
         require(raw.window_last_data_ms == bounded.data()[bounded.size() - 1].timestamp,
                 "window_last_data_ms", "differs from the last supplied row");
     }
-    require(raw.trim_start_ms ==
-                (raw.used_script_bars != 0 ? raw.preroll_first_bar_ms : request.start_ms),
-            "trim_start_ms", "differs from the first kept script open or T");
+    // For the first kept bar trim_start_ms is the opening of its period and preroll_first_bar_ms
+    // the time that the bar shows. The two differ for a bar of several days that is made from
+    // shorter rows: a month that begins on a Sunday shows its first trading day.
+    if (raw.used_script_bars == 0)
+        require(raw.trim_start_ms == request.start_ms,
+                "trim_start_ms", "differs from T, and no pre-roll bar is kept");
 }
 
 }  // namespace

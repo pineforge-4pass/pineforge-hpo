@@ -156,8 +156,14 @@ struct Options {
     // Whether runs may go into processes of their own. The command says so; a caller that looks
     // into its own process for what its runs have done keeps them there.
     bool processes = false;
+    // Open files that such a process closes first, such as the lock on a folder: it is free then as
+    // soon as this program has ended.
+    std::vector<int> only_here;
     bool seccomp = false;
     int progress_fd = -1;
+    // Members that open every row on the progress stream, each followed by a comma and a space;
+    // the trials file keeps the plain rows. Set by a command that runs several studies.
+    std::string progress_fields;
     double max_wall_seconds = 0.0;
     double wall_grace_seconds = 30.0;
     double trial_timeout_seconds = 0.0;
@@ -239,9 +245,17 @@ struct StudyCallbacks {
 struct StudyResult {
     std::optional<Candidate> best_candidate;
     std::optional<double> best_value;
+    // The rest of the best trial's row; without a best trial the ID is empty.
+    std::optional<std::uint64_t> best_trial_id;
+    double best_net_profit = 0.0;
+    int best_total_trades = 0;
+    std::map<std::string, double> best_metrics;
     std::uint64_t trials_completed = 0;
     // Those of them that ended because memory or disk space ran out.
     std::uint64_t trials_out_of_room = 0;
+    // cancelled, deadline, no_improvement or trial_failed; empty after the whole budget or space.
+    std::string stop_reason;
+    std::optional<std::uint64_t> failed_trial_id;
     std::exception_ptr progress_failure;
     int exit_code = 2;
 };

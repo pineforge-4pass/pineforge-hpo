@@ -835,7 +835,10 @@ void test_request_validation(const char* path) {
     fixture.reset("");
     const auto disagreement = expect_failure([&] { (void)run_request(cut); },
                                              "hpo_invariant", "", FailureOrigin::Hpo);
-    require(disagreement == "selected evaluation: native selected counts differ from the plan",
+    require(disagreement ==
+                "selected evaluation: native selected counts differ from the plan; build the "
+                "window planner and the strategy from the same engine release, and report this "
+                "if they are",
             "a plan that leaves out a row the engine read was not refused");
     require_cleanup(fixture);
 

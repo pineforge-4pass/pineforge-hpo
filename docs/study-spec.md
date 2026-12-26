@@ -1,6 +1,7 @@
 # StudySpec v1
 
-StudySpec is the JSON configuration consumed by `pineforge-hpo run`. The
+StudySpec is the JSON configuration consumed by `pineforge-hpo run` and, with a
+[`walk_forward`](#walk-forward-study) section, by `pineforge-hpo walk-forward`. The
 implemented executable subset is intentionally narrow: `single_strategy`, one
 strategy, one referenced OHLCV dataset, an expression objective, and grid,
 seeded-random, adaptive dlib global, or native TPE sampling.
@@ -108,6 +109,7 @@ pineforge-hpo run path/to/study.json \
 | `sampler` | `grid`, `random`, `dlib_global`, `tpe`, `candidates`, or `sobol`, plus its candidate policy. |
 | `execution` | Sequential or threaded native execution. |
 | `symbol_feeds` | Optional index path or inline index: fixed bars of other symbols, and the chart's own bars of higher timeframes. |
+| `walk_forward` | Optional: cuts the price file into trainings and tests, for `pineforge-hpo walk-forward`. See [Walk-forward](#walk-forward-study). |
 
 Unknown fields, duplicate JSON keys, and JSON `NaN`/`Infinity` constants are
 rejected.
@@ -425,7 +427,8 @@ may be `nan`.
 - `chart_timezone`: chart timezone; defaults to `UTC`. A name of the machine's time-zone database
   (`America/New_York`), an offset (`UTC+8`, `GMT-0530`; plus is east) or a POSIX TZ string;
 - `trade_start_ms`: optional Unix milliseconds. The script runs and warms up on earlier bars,
-  but its order commands have no effect there. Forwarded as `--trade-start-ms`;
+  but its order commands have no effect there. Forwarded as `--trade-start-ms`. Refused beside
+  `walk_forward`, where every window has its own start of trading;
 - `aux_security_feed` and `aux_security_input_tf`: optional, both or neither. A CSV path relative
   to the StudySpec with finer bars of the chart's own symbol, which only the script's
   `request.security` calls read, and their timeframe, which must divide the chart's evenly. The
@@ -489,8 +492,8 @@ The native runner refuses `--trials-file`, `--output` or `--scheduler-stats` pat
 binary chart or its sidecar with `hpo_cli_usage`. `--verify-bin` requires `--ohlcv-bin`.
 Optional `symbol_feeds` remain CSV and can accompany a binary chart.
 
-Multi-dataset train/validation/test roles and walk-forward folds are not
-executable yet. A post hoc analysis of finished per-window studies exists as a library function (`pineforge_hpo.walkforward`); v1 analyses finished studies; native in-loop walk-forward comes later.
+Several datasets with train, validation and test roles are not executable yet. One dataset can be
+cut into trainings and tests; see [Walk-forward](#walk-forward-study).
 
 ## Objective
 
@@ -977,7 +980,8 @@ from the start of the native run, so without the time that compiling the strateg
 passed on as `--max-wall-seconds`. At the limit no further trial starts, and `stop_reason` is
 `deadline`. Trials that are running then may finish. One that still runs 30 seconds later is
 recorded as `trial_timeout`, and the study ends with exit 3 and the result of its finished
-trials. Without the field, or with `null`, there is no limit.
+trials. Without the field, or with `null`, there is no limit. In a walk-forward the limit is for
+all windows together.
 
 `fail_fast: true` ends the study at its first failed trial. It is passed on as `--fail-fast`. A
 trial has failed when its status is `engine_error`, `objective_error`, `constraint_error`, or
@@ -1276,7 +1280,62 @@ artifact JSON without launching, so callers may append the controls and execute
 the native process directly. Optional `native`, `compiler`, and `eigen_include`
 keywords preserve CLI overrides; `syminfo` and `session_calendar` match the Python
 `run --syminfo` and `--session-calendar` options. An appended `--max-wall-seconds` replaces the
-one that comes from `timeout_seconds`.
+one that comes from `timeout_seconds`. For a study with a `walk_forward` section it needs
+`output_dir`, takes `window_plan`, and returns the argv of the native `walk-forward`.
+
+## Walk-forward {#walk-forward-study}
+
+```json
+{
+  "walk_forward": {
+    "mode": "rolling",
+    "train": {"months": 12},
+    "test": {"months": 3},
+    "gap": {"days": 1}
+  }
+}
+```
+
+With this section the price file is cut into windows. In every window the study searches for the
+best parameters over the training bars and runs them once over the test bars behind them, which
+the search has never seen. What counts in the end is the account over all the tests:
+
+```bash
+pineforge-hpo walk-forward path/to/study.json --output-dir path/to/results \
+  --engine-root external/pineforge-engine \
+  --native ./build/bin/pineforge-hpo-native
+```
+
+`pineforge-hpo run` refuses a study with this section and names this command.
+
+| Field | Default | Contract |
+| --- | --- | --- |
+| `mode` | `"rolling"` | `rolling`: the training keeps its length and moves along. `anchored`: it keeps its start and grows. `both`: the two side by side, over the same tests. |
+| `train` | required | Length of a training, with `anchored` of the first one. |
+| `test` | required | Length of the test behind it. |
+| `step` | as `test` | From one test's start to the next one's; not shorter than the test. |
+| `gap` | none | Left out between a training and its test. |
+| `start_ms`, `end_ms` | the whole file | The part of the price file that is used, from the first and up to the second, in Unix milliseconds. |
+| `warmup_bars` | every one since the first training began | Chart bars before a test that the strategy sees but can't trade on. |
+| `train_warmup_bars` | `0` | The same before a training. |
+
+A length is an object with exactly one of `months`, `weeks`, `days` and `bars`, and a whole number
+of them. Bars are rows of the price file; the others are steps of the calendar in the chart's
+timezone.
+
+The rest of the study file keeps its meaning. `sampler.trials` and `sampler.seed` hold for every
+window: each search is a plain study with the whole budget.
+
+The command takes the options of `run` except `--output`, `--trials-file`, `--warm-start`,
+`--result-chunk-bytes` and `--diagnostic-bytes`. It writes everything into the folder and prints
+the folder's `walk-forward.json`. After a break the same command goes on where it stopped.
+
+[Native walk-forward](native-walkforward.md) says how the windows are cut, what a training sees of
+supplied feeds, how the account passes from one test to the next, which charts can be cut, and what
+each file of the results holds. A small complete example lies in `examples/walk_forward`.
+
+`pineforge_hpo.walkforward` is something else: a library function that compares studies which are
+already finished, one per window. See [its page](walkforward.md).
 
 ## Coverage and result provenance
 
@@ -1703,5 +1762,4 @@ binary plus independently encoded new-trial chunks for subsequent continuation.
 - continuation or resume of a `candidates` list (its results can seed TPE history only);
 - conditional/hierarchical spaces;
 - multi-objective directions and Pareto output;
-- walk-forward folds; a post hoc analysis of finished per-window studies exists outside the runner (v1 analyses finished studies; native in-loop walk-forward comes later);
 - true shared-account execution.

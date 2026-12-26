@@ -317,7 +317,7 @@ python3 tests/g3_oracles/walkforward_oracle.py [--no-module] [--cases N] [--seed
 ```
 
 Checks `pineforge_hpo.walkforward`.
-v1 analyses finished studies; native in-loop walk-forward comes later.
+v1 analyses finished studies; `pineforge-hpo walk-forward` searches and tests window by window.
 
 * **Recomputes** each supplied window's eligible rows, exclusions and their key
   order, selected row and recorded parameters; every carry-over entry, including
