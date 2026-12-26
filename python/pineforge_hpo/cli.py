@@ -52,6 +52,7 @@ from .study_spec import (
     StudySpec,
     StudySpecError,
     TpeSamplerConfig,
+    ValidationIssue,
     WalkForwardSpec,
     load_study_spec,
 )
@@ -63,6 +64,8 @@ from .window_plan import (
     verify_window_plan,
 )
 from .error import HpoError, failure_document
+
+_UINT64_MAX = (1 << 64) - 1
 
 
 class CliError(HpoError, RuntimeError):
@@ -1379,6 +1382,13 @@ def _require_matching_command(study: StudySpec, output_dir: str | Path | None) -
         )
 
 
+def _validate_trial_limit(study: StudySpec) -> None:
+    if study.sampler.trials > _UINT64_MAX:
+        raise StudySpecError(
+            [ValidationIssue("$.sampler.trials", f"must not exceed {_UINT64_MAX}")]
+        )
+
+
 def prepare_run(
     study_path: str | Path,
     engine_root: str | Path | None = None,
@@ -1426,6 +1436,7 @@ def prepare_run(
         _require_wrapper_codegen_identity()
     if warm_start is not None and study_dir is None:
         preflight = load_study_spec(study_path, continuation=True)
+        _validate_trial_limit(preflight)
         if preflight.sampler.kind == "dlib_global":
             raise WarmStartError(
                 "warm-start incompatible: dlib_global is not supported"
@@ -1458,7 +1469,7 @@ def prepare_run(
                 raise WarmStartError(
                     "warm-start incompatible: finite budget does not fit remaining space"
                 )
-            if preflight.sampler.trials > (1 << 64) - 1 - history["next_id"]:
+            if preflight.sampler.trials > _UINT64_MAX - history["next_id"]:
                 raise WarmStartError(
                     "warm-start incompatible: new trial budget would overflow trial IDs"
                 )
@@ -1473,6 +1484,7 @@ def prepare_run(
         require_files=True,
         continuation=warm_start is not None or study_dir is not None,
     )
+    _validate_trial_limit(study)
     _require_matching_command(study, output_dir)
     symbol_options = _symbol_options(syminfo, session_calendar)
     planner = None if window_plan is None else Path(window_plan).expanduser().resolve()
@@ -2207,6 +2219,7 @@ def _native_run_error(
     *,
     chunk_bytes: int,
     diagnostic_bytes: int,
+    study_dir: str | None = None,
 ) -> CliError:
     detail = (
         completed.stderr.strip()
@@ -2215,6 +2228,8 @@ def _native_run_error(
             _KILLED_DETAIL if completed.returncode == _KILLED_EXIT else "no diagnostics"
         )
     )
+    if study_dir and completed.returncode == _KILLED_EXIT:
+        detail += " With --study-dir, the folder keeps the trials already committed."
     error = CliError(f"native runner failed with exit {completed.returncode}: {detail}")
     try:
         reader = _ResultJson(
@@ -2499,6 +2514,7 @@ def _run(
                 stdout,
                 chunk_bytes=chunk_bytes,
                 diagnostic_bytes=diagnostic_bytes,
+                study_dir=args.study_dir,
             )
         try:
             rendered = _run_spool(directory, inherited_fds)
@@ -2565,12 +2581,14 @@ def _run(
             # One of the warnings can say that the figures of the result are wrong.
             warnings = [line for line in said if line.startswith(own + "warning: ")]
             _say(warnings)
-            _copy_run_stdout(
-                rendered,
-                chunk_bytes=chunk_bytes,
-                publication_state=publication_state,
-            )
-            _say([line for line in said if line not in warnings])
+            try:
+                _copy_run_stdout(
+                    rendered,
+                    chunk_bytes=chunk_bytes,
+                    publication_state=publication_state,
+                )
+            finally:
+                _say([line for line in said if line not in warnings])
             return completed.returncode
         finally:
             rendered.close()
@@ -2677,10 +2695,13 @@ def _add_build_options(parser: argparse.ArgumentParser) -> None:
 def _uint64_argument(value: str) -> int:
     if not value.isascii() or not value.isdecimal():
         raise argparse.ArgumentTypeError("expected an unsigned 64-bit integer")
-    number = int(value)
-    if number > (1 << 64) - 1:
-        raise argparse.ArgumentTypeError("expected an unsigned 64-bit integer")
-    return number
+    digits = value.lstrip("0") or "0"
+    maximum = str(_UINT64_MAX)
+    if (len(digits), digits) > (len(maximum), maximum):
+        raise argparse.ArgumentTypeError(
+            f"expected an unsigned 64-bit integer no greater than {maximum}"
+        )
+    return int(digits)
 
 
 def _trials_out_argument(value: str) -> str:

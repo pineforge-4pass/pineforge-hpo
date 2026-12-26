@@ -20,6 +20,13 @@
   where the finished trials are. Before, it said that memory had run out.
 - When the engine rejects a trial's input as too small or too large, the trial names the input.
   Before, the message could say only that the value was below the minimum or above the maximum.
+- When the engine rejects a strategy override, the message names the setting and gives the
+  reason, for example `value below minimum for override 'initial_capital'`.
+- `pineforge-hpo run` and Python's `prepare_run()` report the largest trial budget,
+  `18446744073709551615`, when `sampler.trials` exceeds it. The same limit applies to
+  `--max-trials` when running a study in parts.
+- When `study export` has to write in place, an interruption can leave a partial export, but
+  rows from the previous export no longer appear after the new ones.
 - `--warm-start` compares the numbers of another symbol's facts by value. Before, a study that
   reads another symbol was refused when its result had been read as JSON and written again, because
   `1.0` became `1`.
@@ -97,6 +104,8 @@
   engine's sentence on it in `read_first` at the very top, ahead of every figure.
   `pineforge-hpo run` now brings the warnings to the screen ahead of the result in any case. Before,
   the result of a search that took less than a second came first.
+- `pineforge-hpo run` prints its closing messages even when a program reading the result closes
+  the pipe early. Before, a command such as `head` could hide the final warning count.
 - A price file with times in seconds, microseconds or nanoseconds is refused with the way out,
   including files with finer bars or those of another symbol. Before, the script got wrong dates.
   For C++ callers, `Dataset::load_csv()` takes the timeframe of the bars as well.
