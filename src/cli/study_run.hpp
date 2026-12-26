@@ -13,6 +13,7 @@
 #include "../core/sampler_checkpoint.hpp"
 #include "candidate_list.hpp"
 #include "continuation.hpp"
+#include "say.hpp"
 #include "sha256.hpp"
 #include "sobol_continuation.hpp"
 #include "strategy_builds.hpp"
@@ -26,6 +27,7 @@
 #include "symbol_feeds.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -43,6 +45,8 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -602,12 +606,60 @@ private:
 
 // ---- an older study ----
 
+inline std::int64_t report_count(const detail::Json& value, std::int64_t limit) {
+    if (value.kind != detail::Json::Kind::Number)
+        return kMissingCount;
+    const std::string_view text = value.value;
+    const auto marker = text.find_first_of("eE");
+    const auto mantissa = text.substr(0, marker);
+    const auto last_nonzero = mantissa.find_last_not_of("-0.");
+    if (last_nonzero == std::string_view::npos)
+        return 0;
+    if (mantissa.front() == '-')
+        return kMissingCount;
+
+    std::int64_t exponent = 0;
+    if (marker != std::string_view::npos) {
+        auto power = text.substr(marker + 1);
+        if (power.front() == '+')
+            power.remove_prefix(1);
+        const auto end = power.data() + power.size();
+        const auto [stop, error] = std::from_chars(power.data(), end, exponent);
+        if (error != std::errc{} || stop != end)
+            return kMissingCount;
+    }
+
+    const auto whole_digits = std::min(mantissa.find('.'), mantissa.size());
+    std::int64_t digits = 0;
+    std::int64_t count = 0;
+    for (const char character : mantissa.substr(0, last_nonzero + 1)) {
+        if (character == '.')
+            continue;
+        const auto digit = character - '0';
+        if (count > (limit - digit) / 10)
+            return kMissingCount;
+        count = count * 10 + digit;
+        ++digits;
+    }
+    const auto required_exponent = digits - static_cast<std::int64_t>(whole_digits);
+    if (exponent < required_exponent)
+        return kMissingCount;
+    while (exponent > required_exponent) {
+        if (count > limit / 10)
+            return kMissingCount;
+        count *= 10;
+        --exponent;
+    }
+    return count;
+}
+
 // A trial of an older study from its line. What the line doesn't say stays as `trial` has it, and
 // what the study has no column for is left out. The older study can have listed the same
 // constraints in another order: that of the line's own space, otherwise that of `listed`.
 template <class Trial>
 Trial older_trial(const TrialLayout& layout, const std::vector<std::string>& constraints,
-                  std::vector<std::string> listed, const detail::Json& line, Trial trial) {
+                  std::vector<std::string> listed, const detail::Json& line, Trial trial,
+                  bool& invalid_report) {
     using detail::Json;
     using Kind = Json::Kind;
     const auto find = [](const Json* owner, const char* name, Kind kind) -> const Json* {
@@ -627,17 +679,9 @@ Trial older_trial(const TrialLayout& layout, const std::vector<std::string>& con
         const auto* value = owner ? owner->find(name) : nullptr;
         if (!value || value->kind == Kind::Null)
             return kMissingCount;
-        std::int64_t number;
-        try {
-            number = detail::json_integer(*value);
-        } catch (const HpoError&) {
-            throw detail::WarmStartError("trial " + std::to_string(trial.trial_id) + ": " +
-                                         name + " must be a signed 64-bit integer or null");
-        }
-        if (number < 0 || number > limit)
-            throw detail::WarmStartError(
-                "trial " + std::to_string(trial.trial_id) + ": " + name +
-                " must be between 0 and " + std::to_string(limit));
+        const auto number = report_count(*value, limit);
+        if (number == kMissingCount)
+            invalid_report = true;
         return number;
     };
     const auto count32 = [&](const Json* owner, const char* name) {
@@ -659,17 +703,21 @@ Trial older_trial(const TrialLayout& layout, const std::vector<std::string>& con
     trial.objective = real(&line, "objective");
     trial.total_trades = count32(&line, "total_trades");
     trial.net_profit = real(&line, "net_profit").value_or(kNone);
-    const auto* backtest = find(&line, "backtest", Kind::Object);
+    const auto* backtest = line.find("backtest");
+    if (backtest && backtest->kind != Kind::Object) {
+        if (backtest->kind != Kind::Null)
+            invalid_report = true;
+        backtest = nullptr;
+    }
     trial.input_bars_processed = count(backtest, "input_bars_processed");
     trial.script_bars_processed = count(backtest, "script_bars_processed");
     trial.input_tf_seconds = count32(backtest, "input_tf_seconds");
     trial.script_tf_seconds = count32(backtest, "script_tf_seconds");
     trial.script_tf_ratio = count32(backtest, "script_tf_ratio");
     const auto* aggregation = backtest ? backtest->find("needs_aggregation") : nullptr;
-    trial.aggregation_known = aggregation && aggregation->kind != Kind::Null;
-    if (trial.aggregation_known && aggregation->kind != Kind::Bool)
-        throw detail::WarmStartError("trial " + std::to_string(trial.trial_id) +
-                                     ": needs_aggregation must be boolean or null");
+    trial.aggregation_known = aggregation && aggregation->kind == Kind::Bool;
+    if (aggregation && aggregation->kind != Kind::Null && !trial.aggregation_known)
+        invalid_report = true;
     trial.needs_aggregation = trial.aggregation_known && aggregation->value == "true";
     trial.magnifier_sample_ticks_total = count(backtest, "magnifier_sample_ticks_total");
 
@@ -751,16 +799,20 @@ void take_over(Session& session, const cli::PreparedStudy& prepared, Blank blank
     const auto& older = *prepared.options.warm_history;
     const auto& constraints = prepared.options.constraints;
     const auto& listed = older.constraints.empty() ? constraints : older.constraints;
+    bool invalid_report = false;
     for (std::uint64_t row = 0; row < older.size(); ++row) {
         const auto line = older.trials->record(row);
         const auto candidate = older.trials->observation(prepared.space, row).candidate;
         const auto trial = older_trial(session.study().layout, constraints, listed, line,
-                                       blank(candidate));
+                                       blank(candidate), invalid_report);
         session.take_over(trial, judge(trial));
         if (session.waiting_bytes() >= kMostWaitingBytes)
             session.flush();
     }
     session.flush();
+    if (invalid_report)
+        cli::say("Some report counts or flags in the older trials could not be read. "
+                 "The study marks those fields as unknown.");
 }
 
 // ---- the return blocks ----

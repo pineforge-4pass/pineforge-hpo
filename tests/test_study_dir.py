@@ -479,23 +479,98 @@ class StudyDirTests(unittest.TestCase):
             self.assertEqual(known, parent["backtest"])
         self.assertIs(rows[1]["backtest"]["needs_aggregation"], False)
 
-    def test_an_imported_count_must_fit_its_field(self) -> None:
-        grid = ("--sampler", "grid", "--int-dim", "Length", 10, 20, 1)
-        whole, _ = self.at_once(1, *grid)
-        row = whole["trials"][0]
+    def test_warm_start_after_report_counts_round_trip_through_json(self) -> None:
+        lengths = (12, 0, 20, 14, 16, 11)
+        choices = [arg for length in lengths
+                   for arg in ("--categorical-int-choice", "Length", length)]
+        options = ("--sampler", "grid", *choices, *PRUNER, "--batch-size", 4,
+                   "--strategy-override", "initial_capital", 100500)
+        self.part(4, *options)
+        exported = self.study("export")
+        continued = self.part(2, *options)
         older = self.root / "older.jsonl"
-        invalid = (("total_trades", 2**32 - 1), ("input_bars_processed", -1),
-                   ("script_tf_ratio", -2), ("needs_aggregation", 0))
-        for index, (name, value) in enumerate(invalid):
+        warm = (*options, "--max-trials", 2, "--warm-start", older)
+
+        def reports() -> list[dict]:
+            rows = [json.loads(line) for line in exported.splitlines()]
+            rows[1]["backtest"].update(needs_aggregation=False, magnifier_sample_ticks_total=0)
+            rows[3]["total_trades"] = None
+            rows[3]["backtest"].update(needs_aggregation=None, input_bars_processed=None)
+            return rows
+
+        self.assertEqual([row["total_trades"] for row in reports()], [12, 0, 20, None])
+        self.assertEqual(continued["best_trial_id"], 2)
+        self.assertEqual([row["status"] for row in continued["trials"]], ["ok", "pruned"])
+        for damaged in (False, True):
+            with self.subTest(damaged=damaged):
+                rows, wanted = reports(), reports()
+                if damaged:
+                    rows[2]["total_trades"] = 2**32 - 1
+                    wanted[2]["total_trades"] = None
+                    for index, section, name, value in (
+                        (0, "backtest", "script_tf_ratio", -2),
+                        (2, "backtest", "input_bars_processed", -1),
+                        (2, "backtest", "needs_aggregation", 0),
+                        (3, "backtest", "script_bars_processed", 1.5),
+                        (3, "backtest", "script_tf_seconds", "n/a"),
+                        (3, "pruning", "magnifier_sample_ticks_total", 2**63),
+                    ):
+                        rows[index][section][name] = value
+                        wanted[index][section][name] = None
+                    literals = (("input_bars_processed", "1.0000000000000001", None),
+                                ("script_bars_processed", "1e-400", None),
+                                ("magnifier_sample_ticks_total", "1e30", None))
+                else:
+                    for row in rows:
+                        if row["total_trades"] is not None:
+                            row["total_trades"] = float(row["total_trades"])
+                        for name, value in row["backtest"].items():
+                            if type(value) is int:
+                                row["backtest"][name] = float(value)
+                        pruning = row["pruning"]
+                        pruning["bars_processed_total"] = float(pruning["bars_processed_total"])
+                    literals = (("input_bars_processed", "9007199254740993.0", 2**53 + 1),
+                                ("script_bars_processed", "92233720368547758070e-1", 2**63 - 1),
+                                ("magnifier_sample_ticks_total", "7.2e+1", 72))
+                lines = [json.dumps(row, allow_nan=False) for row in rows]
+                for name, literal, expected in literals:
+                    field = f'"{name}": {rows[0]["backtest"][name]}'
+                    self.assertIn(field, lines[0])
+                    lines[0] = lines[0].replace(field, f'"{name}": {literal}', 1)
+                    wanted[0]["backtest"][name] = expected
+                older.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                plain = self.result(*warm, expected=0)
+                self.assertEqual(plain["trials"], continued["trials"])
+                for name in ("trial_id", "parameters", "status", "feasible", "objective",
+                             "constraint_values", "metrics", "net_profit"):
+                    self.assertEqual([row[name] for row in plain["warm_start_trials"]],
+                                     [row[name] for row in wanted])
+
+                self.folder = self.root / ("damaged" if damaged else "converted")
+                done = subprocess.run(self.argv(*warm, "--study-dir", self.folder),
+                                      capture_output=True, text=True, check=False)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                part = json.loads(done.stdout)
+                for name in ("best_trial_id", "best_value", "trials"):
+                    self.assertEqual(part[name], continued[name])
+                saved = [json.loads(line) for line in self.study("export", "--to", 3).splitlines()]
+                for actual, expected in zip(saved, wanted, strict=True):
+                    self.assertEqual(json.dumps(actual, sort_keys=True),
+                                     json.dumps(expected, sort_keys=True))
+                notices = [line for line in done.stderr.splitlines()
+                           if line.startswith("pineforge-hpo-native: ") and
+                           "engine and codegen" not in line]
+                self.assertEqual(len(notices), int(damaged), done.stderr)
+                if damaged:
+                    self.assertRegex(notices[0], r"unknown|not known|null|missing")
+
+        for name, value in (("trial_id", 0.0), ("objective", "n/a"), ("feasible", 1)):
             with self.subTest(field=name):
-                changed = dict(row, backtest=row["backtest"].copy())
-                owner = changed if name == "total_trades" else changed["backtest"]
-                owner[name] = value
-                older.write_text(json.dumps(changed) + "\n")
-                _, message = self.refused(
-                    "hpo_warm_start_rejected", "--study-dir", self.root / str(index), *grid,
-                    "--max-trials", 1, "--warm-start", older, exit_code=4)
-                self.assertIn(name, message)
+                row = reports()[0]
+                row[name] = value
+                older.write_text(json.dumps(row, allow_nan=False) + "\n", encoding="utf-8")
+                self.refused("hpo_warm_start_rejected", *warm, "--study-dir", self.root / name,
+                             exit_code=4)
 
     def test_what_an_older_study_can_hand_over(self) -> None:
         course = ("--batch-size", 8, "--workers", 3)
