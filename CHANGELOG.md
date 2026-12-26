@@ -13,6 +13,8 @@
 - On Linux the shortest runs take up to a fifth less time: a thread keeps up to 64 MiB of memory
   from one run to the next. It does so where every worker has at least 256 MiB.
 - When `pineforge-hpo` is killed on Linux, its native runner ends too. Before, it went on alone.
+- After a second Ctrl-C, `pineforge-hpo run` says that the second stop signal ended the search, and
+  where the finished trials are. Before, it said that memory had run out.
 - `--warm-start` compares the numbers of another symbol's facts by value. Before, a study that
   reads another symbol was refused when its result had been read as JSON and written again, because
   `1.0` became `1`.
