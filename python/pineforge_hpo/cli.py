@@ -1730,7 +1730,8 @@ def _native_process(
     After the first signal the runner starts nothing new and still prints its result. A
     second one kills it, for a trial that never returns. A signal that this program was
     told to ignore stays ignored. Outside of the main thread, where Python takes no
-    signal handlers, nothing is passed on.
+    signal handlers, nothing is passed on. On Linux the runner also ends when this
+    program is killed and can pass nothing on.
     """
     process: subprocess.Popen | None = None
     stop: tuple[int, float] | None = None  # the first signal, and when it came
@@ -1753,7 +1754,8 @@ def _native_process(
                 # None is a handler that Python doesn't know and couldn't put back.
                 if signal.getsignal(number) not in (signal.SIG_IGN, None):
                     previous[number] = signal.signal(number, pass_on)
-        with subprocess.Popen(command, **options) as process:
+        environment = {**os.environ, "PINEFORGE_HPO_PARENT": str(os.getpid())}
+        with subprocess.Popen(command, env=environment, **options) as process:
             if stop is not None:
                 # It came while the runner was being started.
                 process.send_signal(stop[0])

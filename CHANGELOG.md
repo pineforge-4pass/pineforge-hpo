@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- On Linux each run of a search has a process of its own and an equal part of the free memory. What
+  the lists, texts and objects of a script need beyond that goes to files. So a search whose runs
+  don't fit into memory side by side gives its result, and says once on standard error that memory
+  is short. Before, the system ended it, and there was no result.
+- A strategy library that ends its process there ends one trial and not the search: the row is an
+  `engine_error` that names the signal or the exit code.
+- A search whose first runs take less than about 20 ms each, and fit into memory four times over,
+  goes on with threads as before and is about as fast as before. It returns to processes when
+  memory gets short.
+- When `pineforge-hpo` is killed on Linux, its native runner ends too. Before, it went on alone.
 - A list of candidates may have any length. Before, it could have 50,000 lines and 32 MiB.
 - `--warm-start` takes a JSON parent of any length: a complete result, its `trials` array or a
   trials file. Before, one above 256 MiB was refused with exit 4. A search now keeps a few words a

@@ -407,16 +407,27 @@ the part of each run yourself, in bytes. A number below the engine's smallest li
 that limit. The study writes a line to standard error when that happens, or when the strategy
 library's engine is too old to have such a limit.
 
-The lists, texts and objects that a script keeps stay in memory. When those of all workers
-need more than there is, the system can end the whole study, because all workers run in one
-program. Use fewer workers then, and `--trials-file`, which keeps the finished trials.
+On Linux each run has a process of its own and may take an equal part of the free memory. What
+the lists, texts and objects of a script need beyond that goes to files in the same folder, if
+that lies on a disk. So a study whose runs don't fit into memory side by side takes longer and
+gives the same results; it writes a line to standard error then. And what ends a process ends one
+trial: its row is an `engine_error` that names the signal or the exit code, and the study goes on.
+
+A run that takes a few milliseconds or less is faster on a thread. When the first runs of a study
+are that short, and all of them would fit into memory four times over, it goes on with threads of
+one program, and returns to processes as soon as memory gets short. On threads the lists of a
+script stay in memory, and a strategy library that ends its process ends the study. That is so
+for every study on other systems, with `--seccomp`, in the jailed profile, and with a strategy
+library that keeps a thread of its own. Use fewer workers there when memory is short, and
+`--trials-file`, which keeps the finished trials.
 
 With more than one worker, a trial that ends because memory or disk space ran out runs once
-more while no other trial runs, with the parts of all workers. If a trial still ends this way,
-the best trial was found among fewer trials than you asked for, and the study says so: it
-publishes its result, but exits 3 and writes a line to standard error. The result then has
-`trials_out_of_room`, the number of such trials, and `out_of_room_trial_ids`, the first 100 of
-them. Free some memory or disk space, or use fewer workers, and run the study again.
+more while no other trial runs, with the parts of all workers. So does one whose process the
+system has killed, also with one worker. If a trial still ends this way, the best trial was found
+among fewer trials than you asked for, and the study says so: it publishes its result, but exits
+3 and writes a line to standard error. The result then has `trials_out_of_room`, the number of
+such trials, and `out_of_room_trial_ids`, the first 100 of them. Free some memory or disk space,
+or use fewer workers, and run the study again.
 
 `--no-improvement-trials N` stops after N ordered terminal trials without a strictly
 better feasible, finite objective. Both the native `run` command and the Python

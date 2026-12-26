@@ -23,6 +23,7 @@ import select
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 
@@ -345,13 +346,14 @@ class RollingScheduleTests(unittest.TestCase):
         except OSError as error:
             self.fail(f"{what}: {error}")
 
-    def gated_pair(self, lengths: list[int]) -> dict:
+    def gated_pair(self, lengths: list[int], hold: float) -> dict:
         """One rolling run with two workers in which the first two listed candidates each wait in
-        a gate of the test plugin (lengths[0] in the first gate, lengths[1] in the second), then
-        trial 1 and, with the next write, trial 0 are released. SequenceDelayMs "1,0" makes a trial
-        with an even length sleep 1 ms after its release and one with an odd length not sleep, so
-        lengths[0] must be even and lengths[1] odd: trial 1 then ends about 1 ms before trial 0,
-        whichever of the two the scheduler wakes first. Returns the result."""
+        a gate of the test plugin (lengths[0] in the first gate, lengths[1] in the second), then,
+        `hold` seconds after both stand there, trial 1 and, with the next write, trial 0 are
+        released. SequenceDelayMs "1,0" makes a trial with an even length sleep 1 ms after its
+        release and one with an odd length not sleep, so lengths[0] must be even and lengths[1]
+        odd: trial 1 then ends about 1 ms before trial 0, whichever of the two the scheduler wakes
+        first. Returns the result."""
         self.assertEqual((lengths[0] % 2, lengths[1] % 2), (0, 1), "the delay plan needs this")
         older_entered, older_entered_write = os.pipe()
         older_release_read, older_release = os.pipe()
@@ -379,6 +381,7 @@ class RollingScheduleTests(unittest.TestCase):
         try:
             self.read_token(older_entered, b"G", "trial 0 never entered its gate")
             self.read_token(younger_entered, b"G", "trial 1 never entered its gate")
+            time.sleep(hold)
             self.write_token(younger_release, "cannot release trial 1")
             self.write_token(older_release, "cannot release trial 0")
             stdout, stderr = child.communicate()
@@ -413,8 +416,9 @@ class RollingScheduleTests(unittest.TestCase):
 
         The test passes at the first of up to 30 runs in which one pass fed both trials and fed
         trial 1 first, and fails if no run does. It does not ask for this in every run. Whether
-        the coordinator looks between the two ends depends on where its 2 ms rhythm falls, which
-        the test cannot control, and a task takes its finish number after the plugin returns, so
+        the coordinator looks between the two ends depends on where they fall in its 2 ms rhythm,
+        which begins with the runs, so each run of the test holds the two a little longer than the
+        one before, up to 2 ms. And a task takes its finish number after the plugin returns, so
         a stall of trial 1 longer than the 1 ms would let trial 0 take its number first, and
         then feeding trial 0 first is right. With the sort, a good share of the runs show the
         finish order, so the test fails only if all 30 runs miss it. Without the sort no run can
@@ -423,8 +427,8 @@ class RollingScheduleTests(unittest.TestCase):
         lengths = [22, 11, 3, 5, 7, 9, 13, 15]
         seen: list[str] = []
         together = 0
-        for _ in range(FINISH_ORDER_RUNS):
-            result = self.gated_pair(lengths)
+        for run in range(FINISH_ORDER_RUNS):
+            result = self.gated_pair(lengths, hold=0.002 * run / FINISH_ORDER_RUNS)
             self.assert_log(result, 2)
             self.assertEqual([trial["parameters"]["Length"] for trial in result["trials"]],
                              lengths)

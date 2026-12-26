@@ -4,6 +4,7 @@
 #define PFH_FAKE_BACKTEST fixture_run_backtest_full
 #include "test_engine_adapter.cpp"
 #undef PFH_FAKE_BACKTEST
+#include "own_thread.hpp"
 
 #include <chrono>
 #include <condition_variable>
@@ -182,6 +183,9 @@ void probe(const char* phase) {
 struct Initializer {
     Initializer() { probe("constructor"); }
 } initializer;
+// This library counts the runs of both workers in its own memory, so they have to share one
+// process.
+OwnThread own_thread;
 
 }  // namespace
 

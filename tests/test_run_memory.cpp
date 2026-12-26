@@ -1,14 +1,26 @@
 // What a study can share: the machine's free memory and the limits of control groups, read from
-// made-up copies of the system's files, and the part of one run.
+// made-up copies of the system's files, and the part of one run. And the limit on the memory of
+// the program while its runs are on threads.
+#include "program_limit.hpp"
 #include "run_memory.hpp"
 
+#include <chrono>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <vector>
+
+#ifdef __linux__
+#include <sys/resource.h>
+#endif
 
 namespace {
 
@@ -139,6 +151,60 @@ void test_store_share() {
     require(!store_share(4 * free, 8, plan), "lists without an end beside much room");
 }
 
+#if defined(__linux__) && !defined(PFH_SANITIZER)
+// Behind a user's `ulimit -d` a run on a thread takes all that it gets, as C code does that is
+// refused without a word. Its result doesn't count then, and the program's own work beside it
+// still finds memory, time and again.
+void test_own_work_beside_a_full_run() {
+    using pineforge::hpo::cli::ProgramLimit;
+    using pineforge::hpo::cli::RunOnThisThread;
+    struct rlimit before {};
+    require(::getrlimit(RLIMIT_DATA, &before) == 0, "the limit of this process");
+    auto own = before;
+    own.rlim_cur =
+        pineforge::hpo::detail::listed_number("/proc/self/status", "VmData:") * 1024 + 256 * kMiB;
+    require(::setrlimit(RLIMIT_DATA, &own) == 0, "a limit as by ulimit -d");
+    void* taken = nullptr;  // pieces of memory, in each the address of the one before
+    std::string failed;
+    {
+        ProgramLimit limit;
+        limit.set(std::uint64_t{1} << 40U);
+        if (limit.refused())
+            failed = "a run beside an empty memory doesn't count";
+        for (int time = 1; time <= 4 && failed.empty(); ++time) {
+            {
+                const RunOnThisThread working;
+                // Down to small pieces, so that nothing is left that the own work could do with.
+                for (std::size_t size = kMiB; size >= 4096; size /= 2) {
+                    while (void* const piece = std::malloc(size)) {
+                        std::memcpy(piece, &taken, sizeof taken);
+                        taken = piece;
+                    }
+                }
+            }
+            // The look above serves for a millisecond.
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            if (!limit.refused())
+                failed = "a run that was refused memory counts";
+            try {
+                const std::vector<char> own_work(kMiB / 2, 'x');
+                const volatile char* const seen = own_work.data();  // so that it is really made
+                if (seen[0] != 'x')
+                    failed = "the program's own work reads something else than it wrote";
+            } catch (const std::bad_alloc&) {
+                failed = "no memory for the program's own work, time " + std::to_string(time);
+            }
+        }
+        while (void* const piece = taken) {
+            std::memcpy(&taken, piece, sizeof taken);
+            std::free(piece);
+        }
+    }
+    require(::setrlimit(RLIMIT_DATA, &before) == 0, "the limit as it was");
+    require(failed.empty(), failed);
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -151,6 +217,9 @@ int main(int argc, char** argv) {
         test_own_limit(directory / "own");
         test_unknown_system(directory / "unknown");
         test_store_share();
+#if defined(__linux__) && !defined(PFH_SANITIZER)
+        test_own_work_beside_a_full_run();
+#endif
     } catch (const std::exception& error) {
         std::cerr << "test_run_memory: " << error.what() << '\n';
         return 1;

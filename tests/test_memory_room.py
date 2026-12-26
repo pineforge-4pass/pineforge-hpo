@@ -4,6 +4,10 @@ A trial that ends because memory or disk space ran out runs once more alone. If 
 same way again, the result counts and names it and the study exits 3. Runs share the free
 memory when they could need more, and read other symbols' bars where they are. OLDER_STRATEGY
 is a library whose engine can't limit the memory of a run.
+
+A trial that lacks memory on a thread first runs again in a process of its own. Whether a run
+has a thread or a process depends on how long the runs before it took, so two cases below allow
+one run more, and the note that memory is short.
 """
 
 from __future__ import annotations
@@ -11,11 +15,18 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import resource
 import subprocess
 import sys
 import tempfile
 
+SHORT = re.compile(
+    r"pineforge-hpo-native: memory is short\. Trials run at most \d+ at a time, each with "
+    r"\d+ MiB\. What one needs beyond that goes to files(?:, or it runs again alone)?\. The "
+    r"results stay the same, but the study takes longer; with more memory(?: or fewer workers)? "
+    r"it is faster\n"
+)
 SMALLEST_LIMIT = 437_664
 # The strategy of tests/test_engine_adapter.cpp refuses a run without these settings.
 OLDER_STRATEGY_OPTIONS = (
@@ -98,7 +109,7 @@ def beside(studies):
             require(
                 all(trial["status"] == "ok" for trial in result["trials"])
                 and "trials_out_of_room" not in result
-                and errors == "",
+                and SHORT.sub("", errors, count=1) == "",
                 f"a study that had room in the end says otherwise: {errors}",
             )
             rows = [json.loads(line) for line in trials_file.read_text().splitlines()]
@@ -127,7 +138,8 @@ def refused(studies):
     # Each of the eight runs keeps 64 MiB. The program and its threads take less than 100 MiB.
     result, errors = studies.run("refused", workers=8, private_memory=320 << 20)
     require(
-        [trial["status"] for trial in result["trials"]] == ["ok"] * 8 and errors == "",
+        [trial["status"] for trial in result["trials"]] == ["ok"] * 8
+        and SHORT.fullmatch(errors),
         f"{[trial['status'] for trial in result['trials']]}, {errors}",
     )
 
@@ -148,15 +160,24 @@ def never(studies):
             f"the result does not name the trials: {result}",
         )
         require(
-            errors == "pineforge-hpo-native: 3 of 8 trials ended because memory or disk space "
+            SHORT.sub("", errors, count=1)
+            == "pineforge-hpo-native: 3 of 8 trials ended because memory or disk space "
             "ran out; they are not ranked\n",
             f"standard error: {errors!r}",
         )
         # Twice each, but for a limit that every run has for itself and a failure of the script.
-        require(result["best_value"] == 2211.0, f"runs of the four: {result['best_value']}")
-    # One worker had all the room at once, so a second run would find nothing new.
+        # The one that lacks memory has a third run if its first one was on a thread.
+        require(
+            result["best_value"] in (2211.0, 2311.0),
+            f"runs of the four: {result['best_value']}",
+        )
+    # One worker had all the room at once, so a second run would find nothing new. A process
+    # does, for the lists that the engine puts into files there.
     result, _ = studies.run("never", workers=1, exit_code=3)
-    require(result["best_value"] == 1111.0, f"runs of the four: {result['best_value']}")
+    require(
+        result["best_value"] in (1111.0, 1211.0),
+        f"runs of the four: {result['best_value']}",
+    )
     # A failed trial that ends the study is the second run's.
     result, _ = studies.run("never", "--fail-fast", exit_code=3)
     require(

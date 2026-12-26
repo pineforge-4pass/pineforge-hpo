@@ -481,9 +481,15 @@ if(UNIX AND TARGET PineForgeHPO::engine_adapter)
 #define PFH_FAKE_BACKTEST fixture_run_backtest_full
 #include "test_engine_adapter.cpp"
 #undef PFH_FAKE_BACKTEST
+#include "own_thread.hpp"
 #include <csignal>
+#include <memory>
 
 namespace {
+// The bytes below come from the runner's own threads and from its signal handler, so the runs
+// have to be there. A test that asks for them names this variable.
+const auto own_thread =
+    std::getenv("PFH_RUNS_ON_THREADS") ? std::make_unique<OwnThread>() : nullptr;
 struct WorkerExitTrace {
     int descriptor = -1;
     ~WorkerExitTrace() {
@@ -553,6 +559,7 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t* bars, int bar_co
         "${CMAKE_CURRENT_SOURCE_DIR}"
         "${PINEFORGE_ENGINE_SOURCE_INCLUDE}"
         "${PINEFORGE_ENGINE_BUILD_INCLUDE}")
+    target_link_libraries(pineforge_hpo_no_improvement_strategy PRIVATE Threads::Threads)
     target_compile_options(pineforge_hpo_no_improvement_strategy PRIVATE
         -Wall -Wextra -Wpedantic)
     set_target_properties(pineforge_hpo_no_improvement_strategy PROPERTIES
@@ -805,6 +812,10 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t* bars, int bar_co
     target_include_directories(pineforge_hpo_test_run_memory PRIVATE "${PROJECT_SOURCE_DIR}/src/cli")
     target_link_libraries(pineforge_hpo_test_run_memory PRIVATE PineForgeHPO::engine_adapter)
     target_compile_options(pineforge_hpo_test_run_memory PRIVATE -Wall -Wextra -Wpedantic)
+    if(PINEFORGE_HPO_ENABLE_SANITIZERS OR PINEFORGE_HPO_ENABLE_THREAD_SANITIZER)
+        # Where memory is refused, a sanitizer ends the program. One case needs a refusal.
+        target_compile_definitions(pineforge_hpo_test_run_memory PRIVATE PFH_SANITIZER=1)
+    endif()
     add_test(NAME pineforge_hpo_run_memory COMMAND pineforge_hpo_test_run_memory
         "${CMAKE_CURRENT_BINARY_DIR}/run-memory")
 
@@ -1010,6 +1021,20 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t* bars, int bar_co
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_memory_room.py"
                 $<TARGET_FILE:pineforge-hpo-native> $<TARGET_FILE:pineforge_hpo_memory_strategy>
                 $<TARGET_FILE:pineforge_hpo_fake_strategy> ${memory_room_cases})
+        # Elsewhere, and beside the thread sanitizer's own thread, every run is on a thread.
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT PINEFORGE_HPO_ENABLE_THREAD_SANITIZER)
+            set(worker_process_cases)
+            if(PINEFORGE_HPO_ENABLE_SANITIZERS)
+                # A sanitizer catches the signals of "ends" and needs more memory than "later" and
+                # "quiet" have.
+                set(worker_process_cases places gone struck counted limited between killed)
+            endif()
+            add_test(NAME pineforge_hpo_worker_processes
+                COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/test_worker_processes.py"
+                    $<TARGET_FILE:pineforge-hpo-native>
+                    $<TARGET_FILE:pineforge_hpo_memory_strategy> ${worker_process_cases})
+        endif()
         add_test(NAME pineforge_hpo_native_cli
             COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/test_native_cli.py"

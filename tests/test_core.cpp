@@ -1,7 +1,9 @@
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -12,6 +14,26 @@
 #include "pineforge/hpo/sampler.hpp"
 #include "pineforge/hpo/search_space.hpp"
 #include "pineforge/hpo/types.hpp"
+
+namespace {
+
+// While it is set, the system has no memory left.
+bool no_memory = false;
+
+}  // namespace
+
+// std::stable_sort asks in this way.
+void* operator new(std::size_t bytes, const std::nothrow_t&) noexcept {
+    return no_memory ? nullptr : std::malloc(bytes);
+}
+void* operator new(std::size_t bytes) {
+    void* const found = operator new(bytes, std::nothrow);
+    if (!found)
+        throw std::bad_alloc();
+    return found;
+}
+void operator delete(void* memory) noexcept { std::free(memory); }
+void operator delete(void* memory, std::size_t) noexcept { std::free(memory); }
 
 namespace {
 
@@ -60,6 +82,11 @@ void test_types_and_search_space() {
     CHECK(serialize_parameter_value(ParameterValue(std::string("ema"))) == "ema");
     check_throws<std::invalid_argument>(
         [] { serialize_parameter_value(ParameterValue(std::numeric_limits<double>::infinity())); });
+    // Without room for all of its digits a number has no text. A part of it would be another one.
+    const ParameterValue long_number(-std::numeric_limits<double>::max());
+    no_memory = true;
+    check_throws<std::exception>([&] { serialize_parameter_value(long_number); });
+    no_memory = false;
 
     check_throws<std::invalid_argument>([] { IntegerDimension("bad", 3, 1); });
     check_throws<std::invalid_argument>([] { IntegerDimension("bad", 1, 3, 0); });

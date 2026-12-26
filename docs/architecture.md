@@ -370,7 +370,8 @@ report_free(...)
 strategy_free(...)
 ```
 
-The plugin and dataset may be shared by worker threads, but strategy handles and
+The plugin and dataset may be shared by worker threads, and by the processes that the
+native runner splits off for its runs on Linux, but strategy handles and
 reports are never shared. Cleanup order is structural: report-owned buffers are
 freed before the handle.
 
