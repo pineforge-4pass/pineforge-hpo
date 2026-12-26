@@ -1631,6 +1631,17 @@ public:
         ++added;
         ++completed;
         ++counts[record.status];
+        if (completed_trial(record)) {
+            traded_ = traded_ || record.total_trades != 0;
+        } else if (failed_trial(record) && !best_trial_id && !many_errors_) {
+            const auto& reason = !record.error.empty() ? record.error
+                : record.failure.code ? *record.failure.code : record.status;
+            ++errors_[pfh::detail::capped_error(reason)];
+            if (errors_.size() > max_error_reasons) {
+                errors_.clear();
+                many_errors_ = true;
+            }
+        }
         if (record.out_of_room) {
             ++out_of_room;
             if (out_of_room_ids.size() < max_out_of_room_ids)
@@ -1719,6 +1730,34 @@ public:
 
     pfh::detail::TrialSpool* spool() { return spool_ ? &*spool_ : nullptr; }
 
+    void tell_outcome(std::optional<std::uint64_t> cardinality) const {
+        if (!completed || options_.warm_history || completed != added)
+            return;
+        if (of_study_ && (!cardinality || unique() != cardinality))
+            return;
+        if (!best_trial_id) {
+            const auto& reasons = many_errors_ ? counts : errors_;
+            const auto common = std::max_element(
+                reasons.begin(), reasons.end(),
+                [](const auto& left, const auto& right) { return left.second < right.second; });
+            const auto missed = counts.find("constraint_violation");
+            if (missed != counts.end() &&
+                (common == reasons.end() || missed->second >= common->second)) {
+                say("no feasible trial: " + std::to_string(missed->second) + " of " +
+                    std::to_string(completed) + " trials did not meet the constraints");
+            } else if (common != reasons.end()) {
+                say("no feasible trial: " + std::to_string(common->second) + " of " +
+                    std::to_string(completed) + " trials reported: " + json_escape(common->first));
+            }
+        }
+        if (!traded_ && (counts.count("ok") || counts.count("constraint_violation")))
+            say("no scored trial made a trade");
+        if (options_.sampler == "grid" && options_.max_trials == completed &&
+            cardinality && completed < *cardinality)
+            say("the trial limit covered only " + std::to_string(completed) + " of " +
+                std::to_string(*cardinality) + " points on the grid");
+    }
+
     std::uint64_t added = 0;  // the trials of this run
     std::uint64_t completed = 0;
     std::map<std::string, std::uint64_t> counts;
@@ -1763,6 +1802,10 @@ private:
     bool finite_;
     pfh::detail::OrdinalSet ordinals_;
     std::vector<TrialRecord> best_;
+    static constexpr std::size_t max_error_reasons = 64;
+    bool traded_ = false;
+    bool many_errors_ = false;
+    std::map<std::string, std::uint64_t> errors_;
     std::optional<pfh::detail::TrialSpool> spool_;
     std::optional<pfh::detail::CandidateCoverage> coverage_;
     std::optional<pfh::detail::SobolPartAccumulator> sobol_part_;
@@ -3831,7 +3874,7 @@ StudyResult run_study_contexts(
     const PreparedStudy& prepared, std::optional<pfh::DatasetView> single_view,
     std::shared_ptr<const ContextSelector> selector,
     const StudyCallbacks& callbacks, StudyClock::time_point started,
-    const std::optional<StudyOutputs>& outputs) {
+    const std::optional<StudyOutputs>& outputs, bool tell_outcome = false) {
     auto options = prepared.options;
     options.context_selector = std::move(selector);
     if (outputs) {
@@ -4298,6 +4341,9 @@ StudyResult run_study_contexts(
         callbacks.publish(json, statistics);
     if (auto* spool = archive.spool())
         spool->close();
+    if (tell_outcome && stop_reason.empty() && !progress_failure && !archive.out_of_room &&
+        !callbacks.cancelled())
+        archive.tell_outcome(finite_cardinality);
     return result;
 }
 
@@ -4721,6 +4767,9 @@ StudyResult run_in_folder(PreparedStudy& prepared, pfh::study::StudyWriter& fold
                            : stop.failed_trial_id || lacked_room  ? 3
                            : archive.best_trial_id                ? 0
                                                                   : 2;
+        if (!before && !trials_before && stop_reason.empty() && !failure && !lacked_room &&
+            !callbacks.cancelled())
+            archive.tell_outcome(prepared.finite_cardinality);
         return result;
     } catch (const std::exception& error) {
         // The folder holds the study of the last commit. The workers still use what stands above.
@@ -4783,7 +4832,8 @@ int run(Options options) {
     };
     const auto result = folder
         ? run_in_folder(prepared, *folder, callbacks, started)
-        : run_study(prepared, pfh::DatasetView(prepared.dataset), callbacks, started);
+        : run_study_contexts(prepared, pfh::DatasetView(prepared.dataset), nullptr, callbacks,
+                             started, std::nullopt, true);
     if (result.progress_failure)
         print_process_failure(result.progress_failure);
     if (result.trials_out_of_room)

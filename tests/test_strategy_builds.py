@@ -90,7 +90,10 @@ class StrategyBuildsTests(unittest.TestCase):
         """A study of engine 2.0.2 and codegen 2.0.2, as a file."""
         library = self.build("old", key=OLD, codegen="2.0.2")
         result, said = self.run_study(library, *(options or RANDOM), engine="2.0.2", key=OLD)
-        self.assertEqual(said, [])
+        if options[:2] == ("--sampler", "grid"):
+            self.assertEqual(said, ["the trial limit covered only 4 of 400 points on the grid"])
+        else:
+            self.assertEqual(said, [])
         return result, self.saved(name, result)
 
     def newer(self) -> dict:

@@ -568,6 +568,35 @@ class CandidateListCliTests(unittest.TestCase):
 
     # ---- row outcomes: constraints and engine errors are ordinary rows ----------------------
 
+    def test_checked_input_bounds_reject_only_the_offending_trials(self) -> None:
+        checked = PLUGIN.with_name(f"fake_strategy_checked{PLUGIN.suffix}")
+        vectors = [{"Length": length} for length in (1, 0, 2, 101, 100)]
+        scores_by_length = "999,11,22,33,44,55"
+        completed = self.run_cli(
+            self.write_list(vectors), "--workers", 1, "--fixed-input", "BoundedInputs", "1",
+            "--fixed-input", "SequenceScore", scores_by_length,
+            space=("--int-dim", "Length", "0", "101", "1"), strategy=checked,
+        )
+        result = json.loads(completed.stdout)
+        self.assert_block(result, vectors, evaluated=5, scored=3, ranges=[])
+        rows = result["trials"]
+        self.assertEqual([row["parameters"] for row in rows], vectors)
+        self.assertEqual([row["status"] for row in rows],
+                         ["ok", "trial_error", "ok", "trial_error", "ok"])
+        self.assertEqual([row["objective"] for row in rows], [11, None, 22, None, 44])
+        self.assertEqual(result["best_trial_id"], 4)
+        for position, reason in ((1, "value below minimum"), (3, "value above maximum")):
+            row = rows[position]
+            with self.subTest(length=row["parameters"]["Length"]):
+                self.assertFalse(row["feasible"])
+                self.assertIsNone(row["net_profit"])
+                self.assertEqual(row["failure_origin"], "engine")
+                self.assertEqual(row["failure_code"], "setting_rejected")
+                self.assertEqual(row["failure_args"], {"entrypoint": "strategy_set_input"})
+                self.assertIn(reason, row["error"])
+                self.assertRegex(row["error"], r"\bLength\b")
+                self.assertNotIn(scores_by_length, row["error"])
+
     def test_constraint_and_engine_errors_are_ordinary_terminal_rows(self) -> None:
         lengths = [3, 12, 14, 5, 20, 22, 9, 30, 11, 13]
         vectors = [vector(length) for length in lengths]

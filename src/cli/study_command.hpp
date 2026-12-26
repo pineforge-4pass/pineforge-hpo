@@ -6,25 +6,36 @@
 #include <pineforge/hpo/error.hpp>
 
 #include "continuation.hpp"
+#include "engine_warnings.hpp"
+#include "say.hpp"
 #include "study_folder.hpp"
 #include "study_plan.hpp"
 #include "study_rows.hpp"
 #include "study_trials.hpp"
+#include "work_file.hpp"
 
+#include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <exception>
 #include <filesystem>
-#include <fstream>
 #include <functional>
 #include <iostream>
 #include <limits>
-#include <optional>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
+
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace pineforge::hpo::study {
 
@@ -229,22 +240,272 @@ void each_row(const std::filesystem::path& folder, std::uint64_t from, std::uint
     });
 }
 
+inline std::filesystem::path export_target(const CommandLine& options) {
+    auto path = options.output;
+    struct stat destination {};
+    const bool exists = ::stat(path.c_str(), &destination) == 0;
+    for (unsigned links = 0; links <= 40; ++links) {
+        if (is_own_file(options.folder, path))
+            command_usage("--output must not name a file of the study itself: " +
+                          options.output.string());
+        if (exists && !S_ISREG(destination.st_mode))
+            return path;
+        struct stat entry {};
+        if (::lstat(path.c_str(), &entry) != 0) {
+            if (errno == ENOENT && !exists)
+                return path;
+            break;
+        }
+        if (!S_ISLNK(entry.st_mode)) {
+            if (exists && destination.st_dev == entry.st_dev && destination.st_ino == entry.st_ino)
+                return path;
+            break;
+        }
+        std::error_code error;
+        const auto target = std::filesystem::read_symlink(path, error);
+        if (error)
+            break;
+        path = path.parent_path() / target;
+    }
+    throw TypedHpoError<>("hpo_output_io_failed", {},
+                          "cannot resolve the output of study export: " + options.output.string());
+}
+
+class ExportFile final {
+public:
+    explicit ExportFile(const CommandLine& options)
+        : options_(options), path_(export_target(options)), name_(path_.filename()),
+          directory_(open_directory(path_.parent_path())) {
+        if (directory_.get() < 0 || name_.empty())
+            fail("cannot open the output directory for");
+        struct sigaction ignore {};
+        ignore.sa_handler = SIG_IGN;
+        if (sigemptyset(&ignore.sa_mask) != 0 || ::sigaction(SIGXFSZ, &ignore, &previous_) != 0)
+            fail("cannot handle the file size limit for");
+    }
+
+    ExportFile(const ExportFile&) = delete;
+    ExportFile& operator=(const ExportFile&) = delete;
+
+    ~ExportFile() {
+        discard();
+        ::sigaction(SIGXFSZ, &previous_, nullptr);
+    }
+
+    template <class Rows>
+    void publish(Rows rows) {
+        const auto write_rows = [&] {
+            rows([&](const std::string& row) { write(row); });
+            finish();
+        };
+        try {
+            if (open_stream_or_temporary()) {
+                write_rows();
+                return;
+            }
+        } catch (const NoRoom&) {
+            discard();
+        }
+        struct rlimit limit {};
+        if (::getrlimit(RLIMIT_FSIZE, &limit) != 0)
+            fail("cannot check the file size limit for");
+        auto remaining = limit.rlim_cur;
+        rows([&](const std::string& row) {
+            if (row.size() >= remaining)
+                fail("the file size limit is too small for");
+            remaining -= row.size() + 1;
+        });
+        open_in_place();
+        write_rows();
+    }
+
+private:
+    struct NoRoom {};
+
+    static int open_directory(const std::filesystem::path& parent) {
+#if defined(O_PATH)
+        constexpr int access = O_PATH;
+#elif defined(O_SEARCH)
+        constexpr int access = O_SEARCH;
+#else
+        constexpr int access = O_RDONLY;
+#endif
+        return ::open(parent.empty() ? "." : parent.c_str(), access | O_DIRECTORY | O_CLOEXEC);
+    }
+
+    void discard() noexcept {
+        if (stream_)
+            std::fclose(std::exchange(stream_, nullptr));
+        if (owns_temporary())
+            ::unlinkat(directory_.get(), temporary_.c_str(), 0);
+        temporary_.clear();
+    }
+
+    static bool no_room(int error) {
+        return error == ENOSPC || error == EDQUOT;
+    }
+
+    bool open_stream_or_temporary() {
+        const int directory = directory_.get();
+        replacing_ = ::fstatat(directory, name_.c_str(), &before_, AT_SYMLINK_NOFOLLOW) == 0;
+        if (!replacing_ && errno != ENOENT)
+            fail("cannot inspect");
+        if (replacing_ && !S_ISREG(before_.st_mode)) {
+            if (S_ISLNK(before_.st_mode) &&
+                ::fstatat(directory, name_.c_str(), &before_, 0) != 0)
+                fail("cannot follow the output link:");
+            if (S_ISREG(before_.st_mode) || S_ISDIR(before_.st_mode))
+                fail("cannot export to a changed link or directory:");
+            attach(::openat(directory, name_.c_str(), O_WRONLY | O_CLOEXEC));
+            if (!same_file(before_, created_) || S_ISREG(created_.st_mode))
+                fail("the output changed during study export:");
+            return true;
+        }
+        if (replacing_) {
+            const int flags = O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+            detail::OpenFile writable(::openat(directory, name_.c_str(), flags));
+            if (writable.get() < 0 || !(before_.st_mode & 0222))
+                fail("cannot write");
+            if (before_.st_nlink > 1)
+                return false;
+        }
+        auto temporary = ".export-" + new_study_id();
+        const int flags = O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC;
+        const auto mode = replacing_ ? 0600 : 0666;
+        const int descriptor = ::openat(directory, temporary.c_str(), flags, mode);
+        if (descriptor < 0) {
+            if (replacing_ && (errno == EACCES || errno == EPERM || errno == EROFS ||
+                               no_room(errno)))
+                return false;
+            fail("cannot create a temporary file for");
+        }
+        temporary_ = std::move(temporary);
+        attach(descriptor);
+        return true;
+    }
+
+    void open_in_place() {
+        const int flags = O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+        attach(::openat(directory_.get(), name_.c_str(), flags));
+        if (!unchanged(created_) || export_target(options_) != path_)
+            fail("the output changed during study export:");
+        cli::say("writing " + path_.string() +
+                 " in place; if the export stops early, the file may be incomplete");
+    }
+
+    [[noreturn]] void write_failed(int error) const {
+        if (replacing_ && !temporary_.empty() && no_room(error))
+            throw NoRoom{};
+        fail("failed writing the output of study export:");
+    }
+
+    void write(const std::string& row) {
+        errno = 0;
+        if (std::fwrite(row.data(), 1, row.size(), stream_) != row.size() ||
+            std::ferror(stream_) || std::fputc('\n', stream_) == EOF)
+            write_failed(errno);
+    }
+
+    void finish() {
+        errno = 0;
+        if (std::fflush(stream_) != 0 || std::ferror(stream_))
+            write_failed(errno);
+        if (temporary_.empty() && S_ISREG(created_.st_mode)) {
+            const auto size = ::ftello(stream_);
+            if (size < 0 || ::ftruncate(::fileno(stream_), size) != 0)
+                fail("cannot set the length of");
+        }
+        if (!temporary_.empty() && replacing_) {
+            const int descriptor = ::fileno(stream_);
+            if ((before_.st_uid != created_.st_uid || before_.st_gid != created_.st_gid) &&
+                ::fchown(descriptor, before_.st_uid, before_.st_gid) != 0 &&
+                errno != EPERM && errno != EACCES && errno != EINVAL && errno != ENOTSUP &&
+                errno != EOPNOTSUPP && errno != ENOSYS)
+                fail("cannot keep the owner and group of");
+            if (::fchmod(descriptor, before_.st_mode & 0777) != 0)
+                fail("cannot keep the permissions of");
+        }
+        if (std::fclose(std::exchange(stream_, nullptr)) != 0)
+            write_failed(errno);
+        if (temporary_.empty())
+            return;
+        const int directory = directory_.get();
+        if (export_target(options_) != path_)
+            fail("the output changed during study export:");
+        if (!owns_temporary())
+            fail("the temporary file changed during study export:");
+        struct stat now {};
+        if (!replacing_) {
+            if (::linkat(directory, temporary_.c_str(), directory, name_.c_str(), 0) == 0)
+                return;
+            const int error = errno;
+            if (error != ENOTSUP && error != EOPNOTSUPP && error != EPERM && error != ENOSYS)
+                fail("cannot create");
+            if (::fstatat(directory, name_.c_str(), &now, AT_SYMLINK_NOFOLLOW) == 0 ||
+                errno != ENOENT)
+                fail("cannot create");
+        } else if (::fstatat(directory, name_.c_str(), &now, AT_SYMLINK_NOFOLLOW) != 0 ||
+                   !unchanged(now)) {
+            fail("the output changed during study export:");
+        }
+        if (::renameat(directory, temporary_.c_str(), directory, name_.c_str()) != 0) {
+            if (replacing_ && no_room(errno))
+                throw NoRoom{};
+            fail("cannot publish the output of study export:");
+        }
+        temporary_.clear();
+    }
+
+    bool unchanged(const struct stat& now) const {
+        return same_file(now, before_) && now.st_mode == before_.st_mode &&
+            now.st_nlink == before_.st_nlink && now.st_uid == before_.st_uid &&
+            now.st_gid == before_.st_gid;
+    }
+
+    [[noreturn]] void fail(const char* message) const {
+        throw TypedHpoError<>("hpo_output_io_failed", {},
+                              std::string(message) + " " + path_.string());
+    }
+
+    static bool same_file(const struct stat& left, const struct stat& right) {
+        return left.st_dev == right.st_dev && left.st_ino == right.st_ino;
+    }
+
+    bool owns_temporary() const noexcept {
+        struct stat now {};
+        return !temporary_.empty() && S_ISREG(created_.st_mode) &&
+            ::fstatat(directory_.get(), temporary_.c_str(), &now, AT_SYMLINK_NOFOLLOW) == 0 &&
+            same_file(now, created_);
+    }
+
+    void attach(int descriptor) {
+        if (descriptor < 0)
+            fail("cannot open");
+        if (::fstat(descriptor, &created_) == 0)
+            stream_ = ::fdopen(descriptor, "wb");
+        if (!stream_) {
+            ::close(descriptor);
+            fail("cannot open");
+        }
+    }
+
+    const CommandLine& options_;
+    std::filesystem::path path_;
+    std::filesystem::path name_;
+    detail::OpenFile directory_;
+    struct sigaction previous_ {};
+    struct stat before_ {};
+    struct stat created_ {};
+    bool replacing_ = false;
+    std::string temporary_;
+    std::FILE* stream_ = nullptr;
+};
+
 // `line` makes the JSON line of a row: line(layout, block, row).
 template <class Line>
 int run_command(int argc, char** argv, Line line) {
     const auto options = parse_command(argc, argv);
-    std::ofstream file;
-    if (!options.output.empty()) {
-        read_study(options.folder);  // without a study the output stays as it is
-        if (is_own_file(options.folder, options.output))
-            command_usage("--output must not name a file of the study itself: " +
-                          options.output.string());
-        file.open(options.output, std::ios::binary | std::ios::trunc);
-        if (!file)
-            throw TypedHpoError<std::runtime_error>(
-                "hpo_output_io_failed", {}, "cannot create " + options.output.string());
-    }
-    std::ostream& out = options.output.empty() ? std::cout : file;
+    std::ostream& out = std::cout;
     const auto written = [&] {
         if (!out)
             throw TypedHpoError<std::runtime_error>("hpo_output_io_failed", {},
@@ -252,17 +513,40 @@ int run_command(int argc, char** argv, Line line) {
                                                         options.action);
     };
     if (options.action == "export") {
-        each_row(options.folder, options.from, options.to,
-                 [&](const TrialLayout& layout, const RowBlock& block, std::size_t row) {
-                     out << line(layout, block, row) << '\n';
-                     written();
-                 });
+        const auto next = options.output.empty() ? std::numeric_limits<std::uint64_t>::max()
+                                                 : read_study(options.folder).next_id;
+        const auto rows = [&](auto take) {
+            if (next == 0)
+                return;
+            const auto last = options.output.empty() ? options.to : std::min(options.to, next - 1);
+            each_row(options.folder, options.from, last,
+                     [&](const TrialLayout& layout, const RowBlock& block, std::size_t row) {
+                         take(line(layout, block, row));
+                     });
+        };
+        if (!options.output.empty()) {
+            ExportFile(options).publish(rows);
+            return 0;
+        }
+        rows([&](const std::string& text) {
+            out << text << '\n';
+            written();
+        });
     } else {
         const auto document = options.action == "info" ? study_info(read_study(options.folder))
             : options.action == "plan" ? study_plan(read_study(options.folder), options.part)
             : options.action == "check" ? check_study(options)
                                         : join_study(options);
-        out << detail::dump_json(document) << '\n';
+        auto text = detail::dump_json(document);
+        if (options.action == "info") {
+            if (const auto* warnings = document.find("engine_warnings")) {
+                auto advice = detail::array_json();
+                cli::add_read_first(*warnings, advice);
+                if (!advice.items.empty())
+                    text.insert(1, "\"read_first\":" + detail::dump_json(advice) + ",");
+            }
+        }
+        out << text << '\n';
     }
     out.flush();
     written();
