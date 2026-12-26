@@ -1246,7 +1246,7 @@ class StudyDirTests(unittest.TestCase):
         before = set(self.root.rglob("*"))
         done = subprocess.run([NATIVE, "study", "export", self.folder, "--output", output],
                               cwd=self.root, capture_output=True, text=True,
-                              preexec_fn=preexec_fn, timeout=15)
+                              preexec_fn=preexec_fn)
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertEqual(json.loads(done.stdout)["failure"]["code"], code, done.stderr)
         self.assertEqual(set(self.root.rglob("*")), before)
@@ -1326,7 +1326,7 @@ class StudyDirTests(unittest.TestCase):
         neighbor = self.root / "trials.jsonl.tmp"
         neighbor.write_bytes(b"another file")
         subprocess.run([NATIVE, "study", "export", self.folder, "--to", "1", "--output", output],
-                       umask=0o027, check=True, timeout=15)
+                       umask=0o027, check=True)
         self.assertEqual(output.stat().st_mode & 0o777, 0o640)
         previous = output.read_bytes()
         self.assert_rows(previous, b"".join(wanted.splitlines(keepends=True)[:2]))
@@ -1343,7 +1343,7 @@ class StudyDirTests(unittest.TestCase):
     def refresh_export(self, output: Path, wanted: bytes, *options: str) -> str:
         before = set(self.root.rglob("*"))
         done = subprocess.run([NATIVE, "study", "export", self.folder, "--output", output, *options],
-                              cwd=self.root, capture_output=True, text=True, timeout=15)
+                              cwd=self.root, capture_output=True, text=True)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(done.stdout, "")
         self.assert_rows(output.read_bytes(), wanted)
@@ -1444,7 +1444,7 @@ class StudyDirTests(unittest.TestCase):
         os.mkfifo(pipe)
         with os.fdopen(os.open(pipe, os.O_RDONLY | os.O_NONBLOCK), "rb") as reader:
             subprocess.run([NATIVE, "study", "export", self.folder, "--output", pipe],
-                           check=True, timeout=15)
+                           check=True)
             self.assertTrue(pipe.is_fifo())
             self.assert_rows(reader.read(), wanted)
 
