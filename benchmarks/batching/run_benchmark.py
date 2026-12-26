@@ -129,7 +129,9 @@ def main() -> None:
     example["datasets"][0]["ohlcv"] = str(ROOT / "examples/single_strategy/ohlcv.csv")
     example["execution"]["workers"] = 4
     studies = {"example": example}
+    # Two of the studies need files that are not public: a strategy each, and prices.
     assets = ROOT / "external/pineforge-engine/benchmarks/assets"
+    prices = assets / "data/ETHUSDT_15.csv"
     for name, strategy, length, multiplier in (
         ("bb_rsi", "068-ta-bb-rsi-mean-reversion-01", "BB Length", "BB Multiplier"),
         (
@@ -139,17 +141,21 @@ def main() -> None:
             "Expansion multiple",
         ),
     ):
+        source = assets / "strategies" / strategy / "strategy.pine"
+        if not (source.is_file() and prices.is_file()):
+            print(
+                f"{name} is left out: its strategy and prices are not public "
+                f"(no {source.relative_to(ROOT)} or {prices.relative_to(ROOT)})",
+                file=sys.stderr,
+            )
+            continue
         document = copy.deepcopy(example)
-        document["strategies"][0]["source"] = str(
-            assets / "strategies" / strategy / "strategy.pine"
-        )
+        document["strategies"][0]["source"] = str(source)
         document["strategies"][0]["search_space"] = {
             length: {"kind": "integer", "low": 5, "high": 60, "step": 1},
             multiplier: {"kind": "real", "low": 0.5, "high": 3.0},
         }
-        document["datasets"][0].update(
-            ohlcv=str(assets / "data/ETHUSDT_15.csv"), input_tf="15", script_tf="15"
-        )
+        document["datasets"][0].update(ohlcv=str(prices), input_tf="15", script_tf="15")
         document["objective"]["expression"] = (
             "metrics.all.net_profit - 0.25 * metrics.equity.max_equity_drawdown"
         )
