@@ -6,6 +6,7 @@
 #include <pineforge/hpo/error.hpp>
 
 #include "continuation.hpp"
+#include "engine_warnings.hpp"
 #include "say.hpp"
 #include "study_folder.hpp"
 #include "study_plan.hpp"
@@ -536,7 +537,16 @@ int run_command(int argc, char** argv, Line line) {
             : options.action == "plan" ? study_plan(read_study(options.folder), options.part)
             : options.action == "check" ? check_study(options)
                                         : join_study(options);
-        out << detail::dump_json(document) << '\n';
+        auto text = detail::dump_json(document);
+        if (options.action == "info") {
+            if (const auto* warnings = document.find("engine_warnings")) {
+                auto advice = detail::array_json();
+                cli::add_read_first(*warnings, advice);
+                if (!advice.items.empty())
+                    text.insert(1, "\"read_first\":" + detail::dump_json(advice) + ",");
+            }
+        }
+        out << text << '\n';
     }
     out.flush();
     written();

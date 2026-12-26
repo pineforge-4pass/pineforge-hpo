@@ -242,6 +242,12 @@ class EngineWarningsTests(unittest.TestCase):
         result, said = self.search(*parts)
         self.assertEqual(result["read_first"], ["Each half counts as a day."])
         self.assertNotIn(CUT_SAID, said)
+        info = json.loads(subprocess.run(
+            [NATIVE, "study", "info", self.root / "study"],
+            capture_output=True, check=True, timeout=20).stdout)
+        self.assertEqual(info["read_first"], result["read_first"])
+        self.assertLess(list(info).index("read_first"), list(info).index("best"))
+        self.assertEqual(info["best"][0]["trial_id"], result["best_trial_id"])
 
     def test_a_long_list_keeps_the_first_ones_of_each_code(self) -> None:
         many = [{"code": "a_bar", "args": {"text": f"\"]}},{{ {number}"}} for number in range(1500)]
@@ -277,6 +283,7 @@ class EngineWarningsTests(unittest.TestCase):
             [str(NATIVE), "study", "info", str(folder[1])],
             capture_output=True, text=True, check=True).stdout)
         self.assertEqual(info["engine_warnings"], [entry(MISSING, "1", str(self.best), True)])
+        self.assertNotIn("read_first", info)
 
 
 if __name__ == "__main__":

@@ -63,6 +63,7 @@ well, ahead of every figure:
 "read_first": ["..."]
 ```
 
+`study info` also puts these sentences before the best trials, including warnings from earlier parts.
 Each sentence is the `hint` of its entry in `engine_warnings`, word for word, and stands there once.
 Without such a warning there is no such member. `pineforge-hpo run` brings every warning to the
 screen ahead of the result.
