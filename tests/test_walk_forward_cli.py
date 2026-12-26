@@ -915,6 +915,47 @@ class WalkForwardTests(unittest.TestCase):
         self.assertEqual((again.returncode, again.stderr), (3, OUT_OF_ROOM))
         self.assertEqual(again.stdout, completed.stdout)
 
+    def test_what_the_engine_warns_of(self):
+        warned = '[{"args":{"hint":"Do this.","sec_id":0},"code":"request_bars_not_loaded"}]'
+        entry = {"code": "request_bars_not_loaded", "args": [{"hint": "Do this.", "sec_id": 0}]}
+        at_once = (
+            "pineforge-hpo-native: warning: request_bars_not_loaded: Do this. (sec_id: 0)\n"
+        )
+        # Of the test runs one has it, or all have it, or the searches alone.
+        for number, (runs, tested, searched, words) in enumerate((
+            (SECOND_TEST, [2], [], "1 of 4 tests"),
+            ("test:", [1, 2, 3, 4], [], "4 of 4 tests"),
+            ("train:", [], [1, 2, 3, 4], None),
+        )):
+            with self.subTest(runs=runs):
+                folder = self.directory / f"warned-{number}"
+                options = ("--fixed-input", "Warn", warned, "--fixed-input", "WarnRun", runs)
+                completed = run(folder, FOUR_WINDOWS, *options)
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                tally = words and (
+                    f"pineforge-hpo-native: {words} ran with what the engine warns of: "
+                    "request_bars_not_loaded\n"
+                )
+                self.assertEqual(completed.stderr, at_once + (tally or ""))
+                windows = json.loads(completed.stdout)["modes"]["rolling"]["windows"]
+                for window in windows:
+                    index = window["window"]
+                    self.assertEqual(
+                        window.get("engine_warnings"), [entry] if index in tested else None
+                    )
+                    study = window_folder(folder, "rolling", index) / "study.json"
+                    search = json.loads(study.read_text(encoding="utf-8"))
+                    self.assertEqual(
+                        search.get("engine_warnings"),
+                        [{**entry, "trials": 2, "best_trial": True, "first_trial_id": 0}]
+                        if index in searched
+                        else None,
+                    )
+                # The same command finds every window finished. No run brings a warning, and the
+                # tests are counted all the same.
+                again = run(folder, FOUR_WINDOWS, *options)
+                self.assertEqual((again.stdout, again.stderr), (completed.stdout, tally or ""))
+
     def test_window_without_points_says_why(self):
         # The last training has no feasible trial, and the run that only counts the bars of its test
         # fails. This one is called like a training, but no training ends with the same row.

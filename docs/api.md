@@ -14,6 +14,7 @@ samplers.
 - [StudySpec v1](study-spec.md)
 - [Native walk-forward](native-walkforward.md)
 - [Studies that keep their own folder](study-folder.md)
+- [Warnings of the engine](engine-warnings.md)
 - [Stable failure codes and checked settings](failure-codes.md)
 - [Architecture](architecture.md)
 - [Deterministic batching and prefix pruning](batching.md)
@@ -255,6 +256,9 @@ the watchdog still emits final JSON and exits 3, with the I/O diagnostic on stde
 The native schema remains version 1. CMake accepts an installed engine
 prefix as well as a source/build tree, finding `pineforge/version.h` under either
 `include/` or `build/include/`.
+
+What the engine warns of in a trial comes on standard error and in the result's `engine_warnings`:
+see [Warnings of the engine](engine-warnings.md).
 
 ## Contract changes in 0.6.0
 

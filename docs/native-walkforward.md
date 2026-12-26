@@ -308,6 +308,7 @@ loss, is `null`.
 | `curve_points`, `trades` | How many rows the window has in the two joined files. |
 | `capital_before`, `capital_after` | The account before and after the test. |
 | `failure`, `seconds` | Why the test failed or the window has no points on the curve, else `null`; and how long the window took. |
+| `engine_warnings` | [What the engine warns of](engine-warnings.md) in the test's run, each `code` with the `args` of its warnings, eight at most; absent when there is nothing. `study.json` has those of the search. |
 
 ### curve.jsonl and trades.jsonl
 

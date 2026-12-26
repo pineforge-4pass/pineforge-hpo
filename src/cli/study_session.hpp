@@ -215,6 +215,7 @@ struct Outcome {
     Reals rung_scores;
     // Memory or disk space ran out. The study counts it when the trial finishes, so no state has it.
     bool out_of_room = false;
+    std::string warnings;  // of the engine, counted in the same way
 
     std::optional<double> finite_objective() const {
         return objective && std::isfinite(*objective) ? objective : std::nullopt;
@@ -559,6 +560,7 @@ public:
         for (const auto& [status, many] : by_status_)
             next_.trials_by_status.members[status] = decimal_json(many);
         next_.out_of_room = out_of_room_;
+        next_.engine_warnings = engine_warnings_;
         next_.best = shown_best();
         next_.state = writer_.write_state(next_.next_id, state_text(last));
         auto changes = writer_.commit(next_);
@@ -586,6 +588,7 @@ public:
     const std::deque<std::uint64_t>& left_over() const noexcept { return left_over_; }
     const std::map<std::string, std::uint64_t>& by_status() const noexcept { return by_status_; }
     const OutOfRoom& out_of_room() const noexcept { return out_of_room_; }
+    const cli::EngineWarnings& engine_warnings() const noexcept { return engine_warnings_; }
     bool objective_coverage() const noexcept { return objective_coverage_; }
     const BestRows& best() const noexcept { return best_; }
     // From this trial on the points can be others than without a stop.
@@ -648,11 +651,15 @@ private:
         ++by_status_[trial.status];
         if (outcome.out_of_room)
             out_of_room_.add(trial.trial_id);
+        engine_warnings_.add(trial.trial_id, outcome.warnings);
         objective_coverage_ = objective_coverage_ &&
             (trial.status == "ok" || trial.status == "constraint_violation");
         const auto objective = outcome.finite_objective();
-        if (outcome.ranked && objective)
-            best_.add({*objective, trial.trial_id}, block, row);
+        if (!outcome.ranked || !objective)
+            return;
+        best_.add({*objective, trial.trial_id}, block, row);
+        if (!best_.rows().empty() && best_.rows().begin()->first.id == trial.trial_id)
+            engine_warnings_.name_best(outcome.warnings);
     }
 
     // Tells all that the next proposal has to know, and takes its cuts. False if a running trial
@@ -947,6 +954,7 @@ private:
         for (const auto& [status, many] : next_.trials_by_status.members)
             by_status_[status] = decimal_number(many);
         out_of_room_ = next_.out_of_room;
+        engine_warnings_ = next_.engine_warnings;
     }
 
     StudyWriter& writer_;
@@ -983,6 +991,7 @@ private:
     std::uint64_t trials_ = 0;
     std::map<std::string, std::uint64_t> by_status_;
     OutOfRoom out_of_room_;
+    cli::EngineWarnings engine_warnings_;
     bool objective_coverage_ = true;
     BestRows best_;
     std::optional<std::uint64_t> inexact_from_;

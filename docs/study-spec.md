@@ -260,7 +260,10 @@ pineforge-codegen-oss / pineforge_codegen.transpile_full()
 `artifact` skips transpilation and compilation and is useful for an already
 validated plugin. It must remain beside its ArtifactBuilder `manifest.json`;
 the runner verifies the plugin hash and uses the manifest to validate every
-input name, type, bound, and option before execution. The Python distribution
+input name, type, bound, and option before execution. The plugin carries its engine
+inside. If its manifest names another engine version than that of the engine installed
+here, `pineforge-hpo run` and `walk-forward` say so once on standard error
+(`strategy_engine_version_differs`) and go on. The Python distribution
 is called `pineforge-codegen`; the repository is `pineforge-codegen-oss`; the
 module is `pineforge_codegen`.
 
@@ -414,7 +417,10 @@ requests participate in duplicate prevention.
 
 The current run command accepts one dataset. The CSV loader expects normalized
 OHLCV rows with timestamps compatible with PineForge's public bar contract. A volume
-may be `nan`.
+may be `nan`. The times are milliseconds since 1970: a file with seconds, microseconds or
+nanoseconds is refused, and so is one with finer bars or with those of another symbol. A time from
+the year 2100 on counts as microseconds or nanoseconds, and times beside 1970 count as seconds when
+the bars stand a thousandth of their timeframe apart.
 
 - `id`: unique non-empty ID referenced by the strategy;
 - `ohlcv`: CSV path relative to the StudySpec;
@@ -428,7 +434,9 @@ may be `nan`.
   (`America/New_York`), an offset (`UTC+8`, `GMT-0530`; plus is east) or a POSIX TZ string;
 - `trade_start_ms`: optional Unix milliseconds. The script runs and warms up on earlier bars,
   but its order commands have no effect there. Forwarded as `--trade-start-ms`. Refused beside
-  `walk_forward`, where every window has its own start of trading;
+  `walk_forward`, where every window has its own start of trading, and when it is in another unit:
+  when the number times 1000, or a thousandth or a millionth of it, lies within the price file and
+  the number itself doesn't;
 - `aux_security_feed` and `aux_security_input_tf`: optional, both or neither. A CSV path relative
   to the StudySpec with finer bars of the chart's own symbol, which only the script's
   `request.security` calls read, and their timeframe, which must divide the chart's evenly. The
@@ -459,7 +467,8 @@ are refused as `sidecar` (`hpo_dataset_invalid`, with the engine's cause text
 `full` is the default and compares SHA-256 of the entire mapped file, without a prefix.
 `sidecar` checks all metadata and digest shapes but skips the digest comparison.
 Both modes scan every record:
-OHLC prices must be finite, volume nonnegative or NaN, and timestamps strictly increasing.
+OHLC prices must be finite, volume nonnegative or NaN, and timestamps strictly increasing and in
+milliseconds, by the same rules as in a CSV.
 In-place rewriting or truncation of a mapped file is unsupported. Publish a new file by
 write-then-`rename`/`os.replace`, keeping each mapped inode immutable for the dataset's lifetime.
 The native runner keeps the original descriptor open and compares `st_dev`, `st_ino`, `st_size`,
@@ -1356,6 +1365,7 @@ key, and search-space definition:
 | `trials_requested` | Positive trial budget from StudySpec. |
 | `trials_completed` | Number of terminal trial records emitted. |
 | `trials_out_of_room`, `out_of_room_trial_ids` | How many of them ended because memory or disk space ran out, and the first 100 of their ids. Absent when there is none. |
+| `engine_warnings` | [What the engine warns of](engine-warnings.md) in the trials: for each `code` how many of the `trials` had it, whether the `best_trial` is among them, `first_trial_id`, and `args`, the arguments of that trial's warnings with this code, eight at most. Absent when there is none. |
 | `unique_candidates_attempted` | Distinct complete parameter vectors represented by terminal trials. |
 | `duplicate_proposals_skipped` | Internal duplicate proposals rejected before trial execution; they do not consume trial budget. |
 | `remaining_candidates` | Finite cardinality minus unique attempted vectors; absent/null for a non-finite space. |

@@ -10,6 +10,7 @@
 
 #include "candidate_list.hpp"
 #include "continuation.hpp"
+#include "engine_warnings.hpp"
 #include "sobol_continuation.hpp"
 #include "symbol_bindings.hpp"
 
@@ -216,6 +217,8 @@ struct PreparedStudy {
     std::shared_ptr<const Dataset> dataset;
     BacktestConfiguration configuration;
     std::shared_ptr<const ContextSelector> context_selector = nullptr;
+    // One for all studies that are made of this one, such as the searches of a walk-forward.
+    std::shared_ptr<WarningsOnScreen> warnings = std::make_shared<WarningsOnScreen>();
 
     void verify_unchanged() const {
         if (context_selector)
@@ -264,6 +267,7 @@ struct StudyResult {
     std::uint64_t trials_completed = 0;
     // Those of them that ended because memory or disk space ran out.
     std::uint64_t trials_out_of_room = 0;
+    EngineWarnings engine_warnings;
     // cancelled, deadline, no_improvement or trial_failed; empty after the whole budget or space.
     std::string stop_reason;
     std::optional<std::uint64_t> failed_trial_id;

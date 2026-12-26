@@ -2,6 +2,7 @@
 #include <pineforge/hpo/strategy_plugin.hpp>
 
 #include "../core/json.hpp"
+#include "run_warnings.hpp"
 
 #include <algorithm>
 #include <array>
@@ -299,6 +300,10 @@ StrategyPlugin::StrategyPlugin(std::filesystem::path path) : path_(std::move(pat
             library_handle_, "strategy_get_last_error_args");
         strategy_last_run_status_ = load_optional_symbol<StrategyLastRunStatusFn>(
             library_handle_, "strategy_last_run_status");
+        strategy_run_warnings_.write = load_optional_symbol<StrategyWriteWarningsFn>(
+            library_handle_, "strategy_write_run_warnings_v1");
+        strategy_run_warnings_.get = load_optional_symbol<StrategyGetLastErrorFn>(
+            library_handle_, "strategy_get_run_warnings");
         strategy_closed_trade_names_.entry_id = load_optional_symbol<StrategyTradeNameFn>(
             library_handle_, "strategy_closed_trade_entry_id");
         strategy_closed_trade_names_.entry_comment = load_optional_symbol<StrategyTradeNameFn>(
@@ -381,6 +386,7 @@ StrategyPlugin::StrategyPlugin(StrategyPlugin&& other) noexcept
       strategy_get_last_error_code_(other.strategy_get_last_error_code_),
       strategy_get_last_error_args_(other.strategy_get_last_error_args_),
       strategy_last_run_status_(other.strategy_last_run_status_),
+      strategy_run_warnings_(other.strategy_run_warnings_),
       strategy_closed_trade_names_(other.strategy_closed_trade_names_),
       strategy_create_checked_(other.strategy_create_checked_),
       strategy_set_input_checked_(other.strategy_set_input_checked_),
@@ -443,6 +449,7 @@ StrategyPlugin::StrategyPlugin(StrategyPlugin&& other) noexcept
     other.pf_version_get_ = nullptr;
     other.pf_version_string_ = nullptr;
     other.strategy_get_effective_settings_ = nullptr;
+    other.strategy_run_warnings_ = {};
 }
 
 StrategyPlugin& StrategyPlugin::operator=(StrategyPlugin&& other) noexcept {
@@ -483,6 +490,7 @@ StrategyPlugin& StrategyPlugin::operator=(StrategyPlugin&& other) noexcept {
     strategy_get_last_error_code_ = other.strategy_get_last_error_code_;
     strategy_get_last_error_args_ = other.strategy_get_last_error_args_;
     strategy_last_run_status_ = other.strategy_last_run_status_;
+    strategy_run_warnings_ = other.strategy_run_warnings_;
     strategy_closed_trade_names_ = other.strategy_closed_trade_names_;
     strategy_create_checked_ = other.strategy_create_checked_;
     strategy_set_input_checked_ = other.strategy_set_input_checked_;
@@ -546,6 +554,7 @@ StrategyPlugin& StrategyPlugin::operator=(StrategyPlugin&& other) noexcept {
     other.pf_version_get_ = nullptr;
     other.pf_version_string_ = nullptr;
     other.strategy_get_effective_settings_ = nullptr;
+    other.strategy_run_warnings_ = {};
     return *this;
 }
 
@@ -1093,6 +1102,27 @@ std::optional<std::int32_t> StrategyPlugin::last_run_status(pf_strategy_t strate
     if (!strategy_last_run_status_)
         return std::nullopt;
     return strategy_last_run_status_(strategy);
+}
+
+std::string StrategyPlugin::run_warnings(pf_strategy_t strategy) const {
+    detail::RunWarningList list;
+    const auto take = [](void* context, const char* text, std::uint64_t size) noexcept {
+        try {
+            static_cast<detail::RunWarningList*>(context)->add(
+                {text, static_cast<std::size_t>(size)});
+            return 0;
+        } catch (const std::exception&) {
+            return 1;
+        }
+    };
+    if (strategy_run_warnings_.write) {
+        if (strategy_run_warnings_.write(strategy, take, &list) != 0)
+            return detail::kWarningsUnavailable;
+    } else if (strategy_run_warnings_.get) {
+        if (const char* const text = strategy_run_warnings_.get(strategy))
+            list.add(text);
+    }
+    return list.text();
 }
 
 TradeNames StrategyPlugin::trade_names(pf_strategy_t strategy, std::int32_t index) const {

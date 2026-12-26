@@ -73,7 +73,7 @@ std::vector<pf_bar_t> fixture() {
     for (std::int64_t value = 1; value <= 9; ++value) {
         const auto price = static_cast<double>(value);
         bars.push_back({price, price + 2, price - 1, price + 1, price + 3,
-                        value * 1'000'000'000'000LL});
+                        value * 100'000'000'000LL});
     }
     return bars;
 }

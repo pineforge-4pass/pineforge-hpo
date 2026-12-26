@@ -227,6 +227,7 @@ SelectedEvaluationResult SelectedEvaluation::evaluate(
     result.effective_settings = std::move(settings);
     result.report =
         detail::copy_report(resources.report, capture, months, capture.pbo_blocks != 0);
+    result.warnings = plugin.run_warnings(resources.strategy());
     // The names belong to the handle, which ends with this function.
     result.trade_names.reserve(result.report.trades.size());
     for (std::size_t index = 0; index < result.report.trades.size(); ++index)

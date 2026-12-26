@@ -287,6 +287,11 @@ public:
     /// Returns the optional run status; status 1 denotes a failed execution.
     std::optional<std::int32_t> last_run_status(pf_strategy_t strategy) const;
 
+    /// Returns what the engine warns of in the run whose results @p strategy holds, as the JSON
+    /// array of its `args` and `code`. Of the warnings with one code, the first eight are in it.
+    /// Empty when there is none, or when the plugin has no list of warnings.
+    std::string run_warnings(pf_strategy_t strategy) const;
+
     /// Returns the names of trade @p index of the last run's report. Read them before the next
     /// run and before free_strategy().
     /// @throws std::invalid_argument for a null handle.
@@ -385,6 +390,12 @@ private:
     using StrategyDeclarationFn = int (*)();
     using StrategyGetLastErrorFn = const char* (*)(pf_strategy_t);
     using StrategyLastRunStatusFn = int (*)(pf_strategy_t);
+    using StrategyWriteWarningsFn = int (*)(pf_strategy_t,
+                                            int (*)(void*, const char*, std::uint64_t), void*);
+    struct RunWarningFns {
+        StrategyWriteWarningsFn write = nullptr;
+        StrategyGetLastErrorFn get = nullptr;  // of an engine that has no other one
+    };
     using StrategyTradeNameFn = const char* (*)(pf_strategy_t, int);
     struct TradeNameFns {
         StrategyTradeNameFn entry_id = nullptr;
@@ -442,6 +453,7 @@ private:
     StrategyGetLastErrorFn strategy_get_last_error_code_ = nullptr;
     StrategyGetLastErrorFn strategy_get_last_error_args_ = nullptr;
     StrategyLastRunStatusFn strategy_last_run_status_ = nullptr;
+    RunWarningFns strategy_run_warnings_;
     TradeNameFns strategy_closed_trade_names_;
     StrategyCreateCheckedFn strategy_create_checked_ = nullptr;
     StrategySetCheckedFn strategy_set_input_checked_ = nullptr;

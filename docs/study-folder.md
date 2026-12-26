@@ -71,9 +71,9 @@ gives it both runs.
 ## What a part reports
 
 The result keeps its form. The best trial, the best value, `trials_completed`, the counts,
-`trials_out_of_room` with `out_of_room_trial_ids` and the number of different points are those of
-the whole study, and `trials_requested` counts from its beginning. These members say something else
-than without a folder:
+`trials_out_of_room` with `out_of_room_trial_ids`, `engine_warnings` and the number of different
+points are those of the whole study, and `trials_requested` counts from its beginning. These members
+say something else than without a folder:
 
 - `trials` holds only the rows of this part with `--trials-out all`. With `best-k` and `none` the
   best rows are those of the whole study. It keeps 100 of them, or as many as the part asks for with
@@ -259,6 +259,7 @@ A JSON object with one member per line. Ids, counts and sizes are decimal string
 | `next_id` | The first trial without a row in a file. |
 | `trials`, `trials_by_status` | Finished trials. There can be more than rows, if a slow one in front of them hasn't finished. |
 | `trials_out_of_room`, `out_of_room_trial_ids` | How many of them ended because memory or disk space ran out, and the lowest 100 of their ids. |
+| `engine_warnings` | [What the engine warns of](engine-warnings.md) in the trials that were made in this folder. Absent when there is nothing. |
 | `best` | The best trials as `--trials-out` shows them, without their space: up to 100 or `--best-k`, and at most 128 KiB. |
 | `identity`, `identity_sha256` | What has to stay the same, and its sum. |
 | `table` | The parameters with their types and choices, the constraints, metrics, rungs and blocks that a row has. |

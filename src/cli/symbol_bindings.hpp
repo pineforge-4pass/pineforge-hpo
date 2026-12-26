@@ -264,7 +264,7 @@ inline std::shared_ptr<const Dataset> load_bound_chart(const ChartDataDeclaratio
     try {
         owner = std::make_shared<const Dataset>(
             declaration.format == ChartDataFormat::Csv
-                ? Dataset::load_csv(declaration.path)
+                ? Dataset::load_csv(declaration.path, declaration.input_tf)
                 : Dataset::load_bin(declaration.path, declaration.verify_bin));
     } catch (const HpoError&) {
         throw;
