@@ -13,6 +13,8 @@
 - On Linux the shortest runs take up to a fifth less time: a thread keeps up to 64 MiB of memory
   from one run to the next. It does so where every worker has at least 256 MiB.
 - When `pineforge-hpo` is killed on Linux, its native runner ends too. Before, it went on alone.
+- After a second Ctrl-C, `pineforge-hpo run` says that the second stop signal ended the search, and
+  where the finished trials are. Before, it said that memory had run out.
 - `--warm-start` compares the numbers of another symbol's facts by value. Before, a study that
   reads another symbol was refused when its result had been read as JSON and written again, because
   `1.0` became `1`.
@@ -45,9 +47,9 @@
 - C++: `PlanRequest::symbol_type` can end with `;extended` for a symbol whose `session_kind` is
   `extended`, as in the engine's own reports. Every bar counts then, also outside the hours.
 - The `numeric_build_identity` of return statistics and return blocks is another one than in earlier
-  versions, because the source that it stands for has grown; the figures are the same. `pbo` refuses
-  parts of a study that name different ones (`pbo_identity_mismatch`), so let one version make them
-  all.
+  versions, because the source that it stands for has grown; the figures are the same. When
+  otherwise compatible parts name different builds, `pbo` and `load_moment_table` warn once
+  and use the supplied moments. The result's digest accounts for all the builds.
 - The `interpretation` text in the results of `dsr`, `holdout_compare` and `walkforward` has a new
   note (f), which names this command.
 - A study can keep its own folder and go on without an upper limit: `run --study-dir DIR

@@ -14,6 +14,8 @@ import json
 import os
 from pathlib import Path
 import random
+import select
+import signal
 import subprocess
 import sys
 import tempfile
@@ -85,6 +87,7 @@ def _fake_native(arguments: list[str]) -> int:
     parser.add_argument("--expect-output", type=Path)
     parser.add_argument("--expect-arena")
     parser.add_argument("--wait-for", type=Path)
+    parser.add_argument("--on-interrupt", choices=("finish", "wait"))
     args = parser.parse_args(arguments)
     _fixture_paths(
         _SCRIPT,
@@ -104,10 +107,22 @@ def _fake_native(arguments: list[str]) -> int:
         raise RuntimeError("native child did not receive the output path")
     if args.output is not None:
         args.output.write_bytes(b"native result before wrapper metadata")
-    if args.progress_fd is not None:
+    if args.progress_fd is not None and not args.on_interrupt:
         os.write(args.progress_fd, args.progress_payload.encode("utf-8"))
     if args.trials_file is not None:
         args.trials_file.write_bytes(b'{"trial_id":0,"status":"ok"}\n')
+    if args.on_interrupt:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        try:
+            os.write(args.progress_fd, b"ready")
+            time.sleep(10)
+        except KeyboardInterrupt:
+            os.write(args.progress_fd, b"stopping")
+            if args.on_interrupt == "finish":
+                print('{"stop_reason":"cancelled"}')
+                return 2
+            time.sleep(10)
+        raise RuntimeError("timed out waiting for the search to stop")
     if args.mib is None:
         sys.stdout.buffer.write(args.payload.encode("utf-8"))
     else:
@@ -857,16 +872,16 @@ class RunStreamingTests(unittest.TestCase):
             "the system ended the search, most often because memory ran out. Use fewer "
             "workers; with --trials-file the finished trials are kept."
         )
-        for signal, said, detail in (
+        for number, said, detail in (
             (9, "", ended),
             (9, "bad plugin", "bad plugin"),
             (15, "", "no diagnostics"),
         ):
-            with self.subTest(signal=signal, said=said):
+            with self.subTest(number=number, said=said):
                 self.output = io.StringIO()
                 self.errors = io.StringIO()
                 self.prepare.return_value = (
-                    ["sh", "-c", f"printf '{said}' >&2; kill -{signal} $$"],
+                    ["sh", "-c", f"printf '{said}' >&2; kill -{number} $$"],
                     self.artifact,
                 )
                 with (
@@ -878,9 +893,71 @@ class RunStreamingTests(unittest.TestCase):
                 self.assertEqual(
                     self.errors.getvalue(),
                     "pineforge-hpo: native runner failed with exit "
-                    f"-{signal}: {detail}\n",
+                    f"-{number}: {detail}\n",
                 )
                 self._assert_clean()
+
+    def test_second_interrupt_does_not_report_a_memory_shortage(self) -> None:
+        previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, previous)
+        self.enterContext(mock.patch.object(cli, "_ONE_STOP_SECONDS", 0))
+        start = cli._native_process
+
+        def hear(expected: bytes) -> None:
+            self.assertTrue(select.select([reader], [], [], 10)[0], expected)
+            self.assertEqual(os.read(reader, 32), expected)
+
+        @contextlib.contextmanager
+        def interrupt(command, **options):
+            with start(command, **options) as process:
+                handle = signal.getsignal(signal.SIGINT)
+                self.assertIsNot(handle, signal.default_int_handler)
+                hear(b"ready")
+                handle(signal.SIGINT, None)
+                hear(b"stopping")
+                if ending in ("external", "late"):
+                    process.send_signal(signal.SIGKILL)
+                    if ending == "late":
+                        process.wait(timeout=10)
+                if ending in ("second", "late"):
+                    handle(signal.SIGINT, None)
+                yield process
+
+        self.enterContext(mock.patch.object(cli, "_native_process", interrupt))
+        for ending in ("finish", "external", "late", "second"):
+            with self.subTest(ending=ending):
+                reader, writer = os.pipe()
+                self.addCleanup(os.close, reader)
+                self.addCleanup(os.close, writer)
+                trials = self.root / f"{ending}.jsonl"
+                command = _native_command(
+                    "--on-interrupt", "finish" if ending == "finish" else "wait"
+                )
+                options = ("--progress-fd", str(writer), "--trials-file", str(trials))
+                self.output = io.StringIO()
+                if ending == "finish":
+                    self.assertEqual(self._run(command, *options), 2)
+                    result = json.loads(self.output.getvalue())
+                    self.assertEqual(result["stop_reason"], "cancelled")
+                    self._assert_clean()
+                    continue
+                with self.assertRaises(cli.CliError) as caught:
+                    self._run(command, *options)
+                self.assertEqual(trials.read_bytes(), b'{"trial_id":0,"status":"ok"}\n')
+                self._assert_clean()
+                self.assertEqual(self.output.getvalue(), "")
+                detail = str(caught.exception)
+                self.assertIn("exit -9", detail)
+                self.assertIn("--trials-file", detail)
+                self.assertIn("finished trials", detail)
+                if ending in ("external", "late"):
+                    self.assertIn("memory ran out", detail)
+                    self.assertNotIn("second", detail)
+                else:
+                    self.assertNotIn("memory", detail)
+                    self.assertNotIn("fewer workers", detail)
+                    self.assertIn("second", detail)
+                    self.assertIn("no result", detail)
 
     def test_study_that_a_trial_ended_publishes_its_result_with_exit_three(
         self,

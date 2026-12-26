@@ -289,10 +289,13 @@ hold what a line of `--trials-file` holds:
 - `pruning.<name>` with a pruner, `block_returns.<name>` with return blocks.
 
 A binary warm history keeps scores but no backtest reports. For these trials the best rows,
-`study info` and `study export` show `total_trades` as `null` and omit `backtest`. If a JSON
-history supplies only part of a report, the fields it gives keep their values, including `0`
-and `false`. Missing counts and flags in a partial report are `null`. An older folder that
-already recorded a zero keeps it: the row cannot say whether the original report had one.
+`study info` and `study export` show `total_trades` as `null` and omit `backtest`. When a folder
+takes over JSON trials, `12`, `12.0` and `1.2e1` all mean a count of 12. Missing or `null`
+report counts and flags stay unknown without a warning. Use `null` for gaps: bare `NaN` is
+not valid JSON. A supplied count must be a nonnegative whole number that fits its field,
+and `needs_aggregation` must be `true` or `false`. The folder marks any other values as
+unknown and gives one notice for the whole import. The trials keep their scores. An older
+folder that already recorded a zero keeps it: the row cannot say whether the original report had one.
 
 In the signed columns for trade, bar and tick counts, timeframe seconds and the timeframe
 ratio, `-1` means unknown. If `needs_aggregation` is unknown, ignore its boolean column and
