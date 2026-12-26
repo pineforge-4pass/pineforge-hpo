@@ -45,9 +45,9 @@
 - C++: `PlanRequest::symbol_type` can end with `;extended` for a symbol whose `session_kind` is
   `extended`, as in the engine's own reports. Every bar counts then, also outside the hours.
 - The `numeric_build_identity` of return statistics and return blocks is another one than in earlier
-  versions, because the source that it stands for has grown; the figures are the same. `pbo` refuses
-  parts of a study that name different ones (`pbo_identity_mismatch`), so let one version make them
-  all.
+  versions, because the source that it stands for has grown; the figures are the same. When
+  otherwise compatible parts name different builds, `pbo` and `load_moment_table` warn once
+  and use the supplied moments. The result's digest accounts for all the builds.
 - The `interpretation` text in the results of `dsr`, `holdout_compare` and `walkforward` has a new
   note (f), which names this command.
 - A study can keep its own folder and go on without an upper limit: `run --study-dir DIR
