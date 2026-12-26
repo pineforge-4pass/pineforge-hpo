@@ -623,6 +623,16 @@ class WalkForwardTests(unittest.TestCase):
         )
         self.assertEqual(os.listdir(self.folder), ["notes.txt"])
 
+    def test_hidden_files_of_others_stay(self):
+        others = self.folder / ".planner-backup"
+        others.mkdir(parents=True)
+        (others / "notes.txt").write_text("mine", encoding="utf-8")
+        self.walk(ONE_WINDOW)
+        self.assertEqual((others / "notes.txt").read_text(encoding="utf-8"), "mine")
+        self.assertEqual(
+            sorted(os.listdir(self.folder)), [".planner-backup", "rolling", "walk-forward.json"]
+        )
+
     def test_folder_takes_the_same_request_only(self):
         first = self.walk(ONE_WINDOW)
         for days, options, difference in (

@@ -61,7 +61,9 @@ such a folder too, the command stops with `planner snapshot ancestry is unsafe`;
   this is later, as long after the last row as the longest pause between two rows, so that a
   weekend after the last row doesn't cost the last window. A file that ends soon after a pause, on a
   Monday morning for instance, can therefore have a last test with fewer bars than the others. Its
-  `chart_bars` and `last_row_ms` show it; its profit per day counts its whole length.
+  `chart_bars` and `last_row_ms` show it; its profit per day counts its whole length. A test that is
+  counted in bars can take the last row that opens before `--wf-end-ms`, and ends with that row's
+  chart bar, also where this is later.
 - What no window takes at the beginning and at the end of the file stands in the result, with its
   rows and times. A file that begins inside a chart bar loses the rest of that bar so. On a monthly
   chart this can be the first month, if its bar opens on a day off that nobody lists; a start before
@@ -209,11 +211,12 @@ the message names the first thing that differs. The number of workers and the li
 change. Without a batch size of its own, though, a study has as many trials in a batch as it has
 workers, and another batch size is another search.
 
-Ctrl-C and SIGTERM end the command after the trials that are running; `--max-wall-seconds` does the
-same when the time is over. Both keep what is finished. For a trial that never returns, another
-Ctrl-C or SIGTERM, at least one second after the first, makes the Python command kill its runner. A
-command that was killed loses only the window it was in. A signal that was ignored when the command
-started stays ignored, as Ctrl-C is for the background jobs of a script.
+Ctrl-C and SIGTERM end the command after the trials that are running; `--max-wall-seconds`, or
+`execution.timeout_seconds` in the study file, does the same when the time is over. Both keep what
+is finished. For a trial that never returns, another Ctrl-C or SIGTERM, at least one second after
+the first, makes the Python command kill its runner. A command that was killed loses only the window
+it was in. A signal that was ignored when the command started stays ignored, as Ctrl-C is for the
+background jobs of a script.
 
 ### Progress rows and exit codes
 
