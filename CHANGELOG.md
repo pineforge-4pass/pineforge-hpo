@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- At the end of a search, the command says when no trial qualified and gives the most common
+  reason and its count. It also says when no scored trial traded, or a trial limit covered only
+  part of a grid. Before, these facts were left to the reader of the result.
 - On Linux each run of a search has a process of its own and an equal part of the free memory. What
   the lists, texts and objects of a script need beyond that goes to files. So a search whose runs
   don't fit into memory side by side gives its result, and says once on standard error that memory
