@@ -18,6 +18,8 @@
 - When `pineforge-hpo` is killed on Linux, its native runner ends too. Before, it went on alone.
 - After a second Ctrl-C, `pineforge-hpo run` says that the second stop signal ended the search, and
   where the finished trials are. Before, it said that memory had run out.
+- When the engine rejects a trial's input as too small or too large, the trial names the input.
+  Before, the message could say only that the value was below the minimum or above the maximum.
 - `--warm-start` compares the numbers of another symbol's facts by value. Before, a study that
   reads another symbol was refused when its result had been read as JSON and written again, because
   `1.0` became `1`.

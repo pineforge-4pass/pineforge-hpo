@@ -97,9 +97,14 @@ void check_settings(const StrategyPlugin& plugin,
                     pf_strategy_t strategy,
                     int status,
                     const char* entrypoint,
-                    const char* message) {
+                    const char* diagnostic,
+                    const std::string* input = nullptr) {
     if (status == PF_SETTINGS_OK)
         return;
+    std::string message(diagnostic);
+    if (status == PF_SETTINGS_INVALID_ARGUMENT && input && !input->empty() &&
+        (message == "value below minimum" || message == "value above maximum"))
+        message += " for input '" + *input + "'";
     const auto code = strategy ? plugin.last_error_code(strategy) : std::nullopt;
     if (code && !code->empty())
         throw EngineError(code, plugin.last_error_args(strategy), message);
@@ -599,7 +604,7 @@ void StrategyPlugin::set_input(pf_strategy_t strategy,
         std::array<char, 4096> error{};
         const auto status = strategy_set_input_checked_(strategy, key.c_str(), value.c_str(),
                                                         error.data(), error.size());
-        check_settings(*this, strategy, status, "strategy_set_input", error.data());
+        check_settings(*this, strategy, status, "strategy_set_input", error.data(), &key);
     } else {
         strategy_set_input_(strategy, key.c_str(), value.c_str());
     }
