@@ -252,10 +252,140 @@ def bars(studies):
     )
 
 
+def folder_refused(studies):
+    """The same as `refused` for a study in a folder of its own."""
+    if sys.platform != "linux":
+        return
+    result, errors = studies.run(
+        "refused",
+        *("--study-dir", studies.directory / "folder-refused"),
+        workers=8,
+        private_memory=320 << 20,
+    )
+    require(
+        [trial["status"] for trial in result["trials"]] == ["ok"] * 8
+        and SHORT.fullmatch(errors),
+        f"{[trial['status'] for trial in result['trials']]}, {errors}",
+    )
+
+
+def folder(studies):
+    """A study in a folder of its own has the same memory, and every part names these trials."""
+    for schedule in ("batches", "rolling"):
+        result, errors = studies.run(
+            "beside",
+            *("--schedule", schedule),
+            *("--study-dir", studies.directory / f"folder-beside-{schedule}"),
+        )
+        require(
+            (result["best_trial_id"], result["best_value"]) == (2, 100.0)
+            and "trials_out_of_room" not in result
+            and SHORT.sub("", errors, count=1) == "",
+            f"{schedule}: another winner: {result['best_trial_id']}, {errors}",
+        )
+    result, errors = studies.run(
+        "limit",
+        *("--study-dir", studies.directory / "folder-limit"),
+        PINEFORGE_MEMORY_LIMIT_BYTES="50000000",
+    )
+    require(
+        [trial["net_profit"] for trial in result["trials"]] == [50_000_000.0] * 8
+        and errors == "",
+        f"the user's limit: {[trial['net_profit'] for trial in result['trials']]}, {errors}",
+    )
+    # The trials that never have room are all in the first of two parts. The study names them in
+    # both, since the best trial is that of the whole study. Only the first one ends with 3.
+    study = studies.directory / "folder-never"
+    for part, code in ((1, 3), (2, 0)):
+        result, errors = studies.run(
+            "never", "--study-dir", study, "--max-trials", "4", exit_code=code
+        )
+        require(
+            result["trials_out_of_room"] == 3
+            and result["out_of_room_trial_ids"] == [1, 2, 3]
+            and result["trials_completed"] == 4 * part,
+            f"part {part} does not name the trials: {result}",
+        )
+        require(
+            SHORT.sub("", errors, count=1)
+            == f"pineforge-hpo-native: 3 of {4 * part} trials ended because memory or "
+            "disk space ran out; they are not ranked\n",
+            f"standard error of part {part}: {errors!r}",
+        )
+    info = json.loads(
+        subprocess.run(
+            [studies.native, "study", "info", study], stdout=subprocess.PIPE, check=True
+        ).stdout
+    )
+    require(
+        (info["trials_out_of_room"], info["out_of_room_trial_ids"]) == ("3", ["1", "2", "3"]),
+        f"study info: {info['trials_out_of_room']}, {info['out_of_room_trial_ids']}",
+    )
+
+
+def folder_stopped(studies):
+    """A trial that waits to run alone when its part ends isn't finished: the next part runs it."""
+    whole = studies.directory / "stopped-whole.jsonl"
+    studies.run("beside", "--trials-file", whole)
+    wanted = [json.loads(line) for line in whole.read_text().splitlines()]
+    batch, rolling = ("--batch-size", "8"), ("--schedule", "rolling")
+    wall = ("--max-wall-seconds", "2")
+    # The trial 2 waits as long as the trial 3 runs, and that one ends the part.
+    for name, schedule, stop, limits, reason, code, finished in (
+        ("signal", batch, "signal", (), "cancelled", 0, [0, 1, 3]),
+        ("rolling", rolling, "signal", (), "cancelled", 0, [0, 1, 3]),
+        ("deadline", batch, "2200", wall, "deadline", 0, [0, 1, 3]),
+        ("grace", batch, "9000", (*wall, "--wall-grace-seconds", "0"), "deadline", 3, [0, 1]),
+        ("timeout", batch, "9000", ("--trial-timeout-seconds", "1"), "trial_timeout", 3,
+         [0, 1, 3]),
+    ):
+        study = studies.directory / f"stopped-{name}"
+        part_rows = studies.directory / f"stopped-{name}.jsonl"
+        options = (*schedule, "--study-dir", study, "--trials-file", part_rows)
+        ids = []
+        for part, trials in ((1, 8), (2, 8 - len(finished))):
+            result, errors = studies.run(
+                "beside",
+                *(*options, "--max-trials", str(trials)),
+                *(limits if part == 1 else ()),
+                exit_code=code if part == 1 else 0,
+                **({"PFH_TEST_STOP": stop} if part == 1 else {}),
+            )
+            require(
+                "trials_out_of_room" not in result
+                and SHORT.sub("", errors, count=1) == "",
+                f"{name}, part {part}: a trial that has had one run of two is counted: {errors}",
+            )
+            lines = part_rows.read_text().splitlines()
+            ids.append([json.loads(line)["trial_id"] for line in lines])
+            if part == 1:
+                require(
+                    result["stop_reason"] == reason and result["trials_completed"] == len(ids[0]),
+                    f"{name}: {result['stop_reason']}, {result['trials_completed']}",
+                )
+        require(ids == [finished, [i for i in range(8) if i not in finished]], f"{name}: {ids}")
+        require(
+            (result["best_trial_id"], result["best_value"]) == (2, 100.0),
+            f"{name}: another winner: {result['best_trial_id']}",
+        )
+        lines = subprocess.run(
+            [studies.native, "study", "export", study], stdout=subprocess.PIPE, check=True
+        ).stdout.splitlines()
+        rows = [json.loads(line) for line in lines]
+        if name == "timeout":
+            require(rows[3]["status"] == "trial_timeout", f"the trial 3 ended: {rows[3]}")
+            rows[3] = wanted[3]
+        require(rows == wanted, f"{name}: other rows than those of one run")
+
+
 def main():
     native, strategy, older, *names = sys.argv[1:]
     cases = {
-        case.__name__: case for case in (beside, waits, refused, never, limit, bars)
+        case.__name__: case
+        for case in (
+            *(beside, waits, refused, never, limit, bars),
+            *(folder, folder_refused, folder_stopped),
+        )
     }
     failures = 0
     with tempfile.TemporaryDirectory(prefix="pfh-memory-") as directory:

@@ -10,8 +10,8 @@ best trial plus a complete trial table. TPE and grid also support explicit
 finite `without_replacement` and `exhaustive` candidate policies.
 
 Portfolio-facing data types and the generic custom C++ objective contract are
-present. Account aggregation, portfolio studies, persistence, and
-multi-objective search are not implemented.
+present. Account aggregation, portfolio studies, and multi-objective search are
+not implemented.
 
 Release 0.3.0 adds worker-independent logical batches, fixed-lag pipelining,
 and deterministic prefix pruning. Release 0.2.0 supplies terminal progress,
@@ -146,7 +146,7 @@ Near-term hardening:
 - add CI matrix coverage for Python package, C++ Release/Debug, and sanitizers;
 - measure scaling and deterministic ordering at larger worker counts.
 
-## Milestone 4 — adaptive optimizer slices complete; persistence next
+## Milestone 4 — adaptive optimizers and studies that go on: complete
 
 Implemented:
 
@@ -161,16 +161,16 @@ Implemented:
 - strict typed StudySpec config for TPE startup, EI candidate, gamma, prior, and
   constant-liar controls;
 - finite-policy StudySpec validation, deterministic remaining-candidate
-  fallback, pending/failed reservation semantics, and coverage provenance.
+  fallback, pending/failed reservation semantics, and coverage provenance;
+- studies that keep [their own folder](study-folder.md) and go on after a stop or
+  a crash with the same sampler, pruner and patience, on the settings, strategy
+  and datasets that the folder names, and commands that read, check, join and
+  export it.
 
 Still planned:
 
-- crash-safe checkpoint/resume;
-- immutable study, artifact, and dataset provenance in persisted state;
-- resumable pruning/cancellation state across process restarts;
 - additional CMA-ES/evolutionary evaluation only when study requirements justify
-  another optimizer;
-- result/query tools for long-running studies.
+  another optimizer.
 
 External optimizer evaluation criteria:
 
@@ -183,8 +183,8 @@ External optimizer evaluation criteria:
 
 dlib global search and single-objective TPE are the current adaptive native
 optimizers. The runner now provides prefix pruning independently of their
-estimators; durable storage, distributed coordination, and Pareto study
-features remain future work.
+estimators; distributed coordination and Pareto study features remain future
+work.
 
 ## Milestone 5 — multiple-strategy portfolio MVP: planned
 

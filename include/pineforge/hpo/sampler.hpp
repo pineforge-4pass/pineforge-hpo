@@ -4,7 +4,7 @@
 #include <cstddef>
 #include <memory>
 #include <optional>
-#include <random>
+#include <string>
 #include <vector>
 
 #include "pineforge/hpo/search_space.hpp"
@@ -53,6 +53,12 @@ class RandomSampler final : public Sampler {
 public:
     /// Constructs a random sampler; `max_candidates == 0` means unbounded generation.
     RandomSampler(SearchSpace space, std::uint64_t seed, std::uint64_t max_candidates = 0);
+    ~RandomSampler() override;
+
+    /// Constructs a second sampler that stands where @p other stands.
+    RandomSampler(const RandomSampler& other);
+    /// Takes over another sampler and the place where it stands.
+    RandomSampler& operator=(const RandomSampler& other);
 
     /// Samples one independent candidate, or returns `std::nullopt` at the configured limit.
     std::optional<Candidate> next() override;
@@ -63,12 +69,22 @@ public:
     /// Returns the reproducibility seed.
     std::uint64_t seed() const noexcept { return seed_; }
 
+    /// Returns the place where the sampler stands, as text that every platform reads.
+    std::string state() const;
+    /// Goes on from the place that state() gave. The space and the limit stay those of this
+    /// sampler.
+    /// @throws std::invalid_argument for a text that state() can't have given; the sampler then
+    /// stands where it stood.
+    void restore(const std::string& state);
+
 private:
+    struct Engine;
+
     SearchSpace space_;
     std::uint64_t seed_;
     std::uint64_t max_candidates_;
     std::uint64_t generated_ = 0;
-    std::mt19937_64 engine_;
+    std::unique_ptr<Engine> engine_;
 };
 
 /// Direction used to rank a scalar objective.
@@ -115,6 +131,28 @@ public:
     virtual std::optional<double> objective(std::uint64_t row) const = 0;
     /// Materializes one observation without retaining other candidate maps.
     WarmStartObservation observation(const SearchSpace& space, std::uint64_t row) const;
+};
+
+/// @brief The points of a finite search space that a sampler must not propose again, kept by its
+/// caller.
+///
+/// TpeSampler::reserve_in() takes one. The sampler calls it from its own public methods only, one
+/// call at a time.
+class ReservedPoints {
+public:
+    /// Releases the set.
+    virtual ~ReservedPoints() = default;
+    /// Returns whether the set holds the point with this SearchSpace::candidate_ordinal().
+    virtual bool contains(std::uint64_t ordinal) const = 0;
+    /// Takes a point in; false if the set held it already.
+    virtual bool insert(std::uint64_t ordinal) = 0;
+    /// Returns the number of points in the set.
+    virtual std::uint64_t size() const noexcept = 0;
+    /// Names points that contains() will be asked for next. A set that lies on a disk can look all
+    /// of them up at the same time. Doing nothing is right too.
+    virtual void expect(const std::vector<std::uint64_t>& ordinals) const {
+        static_cast<void>(ordinals);
+    }
 };
 
 /// Tuning parameters for the native product-density TPE implementation.
@@ -242,10 +280,34 @@ public:
     /// @throws std::logic_error if a candidate is outstanding.
     std::string sampler_state() const;
 
+    /// Keeps the points that a finite policy reserves in @p points instead of in a set of the
+    /// sampler's own. A point that is in it already is never proposed; warm_start() adds the
+    /// imported ones.
+    /// @throws std::invalid_argument for an empty pointer.
+    /// @throws std::logic_error if the sampler is not pristine or its policy reserves no points.
+    void reserve_in(std::shared_ptr<ReservedPoints> points);
+
+    /// Returns all that the next proposals depend on, as text that needs no earlier trial beside
+    /// it: generators, counters, the observations still in use with their values, and the
+    /// outstanding candidates. Only the points of a finite policy are missing; they are in the set
+    /// that reserve_in() named.
+    /// @throws std::logic_error for a finite policy without such a set.
+    std::string study_state() const;
+
+    /// Goes on from study_state() of a sampler with the same space, seed, direction, policy and
+    /// configuration. Its outstanding candidates are outstanding here.
+    /// @return true if every further proposal is the one that the other sampler would make, bit
+    /// for bit; false if another numeric build wrote the state, whose observations are used all
+    /// the same.
+    /// @throws std::invalid_argument for a text that is no such state; the sampler is unchanged.
+    /// @throws std::logic_error if the sampler is not pristine, or for a finite policy without
+    /// reserve_in().
+    bool restore_study_state(const std::string& state);
+
     /// Restores the seeded initial state and clears finite-space reservations.
     ///
     /// @throws std::logic_error while a candidate is outstanding, preventing a late pre-reset
-    /// result from being accepted after candidate IDs are reused.
+    /// result from being accepted after candidate IDs are reused, and after reserve_in().
     void reset() override;
     /// Returns the number of candidates issued since construction or reset.
     std::uint64_t generated() const noexcept override;

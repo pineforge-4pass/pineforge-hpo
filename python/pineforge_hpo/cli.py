@@ -1361,6 +1361,7 @@ def prepare_run(
     session_calendar: str | Path | None = None,
     output_dir: str | Path | None = None,
     window_plan: str | Path | None = None,
+    study_dir: str | Path | None = None,
     wrapper_launched: bool = False,
     producer_values_sink: Callable[[ProducerValues], None] | None = None,
     producer_identity_sink: Callable[[bytes], None] | None = None,
@@ -1380,12 +1381,18 @@ def prepare_run(
     results, and gives the argv of the native ``walk-forward``. Its planner library
     is the one beside the engine library of ``engine_root``, or ``window_plan``; both
     ways it must be the library that the artifact records.
+    ``study_dir`` is the folder of a study that is made in parts, forwarded as the
+    native ``--study-dir``. Then ``sampler.trials`` is the size of a part, and only
+    the native run compares it, and the older study of ``warm_start``, with the space.
     """
     if type(wrapper_launched) is not bool:
         raise CliError("wrapper_launched must be a bool")
+    # As a path an empty name is the current folder, and nobody meant that one.
+    if study_dir is not None and not str(study_dir):
+        raise CliError("--study-dir takes a folder")
     if wrapper_launched:
         _require_wrapper_codegen_identity()
-    if warm_start is not None:
+    if warm_start is not None and study_dir is None:
         preflight = load_study_spec(study_path, continuation=True)
         if preflight.sampler.kind == "dlib_global":
             raise WarmStartError(
@@ -1430,7 +1437,9 @@ def prepare_run(
         # A long JSON parent is not looked at here either: that takes as long as the run's own
         # reading of it, and the native runner refuses all of the above itself.
     study = load_study_spec(
-        study_path, require_files=True, continuation=warm_start is not None
+        study_path,
+        require_files=True,
+        continuation=warm_start is not None or study_dir is not None,
     )
     _require_matching_command(study, output_dir)
     symbol_options = _symbol_options(syminfo, session_calendar)
@@ -1519,6 +1528,8 @@ def prepare_run(
         )
     if warm_start is not None:
         command.extend(("--warm-start", str(Path(warm_start).expanduser().resolve())))
+    if study_dir is not None:
+        command.extend(("--study-dir", str(Path(study_dir).expanduser().resolve())))
     command.extend(symbol_options)
     if output_dir is not None:
         assert study.walk_forward is not None
@@ -2212,6 +2223,41 @@ def _inherited_fds(progress_fd: int | None) -> tuple[int, ...]:
     return (*descriptors, 5) if _is_jailed() else descriptors
 
 
+def _part_options(args: argparse.Namespace) -> list[str]:
+    """Native options of a part of a study in a folder, besides that folder."""
+    options: list[str] = []
+    if args.study_commit_seconds is not None:
+        options.extend(("--study-commit-seconds", str(args.study_commit_seconds)))
+    for name in ("keep_replaced", "no_join", "accept_new_strategy"):
+        if getattr(args, name):
+            options.append("--" + name.replace("_", "-"))
+    if args.tpe_history_switch is not None:
+        options.extend(("--tpe-history-switch", args.tpe_history_switch))
+    if args.study_dir is None and (options or args.max_trials is not None):
+        name = options[0] if options else "--max-trials"
+        raise _cli_error("hpo_cli_usage", {}, f"{name} requires --study-dir")
+    return options
+
+
+# The names that a study gives the files of its folder, also while it writes them.
+_STUDY_FILE = re.compile(
+    r"(study\.json|rows-\d+-\d+\.pfr|tried-\d+-\d+\.(bits|points)"
+    r"|state-\d+(-\d+)?\.json)(\.tmp)?"
+)
+
+
+def _refuse_study_file(study_dir: str, output: str) -> None:
+    """The native runner refuses this for the outputs that it writes, but not all are its own."""
+    path = Path(output).expanduser().resolve()
+    inside = path.parent == Path(study_dir).expanduser().resolve()
+    if inside and _STUDY_FILE.fullmatch(path.name):
+        raise _cli_error(
+            "hpo_cli_usage",
+            {},
+            f"--output must not name a file of the study itself: {output}",
+        )
+
+
 def _run(
     args: argparse.Namespace,
     *,
@@ -2224,7 +2270,13 @@ def _run(
     forwarded = _forwarded_options(args, args.trials_file)
     jailed = _is_jailed()
     inherited_fds = _inherited_fds(args.progress_fd)
-    study = load_study_spec(args.study, continuation=args.warm_start is not None)
+    part_options = _part_options(args)
+    if args.study_dir and args.output:
+        _refuse_study_file(args.study_dir, args.output)
+    study = load_study_spec(
+        args.study,
+        continuation=args.warm_start is not None or args.study_dir is not None,
+    )
     command, artifact = prepare_run(
         study.spec_path,
         args.engine_root,
@@ -2236,7 +2288,11 @@ def _run(
         symbol_feeds=args.symbol_feeds,
         syminfo=args.syminfo,
         session_calendar=args.session_calendar,
+        study_dir=args.study_dir,
     )
+    if args.max_trials is not None:
+        command[command.index("--max-trials") + 1] = str(args.max_trials)
+    command.extend(part_options)
     command.extend(forwarded)
     # None selects directory-free spools for jailed stdout-only runs.
     # Unjailed runs still honor non-empty TMPDIR without an alternate retry.
@@ -2444,6 +2500,15 @@ def _warm_encode(
     return subprocess.run(command, check=False).returncode
 
 
+def _study(
+    args: argparse.Namespace,
+    *,
+    publication_state: _PublicationState | None = None,
+) -> int:
+    command = [str(_resolve_native(args.native)), "study", *args.arguments]
+    return subprocess.run(command, check=False).returncode
+
+
 def _add_build_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--engine-root", help="pineforge-engine source/build tree")
     parser.add_argument("--cache-dir", help="content-addressed artifact cache")
@@ -2585,6 +2650,41 @@ def _parser() -> argparse.ArgumentParser:
         help="binary v2 blocks, parent fd-3 JSONL or complete result JSON",
     )
     run_parser.add_argument("--trials-file", help="write only new trials as JSONL")
+    run_parser.add_argument(
+        "--study-dir",
+        metavar="DIR",
+        help="make the next part of the study in the folder DIR, or begin one there",
+    )
+    run_parser.add_argument(
+        "--max-trials",
+        type=_uint64_argument,
+        metavar="N",
+        help="new trials of this part (default: sampler.trials)",
+    )
+    run_parser.add_argument(
+        "--study-commit-seconds",
+        type=float,
+        metavar="S",
+        help="time between two commits (native default: 60)",
+    )
+    run_parser.add_argument(
+        "--keep-replaced",
+        action="store_true",
+        help="leave files in DIR that others have replaced",
+    )
+    run_parser.add_argument(
+        "--no-join", action="store_true", help="put off joining small files"
+    )
+    run_parser.add_argument(
+        "--accept-new-strategy",
+        action="store_true",
+        help="go on with another build of the strategy",
+    )
+    run_parser.add_argument(
+        "--tpe-history-switch",
+        choices=("never",),
+        help="let the TPE sampler of a study in a folder keep every trial in its state",
+    )
     run_parser.set_defaults(handler=_run)
 
     walk_parser = commands.add_parser(
@@ -2631,6 +2731,19 @@ def _parser() -> argparse.ArgumentParser:
     )
     encode_parser.add_argument("--native", help="pineforge-hpo-native executable")
     encode_parser.set_defaults(handler=_warm_encode)
+    study_parser = commands.add_parser(
+        "study", help="inspect, plan, join or export a study that keeps its own folder"
+    )
+    study_parser.add_argument(
+        "--native", help="pineforge-hpo-native executable; goes in front of the action"
+    )
+    study_parser.add_argument(
+        "arguments",
+        nargs=argparse.REMAINDER,
+        metavar="{plan,check,join,info,export} DIR ...",
+        help="forwarded to the native command `study`",
+    )
+    study_parser.set_defaults(handler=_study)
     return parser
 
 

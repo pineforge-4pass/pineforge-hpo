@@ -13,6 +13,7 @@ samplers.
 - [README and quick start](../README.md)
 - [StudySpec v1](study-spec.md)
 - [Native walk-forward](native-walkforward.md)
+- [Studies that keep their own folder](study-folder.md)
 - [Stable failure codes and checked settings](failure-codes.md)
 - [Architecture](architecture.md)
 - [Deterministic batching and prefix pruning](batching.md)
@@ -142,12 +143,13 @@ Flags of the native `run`. A row says so when a study file or the Python `run` s
 | `--symbol-feeds FILE` | Release-harness JSON index for fixed other-symbol reads and for the chart's own bars of higher timeframes (`own_feeds`). CSV paths are relative to the index; values are validated/hashed once and installed into each fresh trial. Also accepted by `space-info` and `warm-encode`; overrides work.json's `symbol_feeds`. String-input search requires engine/codegen >= 1.1.0 metadata; `input.symbol` dimensions are refused (D7). |
 | `--trade-start-ms MS` | Unix milliseconds, as the option of the same name of the engine's report. The script runs and warms up on earlier bars, but its order commands have no effect there. A study file sets it as the dataset's `trade_start_ms`. |
 | `--aux-security-feed FILE`, `--aux-security-input-tf TF` | CSV bars of the chart's own symbol for the script's `request.security` calls, and their timeframe, as the options of the same names of the engine's report; both or neither. The timeframe must be finer than the chart's and divide it evenly. The chart and its fills stay on the chart's own bars. Values are validated/hashed once and installed into each fresh trial. A study file sets them as the dataset's `aux_security_feed` and `aux_security_input_tf`. |
-| `--progress-fd N` | An inherited writable descriptor receives one complete, flushed JSONL object per terminal trial, serialized by one writer in increasing trial-ID order. Objects use the unchanged terminal-trial schema regardless of final retention mode. Consumers must drain a pipe concurrently. |
+| `--progress-fd N` | An inherited writable descriptor receives one complete, flushed JSONL object per terminal trial, serialized by one writer in increasing trial-ID order. Objects use the unchanged terminal-trial schema regardless of final retention mode. With `--study-dir` every commit adds a row with the one member `study_commit`: the study's `study_id`, `next_id` and `trials`, the `files_added` and the names in `files_replaced`. A trial whose id lies below that `next_id` is in the study for good; the others can come again if the part is killed. Consumers must drain a pipe concurrently. |
 | `--max-wall-seconds S` | Positive finite study wall cap, measured from native initialization. Stops new worker claims and adaptive batches at S with `stop_reason: "deadline"`; `--wall-grace-seconds` bounds the drain after the wall cap. SIGTERM/SIGINT also stop new work; without a wall cap or per-trial timeout, a hung trial has no bound. A study file sets it as `execution.timeout_seconds`. |
 | `--fail-fast` | End the study at its first failed trial (`engine_error`, `objective_error`, `constraint_error` or `trial_error`) with `stop_reason: "trial_failed"` and exit 3, after the trials that were already proposed; see [Stopping at a failed trial](batching.md). A study file sets it as `execution.fail_fast`. |
-| `--wall-grace-seconds G` | Non-negative finite drain grace for the study wall cap; default 30, with 0 allowed. At S + G, if any trials are still active, record each as `trial_timeout` with `failure_code: "hpo_trial_timeout"`, retain `stop_reason: "deadline"` or an earlier `"cancelled"`, publish completed results and unfinished records, then `_exit(3)` without worker joins. Unstarted candidates are excluded. Has no effect without `--max-wall-seconds`. |
+| `--wall-grace-seconds G` | Non-negative finite drain grace for the study wall cap; default 30, with 0 allowed. At S + G, if any trials are still active, record each as `trial_timeout` with `failure_code: "hpo_trial_timeout"`, retain `stop_reason: "deadline"` or an earlier `"cancelled"`, publish completed results and unfinished records, then `_exit(3)` without worker joins. With `--study-dir` these trials get no record, and the next part of the study runs them. Unstarted candidates are excluded. Has no effect without `--max-wall-seconds`. |
 | `--record-metric PATH` | Repeatable extra metric path, validated before the first trial. Keys preserve expression spelling, including aliases, and unavailable values are `null`. |
 | `--trial-timeout-seconds T` | Positive finite per-trial wall cap, starting at worker claim. On the first expiry, record one `trial_timeout`, flush progress and final JSON from terminal trials, and `_exit(3)` without joining any hung worker. Other in-flight/unstarted trials are excluded. |
+| `--study-dir DIR` | Makes `--max-trials N` new trials of the study that lies in the folder `DIR`, or begins one there. With it come `--study-commit-seconds S`, `--keep-replaced`, `--no-join`, `--accept-new-strategy` and `--tpe-history-switch never`. The Python `run` has the same options, and `prepare_run` the argument `study_dir`; a study file has none of them. See [Studies that keep their own folder](study-folder.md). |
 
 Behavior change: a study with a wall cap whose in-flight trials outlast the default grace
 of 30 seconds now exits 3 with those trials recorded as timeouts; users with long trials
@@ -268,6 +270,7 @@ follow their maximum, independent of block/row ordering.
 | `warm-encode --spec STUDY --input JSON --output WARM [--block-trials N]` | Native converter, also exposed by the Python CLI; converts complete result JSON, trial arrays or JSONL. `N` is positive; omit it for one block. No plugin, data or strategy compilation. |
 | `space-info --spec STUDY --warm-start WARM` | Existing four-field response, using the read-only mapped loader and an exact tried-vector index. |
 | Native `space-info ... --warm-details` | Adds `warm_trials`, `next_id`, `completed` and `feasible`, without hashing the payload. Add `--warm-digest` to request exact-input `source_sha256`. |
+| `study info`, `plan`, `check`, `join` or `export`, then `DIR` | Say what the folder of a study holds and what its next part needs, read its files from end to end, join small ones, or print its rows as JSON lines. Also exposed by the Python CLI. See [Studies that keep their own folder](study-folder.md). |
 | Python `warm_start_metadata(study, file, native=...)` | Preflight of a parent. Binary files, and JSON files above 32 MiB, need the native executable, not a compiler or engine plugin. |
 | Python `encode_warm_block(study, trials, sampler_state=None)` | Returns validated rows sorted by ID; the optional keyword-only checkpoint appends a state block. |
 | Python `write_warm_block(stream, study, trials, sampler_state=None)` | Writes rows and optional state to a binary stream and returns its byte count. Concatenate chunks without separators. |
@@ -340,7 +343,7 @@ study are accepted there and have no effect.
 | 1 | Existing ordinary initialization/I/O/StudySpec error. |
 | 2 | Existing no-feasible-new-trial result. |
 | 3 | Existing native hard trial-timeout exit; unchanged. |
-| 4 | `warm-start incompatible: ...`: mismatched space/objective, unsupported sampler, unknown status or invalid/incomplete parent. |
+| 4 | `warm-start incompatible: ...`: mismatched space/objective, unsupported sampler, unknown status or invalid/incomplete parent. With `--study-dir` also a folder whose study was made with other settings. |
 | 5 | `space exhausted: ...`: every finite vector has been tried. |
 
 ### Result and terminal-trial fields
@@ -546,7 +549,8 @@ options and are not passed to the native command.
 - `--max-trials 0 --max-wall-seconds 3600` runs adaptive sampling without a trial
   cap. `trials_requested: 0` denotes this deadline-only budget. New work stops at
   3600 seconds; if any trial remains active at 3600 + `--wall-grace-seconds`,
-  the watchdog publishes the completed trials and unfinished timeout records, then exits 3.
+  the watchdog publishes the completed trials and, without `--study-dir`, unfinished timeout
+  records, then exits 3.
 
 The fd progress stream is the complete billing record, not the retained final
 list. Each line still has `trial_id`, `status`, `feasible`, `objective`,

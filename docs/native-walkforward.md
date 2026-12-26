@@ -112,8 +112,8 @@ test isn't held against them.
 Over a long file with very many short tests, these warm-ups can take longer than the searches, and
 a number helps then. It has to be large enough: what the strategy requests from other timeframes
 begins with the first warm-up bar, just as it begins with the first row in a plain run, and while
-an average of a longer timeframe lacks bars, a script may not trade at all. 5000 bars of five
-minutes are 17 days, too few for a daily average of 30.
+an average of a longer timeframe lacks bars, a script may not trade at all. On a market that never
+closes, 5000 bars of five minutes are 17 days, too few for a daily average of 30.
 
 The engine runs a chart bar once it knows that the bar has ended: by its last row, by the days that
 the market lists, or by the first row of a later bar. The last bar of a test can have none of these,
@@ -183,10 +183,11 @@ in `summary`; that weighs more in a short test than in a long training.
 
 ### What a walk-forward doesn't take
 
-`--trade-start-ms`, because every window has its own start of trading; `--warm-start`, because every
-window searches from the beginning; `--output` and `--trials-file`, because the results go into the
-folder; `--scheduler-stats`; and a sampler without `--max-trials` other than `grid` and
-`candidates`, because `--max-wall-seconds` is for all windows together. An artifact without a
+`--trade-start-ms`, because every window has its own start of trading; `--warm-start` and
+`--study-dir`, because every window searches from the beginning in a study of its own; `--output`
+and `--trials-file`, because the results go into the folder; `--scheduler-stats`; and a sampler
+without `--max-trials` other than `grid` and `candidates`, because `--max-wall-seconds` is for all
+windows together. An artifact without a
 planner library is refused with `hpo_walkforward_unavailable`; see
 [failure codes](failure-codes.md).
 
@@ -264,7 +265,8 @@ A program that shows a walk-forward reads them in this order:
 
 `walk-forward.json` and `test.json` are replaced as a whole, so a reader finds the old one or the
 new one, never half of one. While the command runs, `walk-forward.json` is written anew every few
-seconds, or more seldom when it has got long. The rows of a window reach `curve.jsonl` and
+seconds, or more seldom when it has got long. So at `window_finished` a window has its `test.json`,
+and `walk-forward.json` can follow some seconds later. The rows of a window reach `curve.jsonl` and
 `trades.jsonl` before its `test.json`. A program that reads along while the command runs therefore
 leaves out the rows of a window that isn't finished in `walk-forward.json`. After a kill `status`
 stays `running`, and the last finished windows can be missing there; the same command finds them by

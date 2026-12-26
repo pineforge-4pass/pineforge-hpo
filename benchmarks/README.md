@@ -13,6 +13,7 @@ part of the normal build.
 | [`scaling/`](scaling/README.md) | History-flat acquisition, million-trial outputs, and pinned quality replay | Active |
 | [`warm/`](warm/README.md) | Binary warm-load resources and actual v0.5 JSON bitwise continuation | Active |
 | [`noreplay/`](noreplay/README.md) | No-replay continuation, exact full-history multicore fit, checkpoint equivalence | Active |
+| [`study_folder/`](study_folder/README.md) | What a part of a study in a folder costs behind 10,000, 1,000,000 and 100,000,000 trials | Active |
 
 The Optuna suite includes continuous, non-separable, mixed-type, log-scale, and
 million-candidate discrete objectives. Its checked-in

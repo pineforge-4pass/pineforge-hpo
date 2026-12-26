@@ -58,6 +58,7 @@ if(PINEFORGE_HPO_ENABLE_SANITIZERS AND PINEFORGE_HPO_ENABLE_THREAD_SANITIZER)
     message(FATAL_ERROR "AddressSanitizer/UBSan and ThreadSanitizer need separate builds")
 endif()
 option(PINEFORGE_HPO_BUILD_BATCH_BENCHMARK "Build prefix/stream parity benchmark" OFF)
+option(PINEFORGE_HPO_BUILD_STUDY_BENCHMARK "Build the maker of large study folders" OFF)
 option(PINEFORGE_HPO_USE_SYSTEM_DLIB
     "Use an installed dlib 20.0.1 package instead of the pinned source archive" OFF)
 
@@ -344,6 +345,20 @@ if(PINEFORGE_HPO_BUILD_BATCH_BENCHMARK)
     add_executable(pineforge_hpo_compare_rungs benchmarks/batching/compare_rungs.cpp)
     target_link_libraries(pineforge_hpo_compare_rungs PRIVATE PineForgeHPO::engine_adapter)
     target_compile_options(pineforge_hpo_compare_rungs PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+if(PINEFORGE_HPO_BUILD_STUDY_BENCHMARK)
+    # It takes the runner's source in, so it is built as the runner is.
+    add_executable(pineforge_hpo_fill_study
+        benchmarks/study_folder/fill.cpp ${PINEFORGE_HPO_CLI_SOURCES})
+    target_compile_definitions(pineforge_hpo_fill_study PRIVATE
+        PINEFORGE_HPO_VERSION="${PINEFORGE_HPO_VERSION}")
+    target_include_directories(pineforge_hpo_fill_study PRIVATE
+        "${PFH_RETURN_STATS_IDENTITY_DIRECTORY}")
+    target_link_libraries(pineforge_hpo_fill_study PRIVATE
+        PineForgeHPO::engine_adapter Threads::Threads ${CMAKE_DL_LIBS})
+    add_dependencies(pineforge_hpo_fill_study ${PFH_RETURN_STATS_IDENTITY_TARGET})
+    target_compile_options(pineforge_hpo_fill_study PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
 if(PINEFORGE_HPO_BUILD_EXAMPLES)

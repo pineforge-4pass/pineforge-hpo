@@ -1,9 +1,13 @@
 #include "pineforge/hpo/sampler.hpp"
 #include <pineforge/hpo/error.hpp>
 
+#include "mt19937_64.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <locale>
+#include <sstream>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -90,14 +94,15 @@ double real_at(const RealDimension& dimension, std::uint64_t index) {
     return decoded;
 }
 
-std::uint64_t bounded_random(std::mt19937_64& engine, std::uint64_t bound) {
+std::uint64_t bounded_random(detail::Mt19937_64& engine, std::uint64_t bound) {
     if (bound == 0) {
         throw TypedHpoError<std::invalid_argument>(
             "hpo_study_spec_invalid", {{"reason", "sampler"}}, "random bound must be positive");
     }
     // Rejection sampling avoids modulo bias while depending only on the
-    // standardized mt19937_64 output, rather than implementation-specific
-    // std::uniform_*_distribution behavior.
+    // standardized mt19937_64 output, which this generator gives with a
+    // state that every platform can read, rather than on
+    // implementation-specific std::uniform_*_distribution behavior.
     const std::uint64_t threshold = (0U - bound) % bound;
     while (true) {
         const std::uint64_t value = engine();
@@ -107,7 +112,7 @@ std::uint64_t bounded_random(std::mt19937_64& engine, std::uint64_t bound) {
     }
 }
 
-double unit_random(std::mt19937_64& engine) {
+double unit_random(detail::Mt19937_64& engine) {
     constexpr double kInverse53 = 1.0 / 9007199254740992.0;
     return static_cast<double>(engine() >> 11U) * kInverse53;
 }
@@ -197,14 +202,37 @@ void GridSampler::reset() {
     generated_ = 0;
 }
 
+struct RandomSampler::Engine : detail::Mt19937_64 {
+    using detail::Mt19937_64::Mt19937_64;
+};
+
 RandomSampler::RandomSampler(SearchSpace space, std::uint64_t seed, std::uint64_t max_candidates)
-    : space_(std::move(space)), seed_(seed), max_candidates_(max_candidates), engine_(seed) {}
+    : space_(std::move(space)), seed_(seed), max_candidates_(max_candidates),
+      engine_(std::make_unique<Engine>(seed)) {}
+
+RandomSampler::~RandomSampler() = default;
+
+RandomSampler::RandomSampler(const RandomSampler& other)
+    : Sampler(other), space_(other.space_), seed_(other.seed_),
+      max_candidates_(other.max_candidates_), generated_(other.generated_),
+      engine_(std::make_unique<Engine>(*other.engine_)) {}
+
+RandomSampler& RandomSampler::operator=(const RandomSampler& other) {
+    auto engine = std::make_unique<Engine>(*other.engine_);
+    space_ = other.space_;
+    seed_ = other.seed_;
+    max_candidates_ = other.max_candidates_;
+    generated_ = other.generated_;
+    engine_ = std::move(engine);
+    return *this;
+}
 
 std::optional<Candidate> RandomSampler::next() {
     if (max_candidates_ != 0 && generated_ >= max_candidates_) {
         return std::nullopt;
     }
 
+    detail::Mt19937_64& engine = *engine_;
     Candidate candidate;
     candidate.id = generated_;
     for (const auto& dimension : space_.dimensions()) {
@@ -213,20 +241,20 @@ std::optional<Candidate> RandomSampler::next() {
                 using T = std::decay_t<decltype(item)>;
                 if constexpr (std::is_same_v<T, IntegerDimension>) {
                     if (item.log()) {
-                        return sample_log_integer(item, unit_random(engine_));
+                        return sample_log_integer(item, unit_random(engine));
                     }
-                    return integer_at(item, bounded_random(engine_, integer_count(item)));
+                    return integer_at(item, bounded_random(engine, integer_count(item)));
                 } else if constexpr (std::is_same_v<T, RealDimension>) {
                     if (item.log()) {
-                        return sample_log_real(item, unit_random(engine_));
+                        return sample_log_real(item, unit_random(engine));
                     }
                     if (item.step().has_value()) {
-                        return real_at(item, bounded_random(engine_, real_grid_count(item)));
+                        return real_at(item, bounded_random(engine, real_grid_count(item)));
                     }
                     if (item.low() == item.high()) {
                         return item.low();
                     }
-                    const double unit = unit_random(engine_);
+                    const double unit = unit_random(engine);
                     double sampled = item.low() + (item.high() - item.low()) * unit;
                     if (!std::isfinite(sampled)) {
                         sampled = item.low() * (1.0 - unit) + item.high() * unit;
@@ -236,10 +264,10 @@ std::optional<Candidate> RandomSampler::next() {
                     }
                     return sampled;
                 } else if constexpr (std::is_same_v<T, BooleanDimension>) {
-                    return bounded_random(engine_, 2) != 0;
+                    return bounded_random(engine, 2) != 0;
                 } else {
                     return item.choices()[static_cast<std::size_t>(
-                        bounded_random(engine_, item.choices().size()))];
+                        bounded_random(engine, item.choices().size()))];
                 }
             },
             dimension);
@@ -250,8 +278,32 @@ std::optional<Candidate> RandomSampler::next() {
 }
 
 void RandomSampler::reset() {
-    engine_.seed(seed_);
+    engine_->seed(seed_);
     generated_ = 0;
+}
+
+std::string RandomSampler::state() const {
+    std::ostringstream output;
+    output.imbue(std::locale::classic());
+    output << generated_ << ' ';
+    engine_->write(output);
+    return output.str();
+}
+
+void RandomSampler::restore(const std::string& state) {
+    RandomSampler restored(space_, seed_, max_candidates_);
+    std::istringstream input(state);
+    input.imbue(std::locale::classic());
+    input >> restored.generated_;
+    restored.engine_->read(input);
+    // What is read has to give the same text again, so nothing is overlooked.
+    if (restored.state() != state) {
+        throw TypedHpoError<std::invalid_argument>(
+            "hpo_study_spec_invalid", {{"reason", "sampler"}},
+            "the text isn't a state of the random sampler");
+    }
+    generated_ = restored.generated_;
+    engine_ = std::move(restored.engine_);
 }
 
 }  // namespace pineforge::hpo

@@ -592,12 +592,14 @@ class WalkForwardTests(unittest.TestCase):
         no_parent = "every window searches from the beginning"
         no_output = "its results go into --output-dir"
         no_trials_file = "the trials of every window go into --output-dir"
+        no_study_dir = "every window has a study of its own"
         no_such_chart = "no `60` chart can be built from a price file of `240` bars"
         for options, code, sentence in (
             (("--trade-start-ms", "0"), usage, no_trade_start),
             (("--warm-start", "parent.json"), usage, no_parent),
             (("--output", "study.json"), usage, no_output),
             (("--trials-file", "trials.jsonl"), usage, no_trials_file),
+            (("--study-dir", str(self.directory / "study")), usage, no_study_dir),
             (("--wf-warmup-bars", "1000000000"), usage, "takes 0 to 999999999 bars"),
             (chart, "hpo_walkforward_plan_refused", no_such_chart),
         ):

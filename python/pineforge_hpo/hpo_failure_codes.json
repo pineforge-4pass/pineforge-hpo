@@ -348,6 +348,127 @@
       ],
       "since": "0.10.0"
     },
+    "hpo_study_disk_full": {
+      "class": "resource",
+      "retryable": true,
+      "args": {},
+      "templates": [
+        "There is no room on the disk for the study folder."
+      ],
+      "since": "2.0.4"
+    },
+    "hpo_study_file_damaged": {
+      "class": "continuation",
+      "retryable": false,
+      "args": {},
+      "templates": [
+        "A file of the study folder is damaged."
+      ],
+      "since": "2.0.4"
+    },
+    "hpo_study_file_missing": {
+      "class": "continuation",
+      "retryable": false,
+      "args": {},
+      "templates": [
+        "A file of the study folder is missing."
+      ],
+      "since": "2.0.4"
+    },
+    "hpo_study_format_unsupported": {
+      "class": "continuation",
+      "retryable": false,
+      "args": {},
+      "templates": [
+        "This version doesn't know the format of the study folder."
+      ],
+      "since": "2.0.4"
+    },
+    "hpo_study_identity_mismatch": {
+      "class": "continuation",
+      "retryable": false,
+      "args": {
+        "member": {
+          "kind": "string",
+          "values": [
+            "bar_magnifier",
+            "batch_lag",
+            "batch_size",
+            "candidate_list",
+            "candidate_policy",
+            "chart_bars",
+            "chart_timezone",
+            "constraints",
+            "direction",
+            "evaluation_policy",
+            "finer_bars",
+            "fixed_inputs",
+            "input_timeframe",
+            "objective",
+            "pbo_blocks",
+            "pruner",
+            "recorded_metrics",
+            "sampler",
+            "sampler_settings",
+            "schedule",
+            "script_timeframe",
+            "search_space",
+            "seed",
+            "session_calendar",
+            "strategy",
+            "strategy_overrides",
+            "symbol_facts",
+            "symbol_feeds",
+            "trade_start",
+            "warm_start"
+          ]
+        }
+      },
+      "templates": [
+        "The study folder holds a study that was made with other settings ({member})."
+      ],
+      "since": "2.0.4"
+    },
+    "hpo_study_ids_exhausted": {
+      "class": "continuation",
+      "retryable": false,
+      "args": {},
+      "templates": [
+        "The study has used up all trial ids."
+      ],
+      "since": "2.0.4"
+    },
+    "hpo_study_io_failed": {
+      "class": "resource",
+      "retryable": true,
+      "args": {
+        "operation": {
+          "kind": "string",
+          "values": [
+            "create",
+            "lock",
+            "open",
+            "read",
+            "rename",
+            "sync",
+            "write"
+          ]
+        }
+      },
+      "templates": [
+        "The study folder could not be used ({operation})."
+      ],
+      "since": "2.0.4"
+    },
+    "hpo_study_locked": {
+      "class": "resource",
+      "retryable": true,
+      "args": {},
+      "templates": [
+        "Another program is at work in the study folder."
+      ],
+      "since": "2.0.4"
+    },
     "hpo_study_spec_invalid": {
       "class": "request",
       "retryable": false,

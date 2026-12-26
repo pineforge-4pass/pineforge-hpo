@@ -197,18 +197,19 @@ def counted(studies):
 
 def limited(studies):
     """A time limit ends the runs that are at work, and the study still collects them."""
-    completed = subprocess.run(
-        studies.command("endless", 8, WORKERS, "--trial-timeout-seconds", "1"),
-        capture_output=True,
-        text=True,
-        env=studies.environment,
-    )
-    require(
-        completed.returncode == 3
-        and json.loads(completed.stdout)["stop_reason"] == "trial_timeout",
-        f"exit {completed.returncode}: {completed.stderr}{completed.stdout[:2000]}",
-    )
-    require(studies.collected() == 0, "ended processes that nobody has waited for")
+    for folder in ((), ("--study-dir", str(studies.directory / "study"))):
+        completed = subprocess.run(
+            studies.command("endless", 8, WORKERS, "--trial-timeout-seconds", "1", *folder),
+            capture_output=True,
+            text=True,
+            env=studies.environment,
+        )
+        require(
+            completed.returncode == 3
+            and json.loads(completed.stdout)["stop_reason"] == "trial_timeout",
+            f"exit {completed.returncode}: {completed.stderr}{completed.stdout[:2000]}",
+        )
+        require(studies.collected() == 0, "ended processes that nobody has waited for")
 
 
 def between(studies):

@@ -156,6 +156,21 @@ therefore includes the typed ID while both exception `what()` views remain
 unchanged. The unissued-trial and internal entries each preserve both legacy
 message variants.
 
+A study that keeps its own folder (`docs/study-folder.md`) refuses with these codes, all new
+in this version. The message names the file; a file name is no argument, since it isn't from a
+closed list. The first one ends the native CLI with exit code 4, the others with 1.
+
+| Code | Class | Retryable | When |
+| --- | --- | --- | --- |
+| `hpo_study_identity_mismatch` | `continuation` | no | the study was made with other settings; `member` is the first one that differs, and the message names all of them with both values |
+| `hpo_study_ids_exhausted` | `continuation` | no | the study has used up all trial ids |
+| `hpo_study_format_unsupported` | `continuation` | no | `study.json` or the state has a format that this version doesn't know |
+| `hpo_study_file_missing` | `continuation` | no | a file that is needed isn't in the folder |
+| `hpo_study_file_damaged` | `continuation` | no | a file isn't byte for byte the one that `study.json` names |
+| `hpo_study_locked` | `resource` | yes | another program is at work in the folder |
+| `hpo_study_disk_full` | `resource` | yes | there is no room on the disk; the study of the last commit stays |
+| `hpo_study_io_failed` | `resource` | yes | the system refused the `operation` `create`, `lock`, `open`, `read`, `rename`, `sync` or `write` |
+
 The native CLI reports `hpo_seccomp_unavailable`, class `environment`,
 `retryable: false`, when the requested seccomp layer cannot be installed. Its one
 closed string argument, `reason`, is `architecture`, `filter`, `headers`, `kernel`,
