@@ -124,6 +124,8 @@ inline detail::Json study_info(const Study& study) {
     out.members["trials_by_status"] = study.trials_by_status;
     out.members["trials_out_of_room"] = decimal_json(study.out_of_room.trials);
     out.members["out_of_room_trial_ids"] = study.out_of_room.ids_json();
+    if (!study.engine_warnings.empty())
+        out.members["engine_warnings"] = study.engine_warnings.json(decimal_json);
     out.members["best"] = study.best;
     out.members["identity"] = study.identity;
     out.members["strategies"] = study.strategies;

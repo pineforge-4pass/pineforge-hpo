@@ -234,6 +234,8 @@ struct TrialExecutionResult {
     std::optional<std::string> error_args;
     /// Detached report populated when execution succeeds.
     ReportSnapshot report;
+    /// What the engine warns of in a run that succeeded, see StrategyPlugin::run_warnings().
+    std::string warnings;
 
     /// Returns whether status is TrialExecutionStatus::kSucceeded.
     bool succeeded() const noexcept { return status == TrialExecutionStatus::kSucceeded; }

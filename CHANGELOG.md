@@ -74,6 +74,19 @@
   than 64 KiB by then.
 - `pineforge-hpo run` shows the warning that some facts of another symbol, those in its
   `_pineforge_runner_syminfo`, have no effect. Before, only the native runner did.
+- A search shows what the engine warns of in its trials, such as that the script asks for bars that
+  nobody gave: each warning once on standard error, and in the new member `engine_warnings` with the
+  number of trials that had it and whether the best one is among them. Walk-forward does the same
+  for its tests. Before, a search named a best trial and kept the warnings to itself. For C++
+  callers, `StrategyPlugin` gains `run_warnings()`, and the results of a trial and of a selected
+  evaluation gain `warnings`.
+- A price file with times in seconds, microseconds or nanoseconds is refused with the way out, and
+  so is one with finer bars or with those of another symbol, and a start of trading
+  (`trade_start_ms`) in such a unit. Before, the script got wrong dates, and the start had no
+  effect. For C++ callers, `Dataset::load_csv()` takes the timeframe of the bars as well.
+- When a study names a compiled strategy (`artifact`) with another engine inside than the one that
+  is installed, `pineforge-hpo run` and `walk-forward` say so on standard error and go on. Before,
+  the older engine did the work without a word.
 
 ## 2.0.2 (2026-12-25)
 

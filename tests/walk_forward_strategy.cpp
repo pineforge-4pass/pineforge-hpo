@@ -16,6 +16,8 @@
 //   EndRun       name of a run that ends its own process with the signal EndSignal, 6 without it.
 //                With a BreakMark it does so only once, as above
 //   PlaceMark    a file that gets a line with the name of every run that has a process of its own
+//   Warn         the engine's list of warnings after a run whose name begins with WarnRun, for
+//                every Length or for WarnLength only
 // A run over a selected window is called test:MS after the window's start, every other run train:MS
 // after the opening time of the last row that it was given.
 #include <pineforge/execution_observer.h>
@@ -63,6 +65,7 @@ struct Strategy {
     std::string error;
     std::string code = "strategy_runtime_error";
     std::string arguments = "{}";
+    std::string warnings = "[]";
 
     std::string text(const char* name, const char* without = "") const {
         const auto found = inputs.find(name);
@@ -365,13 +368,18 @@ PF_API void run_backtest_full(pf_strategy_t handle, pf_bar_t* rows, int count,
     Strategy& strategy = of(handle);
     try {
         const std::string timeframe = *script_timeframe ? script_timeframe : input_timeframe;
-        disturb(strategy,
-                strategy.window ? "test:" + std::to_string(strategy.window->start_ms)
-                                : "train:" + std::to_string(rows[count - 1].timestamp));
+        const std::string run = strategy.window
+            ? "test:" + std::to_string(strategy.window->start_ms)
+            : "train:" + std::to_string(rows[count - 1].timestamp);
+        disturb(strategy, run);
         const auto chart = chart_of(rows, count, length_ms(timeframe));
         count_bars(strategy, rows, count, chart, *report);
         trade(strategy, chart, *report);
         tell_observer(strategy);
+        const std::string length = strategy.text("Length");
+        if (run.rfind(strategy.text("WarnRun"), 0) == 0 &&
+            strategy.text("WarnLength", length.c_str()) == length)
+            strategy.warnings = strategy.text("Warn", "[]");
     } catch (const std::exception& error) {
         strategy.error = error.what();
     }
@@ -393,6 +401,16 @@ PF_API const char* strategy_get_last_error_args(pf_strategy_t strategy) {
 }
 PF_API int strategy_last_run_status(pf_strategy_t strategy) {
     return of(strategy).error.empty() ? 0 : 1;
+}
+// The engine can cut the text anywhere.
+PF_API int strategy_write_run_warnings_v1(pf_strategy_t strategy,
+                                          int (*write)(void*, const char*, std::uint64_t),
+                                          void* context) {
+    const std::string& text = of(strategy).warnings;
+    int answer = 0;
+    for (std::size_t at = 0; answer == 0 && at < text.size(); at += 3)
+        answer = write(context, text.data() + at, std::min<std::size_t>(3, text.size() - at));
+    return answer;
 }
 
 PF_API const char* strategy_closed_trade_entry_id(pf_strategy_t strategy, int index) {

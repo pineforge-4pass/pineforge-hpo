@@ -185,12 +185,13 @@ int main(int argc, char** argv) {
             require(single.size() == 1 && single.data()[0].timestamp == csv.data()[0].timestamp,
                     "single-record endpoints differ");
         });
-        test("binary_signed_int64_timestamp_endpoints", [&] {
-            const auto wide = Dataset::load_bin(directory / "int64-timestamps.bin");
+        test("binary_timestamp_endpoints", [&] {
+            // From 2100 on a time counts as one in microseconds.
+            const auto wide = Dataset::load_bin(directory / "endpoint-timestamps.bin");
             require(wide.size() == 2 &&
                         wide.data()[0].timestamp == std::numeric_limits<std::int64_t>::min() &&
-                        wide.data()[1].timestamp == std::numeric_limits<std::int64_t>::max(),
-                    "int64 endpoints differ");
+                        wide.data()[1].timestamp == 4'102'444'799'999,
+                    "timestamp endpoints differ");
         });
         test("binary_sidecar_mode_skips_only_digest_comparison", [&] {
             const auto mapped = Dataset::load_bin(directory / "digest-mismatch.bin",

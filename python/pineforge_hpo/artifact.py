@@ -348,6 +348,23 @@ def _read_define(text: str, name: str) -> str | None:
     return None
 
 
+def engine_version(root: Path) -> str:
+    """The version of the engine in ``root``; empty when nothing there names it."""
+    version_file = root / "VERSION"
+    if version_file.is_file():
+        version = version_file.read_text(encoding="utf-8").strip()
+        if version:
+            return version
+    for include_dir in (root / "build" / "include", root / "include"):
+        header = include_dir / "pineforge" / "version.h"
+        if header.is_file():
+            text = _read_text(header, "engine version header")
+            version = _read_define(text, "PINEFORGE_VERSION_STRING")
+            if version:
+                return version
+    return ""
+
+
 def _default_cache_dir() -> Path:
     base = os.environ.get("XDG_CACHE_HOME")
     if base:
@@ -1189,28 +1206,7 @@ class ArtifactBuilder:
                 "configuration", f"cannot find libpineforge.a; checked: {joined}"
             )
 
-        version_file = root / "VERSION"
-        version = (
-            version_file.read_text(encoding="utf-8").strip()
-            if version_file.is_file()
-            else ""
-        )
-        if not version:
-            version_headers = (
-                build_include / "pineforge" / "version.h",
-                source_include / "pineforge" / "version.h",
-            )
-            for version_header in version_headers:
-                if version_header.is_file():
-                    version = (
-                        _read_define(
-                            _read_text(version_header, "engine version header"),
-                            "PINEFORGE_VERSION_STRING",
-                        )
-                        or ""
-                    )
-                    if version:
-                        break
+        version = engine_version(root)
         if not version:
             raise ArtifactBuildError(
                 "configuration", f"cannot determine engine version: {root}"

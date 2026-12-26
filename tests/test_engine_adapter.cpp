@@ -583,7 +583,7 @@ PF_API void PFH_FAKE_BACKTEST(pf_strategy_t strategy,
         for (int index = 0; index < bar_count; ++index) {
             const auto& bar = bars[index];
             score += bar.open + 2 * bar.high + 3 * bar.low + 4 * bar.close +
-                     5 * bar.volume + static_cast<double>(bar.timestamp) / 1e12;
+                     5 * bar.volume + static_cast<double>(bar.timestamp) / 1e11;
         }
     }
 

@@ -219,6 +219,8 @@ struct TrialRecord {
     // Moment vectors are constructed only for a requested completed full window.
     std::optional<pfh::ReturnBlockMoments> return_blocks;
     std::shared_ptr<const pfh::ReturnBlockLayout> return_block_layout;
+    // What the engine warns of in the trial's last run. The study counts it; no row has it.
+    std::string warnings;
 };
 
 static_assert(std::atomic<bool>::is_always_lock_free);
@@ -1586,6 +1588,7 @@ public:
         counts = session.by_status();
         out_of_room = session.out_of_room().trials;
         out_of_room_ids = session.out_of_room().ids;
+        engine_warnings = session.engine_warnings();
         objective_coverage = session.objective_coverage();
         best_trial_id.reset();
         best_value.reset();
@@ -1615,6 +1618,7 @@ public:
             if (out_of_room_ids.size() < max_out_of_room_ids)
                 out_of_room_ids.push_back(record.trial_id);
         }
+        engine_warnings.add(record.trial_id, record.warnings);
         objective_coverage = objective_coverage &&
             (record.status == "ok" || record.status == "constraint_violation");
         if (finite_ && (options_.warm_history || (options_.sampler != "grid" &&
@@ -1629,6 +1633,7 @@ public:
             (*record.objective == *best_value && record.trial_id < *best_trial_id)) {
             best_trial_id = record.trial_id;
             best_value = record.objective;
+            engine_warnings.name_best(record.warnings);
         }
         const auto compare = [&](const TrialRecord& left, const TrialRecord& right) {
             if (*left.objective != *right.objective)
@@ -1703,6 +1708,7 @@ public:
     static constexpr std::size_t max_out_of_room_ids = 100;
     std::uint64_t out_of_room = 0;
     std::vector<std::uint64_t> out_of_room_ids;
+    EngineWarnings engine_warnings;
     bool objective_coverage = true;
     std::optional<std::uint64_t> best_trial_id;
     std::optional<double> best_value;
@@ -2247,6 +2253,32 @@ pfh::MetricMap collect_metrics(const pfh::ReportSnapshot& report,
     return metrics;
 }
 
+// A start of trading in seconds lies before every bar, so it would do nothing, and one in
+// microseconds or nanoseconds behind them, so no trial would trade.
+void check_trade_start(std::int64_t start_ms, const pfh::Dataset& prices) {
+    constexpr std::int64_t kMost = std::numeric_limits<std::int64_t>::max() / 1000;
+    const auto within = [&](std::int64_t time) {
+        return prices.data()[0].timestamp <= time &&
+               time <= prices.data()[prices.size() - 1].timestamp;
+    };
+    const auto refuse_as = [&](const std::string& unit, const std::string& way_out) {
+        throw pfh::TypedHpoError<std::invalid_argument>(
+            "hpo_study_spec_invalid", {{"reason", "study"}},
+            "trade_start_ms " + std::to_string(start_ms) + " looks like " + unit +
+                ", and it is in milliseconds; " + way_out);
+    };
+    if (within(start_ms))
+        return;
+    if (-kMost <= start_ms && start_ms <= kMost && within(start_ms * 1000))
+        refuse_as("seconds", "multiply it by 1000");
+    if (!pfh::detail::StampUnits::too_late(start_ms))
+        return;
+    if (within(start_ms / 1000))
+        refuse_as("microseconds", "divide it by 1000");
+    if (within(start_ms / 1'000'000))
+        refuse_as("nanoseconds", "divide it by 1000000");
+}
+
 void validate_metric_identifiers(const std::vector<const pfh::MetricExpression*>& expressions) {
     const pfh::ReportSnapshot schema;
     for (const auto* expression : expressions) {
@@ -2293,9 +2325,11 @@ TrialRecord evaluate_candidate(TrialRecord record,
                 record.error = execution.error;
                 record.failure = {execution.error_code, execution.error_args, "engine"};
                 record.out_of_room = ended_for_room(record.failure);
+                record.warnings.clear();
                 reset_pruning_report(record);
                 return record;
             }
+            record.warnings = execution.warnings;
             record.total_trades = execution.report.total_trades;
             record.net_profit = execution.report.net_profit;
             record.input_bars_processed = execution.report.input_bars_processed;
@@ -2384,7 +2418,7 @@ void exchange_result(Message& message, Record& trial) {
             trial.magnifier_sample_ticks_total, trial.input_tf_seconds, trial.script_tf_seconds,
             trial.script_tf_ratio, trial.needs_aggregation, trial.metrics, trial.rung_scores,
             trial.bars_processed_total, trial.script_bars_processed_total,
-            trial.magnifier_ticks_total, trial.pruning_cut);
+            trial.magnifier_ticks_total, trial.pruning_cut, trial.warnings);
     bool has_blocks = trial.return_blocks.has_value();
     message(has_blocks);
     if (!has_blocks)
@@ -2669,6 +2703,12 @@ pfh::detail::ResultDocument render_results(
         }
         out << "],\n";
     }
+    if (!archive.engine_warnings.empty())
+        out << "  \"engine_warnings\": "
+            << pfh::detail::dump_json(archive.engine_warnings.json([](std::uint64_t number) {
+                   return pfh::detail::Json::number(std::to_string(number));
+               }))
+            << ",\n";
     out << "  \"unique_candidates_attempted\": ";
     if (unique_candidates)
         out << *unique_candidates;
@@ -3322,7 +3362,7 @@ PreparedStudy prepare(Options options) {
     }
     if (!options.aux_security_path.empty())
         options.aux_security_feed.bars = std::make_shared<const pfh::Dataset>(
-            pfh::Dataset::load_csv(options.aux_security_path));
+            pfh::Dataset::load_csv(options.aux_security_path, options.aux_security_feed.input_tf));
     if (options.symbol_feeds || options.aux_security_feed.bars) {
         const pfh::SymbolFeeds none;
         options.symbol_feeds_record = pfh::detail::symbol_feeds_record(
@@ -3473,8 +3513,10 @@ PreparedStudy prepare(Options options) {
         install_runner_seccomp();
     auto plugin = std::make_shared<pfh::StrategyPlugin>(options.strategy);
     auto dataset = std::make_shared<pfh::Dataset>(options.ohlcv_bin.empty()
-        ? pfh::Dataset::load_csv(options.ohlcv)
+        ? pfh::Dataset::load_csv(options.ohlcv, options.input_timeframe)
         : pfh::Dataset::load_bin(options.ohlcv_bin, options.verify_bin));
+    if (options.trade_start_ms)
+        check_trade_start(*options.trade_start_ms, *dataset);
     pfh::BacktestConfiguration configuration;
     configuration.input_timeframe = options.input_timeframe;
     configuration.script_timeframe = options.script_timeframe;
@@ -3617,7 +3659,10 @@ public:
             return place == RunPlaces::Place::kProcess ? evaluate_in_process(record, cuts, alone)
                                                        : evaluate(record, cuts, place, alone);
         };
-        return run_trial(record, workers_, state, *places_, in_its_place);
+        auto end = run_trial(record, workers_, state, *places_, in_its_place);
+        if (end.counts)
+            prepared_.warnings->say_new(end.trial.warnings);
+        return end;
     }
 
     // No run follows: the result gets their memory. No other thread may call end_all() any more.
@@ -4207,6 +4252,7 @@ StudyResult run_study_contexts(
     result.best_value = archive.best_value;
     result.trials_completed = archive.completed;
     result.trials_out_of_room = archive.out_of_room;
+    result.engine_warnings = archive.engine_warnings;
     result.stop_reason = stop_reason;
     result.failed_trial_id = stop.failed_trial_id;
     result.progress_failure = progress_failure;
@@ -4324,7 +4370,7 @@ pfh::study::Outcome trial_outcome(const TrialRecord& trial) {
     // The row of an older study doesn't say what a trial lacked, but its failure can.
     return {failed_trial(trial), trial.feasible, trial.status == "ok" && trial.feasible,
             trial.objective, trial.rung_scores,
-            trial.out_of_room || ended_for_room(trial.failure)};
+            trial.out_of_room || ended_for_room(trial.failure), trial.warnings};
 }
 
 // What --progress-fd has to say of the commits at the start of a part, when nobody can write yet.
@@ -4648,6 +4694,7 @@ StudyResult run_in_folder(PreparedStudy& prepared, pfh::study::StudyWriter& fold
         result.best_value = archive.best_value;
         result.trials_completed = archive.completed;
         result.trials_out_of_room = archive.out_of_room;
+        result.engine_warnings = archive.engine_warnings;
         result.progress_failure = failure;
         result.exit_code = failure                                ? 1
                            : stop.failed_trial_id || lacked_room  ? 3
@@ -4722,6 +4769,8 @@ int run(Options options) {
         say(std::to_string(result.trials_out_of_room) + " of " +
             std::to_string(result.trials_completed) +
             " trials ended because memory or disk space ran out; they are not ranked");
+    for (const auto& words : result.engine_warnings.sentences(result.trials_completed))
+        say(words);
     return result.exit_code;
 }
 

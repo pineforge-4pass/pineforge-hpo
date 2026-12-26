@@ -34,6 +34,7 @@ from .artifact import (
     _plugin_abi_version,
     _require_wrapper_codegen_identity,
     _wrapper_bypass_error,
+    engine_version,
 )
 from .continuation import (
     SPACE_EXHAUSTED_EXIT,
@@ -303,6 +304,36 @@ def _precompiled_artifact(
         "cache_hit": True,
     }
     return artifact, tuple(dict(item) for item in raw_inputs)
+
+
+def _note_other_engine(artifact: Mapping[str, Any], engine_root: str | None) -> None:
+    """Say so when a strategy that the study names was compiled with another engine.
+
+    The run goes on. Without an engine here there is nothing to compare it with.
+    """
+    try:
+        manifest = json.loads(Path(artifact["manifest"]).read_text(encoding="utf-8"))
+        inside, here = (
+            re.match(r"\d+\.\d+\.\d+", version)
+            for version in (
+                manifest["request_identity"]["engine"]["version"],
+                engine_version(_resolve_engine_root(engine_root)),
+            )
+        )
+    except (HpoError, OSError, ValueError, KeyError, TypeError):
+        return
+    if not inside or not here or inside[0] == here[0]:
+        return
+    print(
+        "pineforge-hpo: warning: strategy_engine_version_differs: This strategy was "
+        f"compiled with PineForge {inside[0]}, and you are running {here[0]}. A "
+        f"compiled strategy carries its engine inside, so {inside[0]} does the "
+        f"reckoning here. Compile it again to get the results of {here[0]}. Name the "
+        "script as `source` in place of `artifact`, or compile it again with "
+        "`pineforge-hpo compile`.",
+        file=sys.stderr,
+        flush=True,
+    )
 
 
 def _same_scalar(left: object, right: object) -> bool:
@@ -2383,6 +2414,7 @@ def _run(
         session_calendar=args.session_calendar,
         study_dir=args.study_dir,
     )
+    _note_other_engine(artifact, args.engine_root)
     if args.max_trials is not None:
         command[command.index("--max-trials") + 1] = str(args.max_trials)
     command.extend(part_options)
@@ -2521,7 +2553,7 @@ def _walk_forward(
 ) -> int:
     forwarded = _forwarded_options(args)
     inherited_fds = _inherited_fds(args.progress_fd)
-    command, _ = prepare_run(
+    command, artifact = prepare_run(
         args.study,
         args.engine_root,
         args.cache_dir,
@@ -2534,6 +2566,7 @@ def _walk_forward(
         output_dir=args.output_dir,
         window_plan=args.window_plan,
     )
+    _note_other_engine(artifact, args.engine_root)
     command.extend(forwarded)
     # The runner prints the result or the failure itself, just as they are printed here.
     try:

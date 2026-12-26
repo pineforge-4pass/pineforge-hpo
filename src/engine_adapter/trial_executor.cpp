@@ -527,6 +527,7 @@ TrialExecutionResult TrialExecutor::execute_prefix(const ParameterValues& inputs
     succeeded.status = TrialExecutionStatus::kSucceeded;
     succeeded.report =
         detail::copy_report(resources.report, configuration_, months_, reduce_blocks);
+    succeeded.warnings = plugin_->run_warnings(resources.strategy());
     return succeeded;
 }
 

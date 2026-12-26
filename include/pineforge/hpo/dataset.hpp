@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace pineforge {
@@ -53,9 +54,12 @@ public:
     /// Header matching is ASCII case-insensitive, blank data lines are ignored, and quoted CSV
     /// fields are supported. A volume may be `nan`, in any letter case, as in the engine's own
     /// report. The result contains at least one bar.
+    ///
+    /// Times in seconds, microseconds or nanoseconds are refused. @p timeframe is that of the
+    /// bars; without it, seconds are known only between bars of a minute, an hour or a day.
     /// @throws std::runtime_error when the file cannot be read or its CSV data is invalid.
     /// @throws std::invalid_argument when parsed bars violate Dataset invariants.
-    static Dataset load_csv(const std::filesystem::path& path);
+    static Dataset load_csv(const std::filesystem::path& path, const std::string& timeframe = {});
 
     /// Maps a headerless little-endian `pf_bar_t/v1` file read-only, without copying its bars.
     ///

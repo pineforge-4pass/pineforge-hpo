@@ -142,7 +142,8 @@ bool failed_run(const std::exception& error, Figures& test) {
 template <class Message, class Figures>
 void exchange_run(Message& message, Figures& test, WalkOutcome& out) {
     message(test.status, test.objective, test.metrics, test.profit, test.open_trades,
-            test.capital_before, test.capital_after, test.failure, out.curve, out.trades);
+            test.capital_before, test.capital_after, test.failure, test.warnings, out.curve,
+            out.trades);
     auto rows = static_cast<std::uint64_t>(out.trade_names.size());
     message(rows);
     out.trade_names.resize(static_cast<std::size_t>(rows));
@@ -162,6 +163,7 @@ struct WindowRunner::Test {
     std::optional<double> capital_before;
     std::optional<double> capital_after;
     std::string failure = "null";
+    std::string warnings;  // of the engine, as StrategyPlugin::run_warnings() gives them
 };
 
 // The run over a part: the rows and the bars that the planner gives it, and what it was asked.
@@ -383,6 +385,9 @@ WalkOutcome WindowRunner::run(const WalkTask& task) {
         .number("capital_before", test.capital_before)
         .number("capital_after", test.capital_after)
         .json("failure", test.failure);
+    if (!test.warnings.empty())
+        out.figures.json("engine_warnings", run_warnings_json(test.warnings));
+    study_.warnings->say_new(test.warnings);
     return out;
 }
 
@@ -522,6 +527,7 @@ void WindowRunner::trade(const WalkTask& task, const StudyResult& found, const P
                           [](const pf_trade_t& row) { return row.open_at_end != 0; });
         traded.capital_before = capital;
         traded.capital_after = last.equity + (report.metrics.equity.open_pl - last.open_profit);
+        traded.warnings = std::move(run.warnings);
         // The account of the windows before stands on the joined curve already.
         if (task.capital)
             report.equity_curve.erase(report.equity_curve.begin());

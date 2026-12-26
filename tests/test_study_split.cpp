@@ -195,7 +195,7 @@ std::string fixture_csv() {
     std::ostringstream output;
     output << "timestamp,open,high,low,close,volume\n";
     for (std::int64_t value = 1; value <= 9; ++value)
-        output << value * 1'000'000'000'000LL << ',' << value << ',' << value + 2 << ','
+        output << value * 100'000'000'000LL << ',' << value << ',' << value + 2 << ','
                << value - 1 << ',' << value + 1 << ',' << value + 3 << '\n';
     return output.str();
 }

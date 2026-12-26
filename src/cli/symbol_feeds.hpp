@@ -2,6 +2,7 @@
 
 #include <pineforge/hpo/error.hpp>
 
+#include "../engine_adapter/stamp_units.hpp"
 #include "continuation.hpp"
 #include "say.hpp"
 #include <pineforge/hpo/dataset.hpp>
@@ -334,6 +335,12 @@ inline SymbolFeed load_symbol_feed(const std::filesystem::path& path,
     const char prefix[] = "pineforge:symbol-feed:barc-close-le:v1\0";
     std::string hashed(prefix, sizeof(prefix) - 1);
     std::string previous_at;
+    std::string first_at;
+    StampUnits units(symbol_bar_close(0, timeframe) / 1000);
+    const auto refuse_seconds = [&] {
+        if (units.seconds())
+            symbol_feed_error(first_at + StampUnits::text(rows.front().first.timestamp));
+    };
     while (symbol_csv_row(input, cells, line, where)) {
         if (cells.empty())
             continue;
@@ -362,6 +369,11 @@ inline SymbolFeed load_symbol_feed(const std::filesystem::path& path,
         if (!std::isfinite(bar.open) || !std::isfinite(bar.high) || !std::isfinite(bar.low) ||
             !std::isfinite(bar.close) || bar.volume < 0 || std::isinf(bar.volume))
             symbol_feed_error(at + ": prices must be finite and volume nonnegative or empty");
+        if (StampUnits::too_late(bar.timestamp))
+            symbol_feed_error(at + StampUnits::text(bar.timestamp));
+        units.add(bar.timestamp);
+        if (rows.empty())
+            first_at = at;
         if (bar.timestamp < -symbol_stamp_max || bar.timestamp > symbol_stamp_max ||
             close < -symbol_stamp_max || close > symbol_stamp_max)
             symbol_feed_error(at + ": a time must be unix milliseconds within +-" +
@@ -370,6 +382,7 @@ inline SymbolFeed load_symbol_feed(const std::filesystem::path& path,
             symbol_feed_error(at + ": timestamps must increase");
         const auto bad_close = [&](const std::string& location, std::int64_t open_ms,
                                    std::int64_t close_ms) {
+            refuse_seconds();
             symbol_feed_error(location + ": its close " + std::to_string(close_ms) +
                 " is not after its open " + std::to_string(open_ms) +
                 " and at or before the next bar's open (is the timeframe right?)");
@@ -393,6 +406,7 @@ inline SymbolFeed load_symbol_feed(const std::filesystem::path& path,
     }
     if (input.bad())
         symbol_feed_error(where + ": cannot read CSV");
+    refuse_seconds();
     feed.bars.reserve(rows.size());
     feed.close_ms.reserve(rows.size());
     while (!rows.empty()) {
@@ -778,9 +792,10 @@ inline AuxSecurityFeed aux_security_feed_from_spec(const Json& document,
     const auto* path = dataset.find("aux_security_feed");
     if (!path)
         return {};
+    const auto timeframe = field(dataset, "aux_security_input_tf").text();
     return {std::make_shared<const Dataset>(
-                Dataset::load_csv(spec.parent_path() / path->text())),
-            field(dataset, "aux_security_input_tf").text()};
+                Dataset::load_csv(spec.parent_path() / path->text(), timeframe)),
+            timeframe};
 }
 
 inline Json space_with_symbol_feeds(const std::filesystem::path& spec,

@@ -34,6 +34,8 @@ struct SelectedExpectedCounts {
 struct SelectedEvaluationResult {
     /// Full owning snapshot, always including resident trades and the equity curve.
     ReportSnapshot report;
+    /// What the engine warns of in this run, see StrategyPlugin::run_warnings().
+    std::string warnings;
     /// Names of the report's trades: one entry per trade, in the same order.
     std::vector<TradeNames> trade_names;
     /// Native counts correlated against the observation and supplied plan.

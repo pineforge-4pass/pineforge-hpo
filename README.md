@@ -139,7 +139,9 @@ pineforge-hpo run examples/single_strategy/study.json \
   --output build/quick-start-result.json
 ```
 
-The command prints the complete JSON result. Check the compact summary with:
+The command prints the complete JSON result. On standard error it says `symbol_facts_by_default`,
+because this example names no price step, session or time zone of its symbol, so the engine takes its
+own. Check the compact summary with:
 
 ```bash
 python - <<'PY'
@@ -430,6 +432,11 @@ among fewer trials than you asked for, and the study says so: it publishes its r
 3 and writes a line to standard error. The result then has `trials_out_of_room`, the number of
 such trials, and `out_of_room_trial_ids`, the first 100 of them. Free some memory or disk space,
 or use fewer workers, and run the study again.
+
+The engine warns of a run that succeeds and may still not be what you mean, such as one whose
+script asks for bars that nobody gave. A search says each warning once on standard error, with what
+to do about it, and at the end how many trials had it, beginning with the best one. The result has
+the same in `engine_warnings`. See [Warnings of the engine](docs/engine-warnings.md).
 
 `--no-improvement-trials N` stops after N ordered terminal trials without a strictly
 better feasible, finite objective. Both the native `run` command and the Python

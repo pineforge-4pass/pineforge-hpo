@@ -2952,16 +2952,57 @@ class CliTests(unittest.TestCase):
             path.write_text(json.dumps({**document, **identity}), encoding="utf-8")
         return planner
 
+    def _engine(self, version: str) -> Path:
+        """An engine's folder, as far as a run with a named artifact looks at it."""
+        engine = self.root / f"engine-{version}"
+        header = engine / "include" / "pineforge" / "pineforge.h"
+        header.parent.mkdir(parents=True, exist_ok=True)
+        header.touch()
+        (engine / "VERSION").write_text(version + "\n", encoding="utf-8")
+        return engine
+
     def _walk_arguments(self, *options: str) -> list[str]:
         return [
             "walk-forward",
             str(self.study_path),
+            "--engine-root",
+            str(self._engine("2.0.0")),
             "--native",
             str(self.native),
             "--output-dir",
             str(self.root / "walk"),
             *options,
         ]
+
+    def test_an_artifact_of_another_engine_runs_and_is_named(self) -> None:
+        for command in ("run", "walk-forward"):
+            arguments = self._prepare(command)
+            self._record_planner("manifest.json")  # with engine 2.0.0
+            for engine, differs in (
+                (self._engine("2.0.0"), False),
+                (self._engine("2.0.0-7-g0123abc"), False),
+                (self._engine("2.1.0"), True),
+                (self.root / "no-engine", False),
+            ):
+                with self.subTest(command=command, engine=engine.name):
+                    code, stdout, stderr = self._in_a_process(
+                        [*arguments, "--engine-root", str(engine)]
+                    )
+                    self.assertEqual(code, 0, stderr)
+                    self.assertIn("options", json.loads(stdout))
+                    self.assertEqual(
+                        [line for line in stderr.splitlines() if "warning" in line],
+                        [
+                            "pineforge-hpo: warning: strategy_engine_version_differs: "
+                            "This strategy was compiled with PineForge 2.0.0, and you are "
+                            "running 2.1.0. A compiled strategy carries its engine inside, "
+                            "so 2.0.0 does the reckoning here. Compile it again to get the "
+                            "results of 2.1.0. Name the script as `source` in place of "
+                            "`artifact`, or compile it again with `pineforge-hpo compile`."
+                        ]
+                        if differs
+                        else [],
+                    )
 
     def test_walk_forward_hands_the_section_and_the_options_to_the_runner(self) -> None:
         for section, lengths in (

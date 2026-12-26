@@ -94,7 +94,8 @@ def main() -> int:
     write("good.bin", rows)
     write("extra-metadata.bin", rows, extra="allowed", symbol="", tf="9999M")
     write("single.bin", rows[:1])
-    write("int64-timestamps.bin", [rows[0][:5] + (-(2**63),), rows[1][:5] + (2**63 - 1,)])
+    write("endpoint-timestamps.bin",
+          [rows[0][:5] + (-(2**63),), rows[1][:5] + (4_102_444_799_999,)])
     for name, field, value in SIDECAR_MUTATIONS:
         write(name + ".bin", rows)
         path = directory / (name + ".bin.json")

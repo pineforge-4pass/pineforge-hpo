@@ -6,6 +6,7 @@
 #include <pineforge/hpo/error.hpp>
 
 #include "continuation.hpp"
+#include "engine_warnings.hpp"
 #include "folder_lock.hpp"
 #include "say.hpp"
 #include "study_points.hpp"
@@ -230,6 +231,8 @@ struct Study {
     // Those of them that ended because memory or disk space ran out. Better settings can be among
     // them, so every part names them again.
     OutOfRoom out_of_room;
+    // What the engine warns of in the trials that were made in this folder.
+    cli::EngineWarnings engine_warnings;
     detail::Json best = detail::array_json();
     // What has to stay the same, so that the next part continues this study.
     detail::Json identity = detail::object_json();
@@ -273,6 +276,8 @@ struct Study {
         add("trials_by_status", trials_by_status);
         add("trials_out_of_room", decimal_json(out_of_room.trials));
         add("out_of_room_trial_ids", out_of_room.ids_json());
+        if (!engine_warnings.empty())
+            add("engine_warnings", engine_warnings.json(decimal_json));
         add("best", best);
         add("identity", identity);
         add("identity_sha256", detail::Json::string(origin().identity_sha256));
@@ -317,6 +322,8 @@ private:
         out.out_of_room.trials = decimal_number(field(document, "trials_out_of_room"));
         for (const auto& trial : field(document, "out_of_room_trial_ids").items)
             out.out_of_room.ids.push_back(decimal_number(trial));
+        if (const auto* warnings = document.find("engine_warnings"))
+            out.engine_warnings = cli::EngineWarnings::from_json(*warnings, decimal_number);
         out.best = field(document, "best");
         out.identity = field(document, "identity");
         out.layout = TrialLayout::from_json(field(document, "table"));
