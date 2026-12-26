@@ -185,13 +185,17 @@ the sampler:
 | Finite policies of `tpe` | All of this and the points that were tried. |
 | `dlib_global` | Not possible: the library gives no way to take its model out and put it back. |
 
-In three cases the trials aren't those of one run. Then `exact` is false in the result:
+The result sets `exact` to false in these cases. If several apply, `inexact_from` names the
+earliest affected trial and `inexact_reason` gives all the reasons.
 
 - With the rolling schedule the order in which trials finish decides what comes next, so two single
   runs differ too. There every id has one trial in the study all the same, and none counts twice.
 - The study was made by another numeric build, for TPE and for Sobol over real numbers. Its state is
   used, but later points can differ in their last bits.
 - More than one build of the strategy has counted.
+- Some older trials have no known strategy build. JSONL and binary histories don't record builds,
+  and even a complete result can name builds for only its later trials. `inexact_from` names the
+  first trial without a known build, even if its id isn't zero or the folder is opened again.
 
 Four more things can make a difference, and `exact` doesn't know of them:
 
@@ -283,6 +287,17 @@ hold what a line of `--trials-file` holds:
 - `error`, `failure_code`, `failure_args`, `failure_origin`. `error_as_bytes` is true if the message
   isn't valid UTF-8; then each byte of it stands as one character.
 - `pruning.<name>` with a pruner, `block_returns.<name>` with return blocks.
+
+A binary warm history keeps scores but no backtest reports. For these trials the best rows,
+`study info` and `study export` show `total_trades` as `null` and omit `backtest`. If a JSON
+history supplies only part of a report, the fields it gives keep their values, including `0`
+and `false`. Missing counts and flags in a partial report are `null`. An older folder that
+already recorded a zero keeps it: the row cannot say whether the original report had one.
+
+In the signed columns for trade, bar and tick counts, timeframe seconds and the timeframe
+ratio, `-1` means unknown. If `needs_aggregation` is unknown, ignore its boolean column and
+read `backtest.script_tf_ratio` as follows: `-2` means the ratio is also unknown, and a value
+of `-3` or less encodes the ratio as `-3` minus that value.
 
 `study export` makes the lines out of them again, byte for byte. Each line has the space as the
 first part was told with `--row-space`, also if later parts had another one for their own output.

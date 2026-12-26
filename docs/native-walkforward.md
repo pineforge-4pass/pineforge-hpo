@@ -207,9 +207,13 @@ every window behind it again, in both modes, because each test begins with the a
 before.
 
 The folder belongs to one request. Another strategy, price file, search or cutting is refused, and
-the message names the first thing that differs. The number of workers and the limits of time may
-change. Without a batch size of its own, though, a study has as many trials in a batch as it has
-workers, and another batch size is another search.
+the message names the first thing that differs. Keep the parameters in the same order for every
+sampler: changing their order can change which points a search tries first. If the order is the
+first difference, the command shows both lists. Use a new folder for a different order or if the
+old folder didn't record one.
+
+The number of workers and the limits of time may change. Without a batch size of its own, though,
+a study has as many trials in a batch as it has workers, and another batch size is another search.
 
 Ctrl-C and SIGTERM end the command after the trials that are running; `--max-wall-seconds`, or
 `execution.timeout_seconds` in the study file, does the same when the time is over. Both keep what
@@ -282,8 +286,9 @@ loss, is `null`.
 
 | Member | What it says |
 | --- | --- |
+| `read_first` | [What has to be read ahead of any figure](engine-warnings.md), a list of the engine's own sentences on the tests. It stands right behind `schema`; absent when there is none. |
 | `request` | How the file was to be cut: `mode`, `train`, `test`, `step`, `gap`, `start_ms`, `end_ms`, `warmup_bars` (`null` without a number), `train_warmup_bars`. |
-| `identity` | What else the results depend on: versions, strategy, price file, inputs, search space, sampler, seed and budgets. |
+| `identity` | What else the results depend on: versions, strategy, price file, inputs, search space, `parameter_order` (the names in search order), sampler, seed and budgets. |
 | `data` | The price file, the part of it that is used, the time up to which it counts as complete (`complete_until_ms`), and what no window takes (`unused_before`, `unused_after`). |
 | `window_count` | How many windows were cut. |
 | `modes.MODE.summary` | The figures over all tests: `start_capital`, `end_capital`, `net_profit`, `net_profit_pct`, `max_equity_drawdown`, `max_equity_drawdown_pct`, `num_trades`, `num_wins`, `num_losses`, `num_even`, `open_trades`, `gross_profit`, `gross_loss`, `profit_factor`, `sharpe_monthly`, `sortino_monthly`, `sharpe_bar`, `sortino_bar`, `cagr`. |

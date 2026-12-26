@@ -649,6 +649,29 @@ class WalkForwardTests(unittest.TestCase):
         # Another number of workers gives the same result where the batches stay as they were.
         self.assertEqual(self.walk(ONE_WINDOW, "--workers", "1", "--batch-size", "2"), first)
 
+    def test_reordered_grid_cannot_reuse_a_different_winner(self):
+        share = ("--int-dim", "Share", "1", "2", "1")
+        budget = ("--max-trials", "2")
+        first = self.walk(ONE_WINDOW, *share, *budget)
+
+        def reversed_grid(folder):
+            command = command_of(folder, ONE_WINDOW, *budget)
+            index = command.index("--int-dim")
+            command[index:index] = share
+            return subprocess.run(command, text=True, capture_output=True, check=False)
+
+        fresh = reversed_grid(self.directory / "fresh")
+        self.assertEqual(fresh.returncode, 0, fresh.stderr)
+        before = first["modes"]["rolling"]["windows"][0]
+        after = json.loads(fresh.stdout)["modes"]["rolling"]["windows"][0]
+        self.assertNotEqual(before["best_trial"]["parameters"], after["best_trial"]["parameters"])
+        self.assertNotEqual(before["objective"], after["objective"])
+        resumed = reversed_grid(self.folder)
+        self.refused(resumed, "hpo_cli_usage", "holds another walk-forward")
+        self.assertIn('["Length","Share"]', resumed.stderr)
+        self.assertIn('["Share","Length"]', resumed.stderr)
+        self.assertEqual(self.walk(ONE_WINDOW, *share, *budget), first)
+
     def test_second_command_in_the_same_folder_is_refused(self):
         hang = self.break_in("train:", 0)
         first = subprocess.Popen(
@@ -955,6 +978,18 @@ class WalkForwardTests(unittest.TestCase):
                 # tests are counted all the same.
                 again = run(folder, FOUR_WINDOWS, *options)
                 self.assertEqual((again.stdout, again.stderr), (completed.stdout, tally or ""))
+
+    def test_a_warning_against_all_figures_is_read_first(self):
+        # Every figure of a run with such hours can be wrong, and each test has the warning.
+        warned = '[{"args":{"hint":"Each half counts as a day."},"code":"session_cut_at_midnight"}]'
+        options = ("--fixed-input", "Warn", warned, "--fixed-input", "WarnRun", "test:")
+        completed = run(self.folder, FOUR_WINDOWS, *options)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        document = json.loads(completed.stdout)
+        self.assertEqual(list(document)[:2], ["schema", "read_first"])
+        self.assertEqual(document["read_first"], ["Each half counts as a day."])
+        # The same command finds every window finished.
+        self.assertEqual(run(self.folder, FOUR_WINDOWS, *options).stdout, completed.stdout)
 
     def test_window_without_points_says_why(self):
         # The last training has no feasible trial, and the run that only counts the bars of its test

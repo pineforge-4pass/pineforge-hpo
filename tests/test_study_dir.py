@@ -393,6 +393,110 @@ class StudyDirTests(unittest.TestCase):
                 self.assertEqual(args, {"member": "warm_start"})
                 self.assertIn(str(other), message)
 
+    def test_binary_history_keeps_missing_counts_unknown(self) -> None:
+        # The first two trials include the winner. The next trial really made no trades.
+        lengths = (12, 20, 0, 14, 16, 11)
+        choices = [arg for length in lengths
+                   for arg in ("--categorical-int-choice", "Length", length)]
+        grid = ("--sampler", "grid", *choices)
+        whole, lines = self.at_once(len(lengths), *grid)
+        original = whole["trials"]
+        inherited = {row["trial_id"] for row in original[:2]}
+        self.assertIn(whole["best_trial_id"], inherited)
+        self.assertEqual(original[2]["total_trades"], 0)
+
+        def counts(row: dict) -> tuple:
+            backtest = row.get("backtest") or {}
+            return (row.get("total_trades"), backtest.get("input_bars_processed"),
+                    backtest.get("script_bars_processed"))
+
+        self.assertTrue(all(value > 0 for row in original[:2] for value in counts(row)))
+        parent = self.root / "parent.jsonl"
+        parent.write_bytes(b"".join(lines.splitlines(keepends=True)[:2]))
+        spec = self.root / "spec.json"
+        space = whole["space"]
+        spec.write_text(json.dumps({
+            "strategies": [{"search_space": space["parameters"]}],
+            "objective": {"kind": "expression", **space["objective"]},
+        }), encoding="utf-8")
+        binary = self.root / "parent.warm"
+        done = subprocess.run([NATIVE, "warm-encode", "--spec", spec, "--input", parent,
+                               "--output", binary], capture_output=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+        def check(part: dict, size: int) -> bytes:
+            self.assertEqual(part["best_trial_id"], whole["best_trial_id"])
+            self.assertEqual(part["best_value"], whole["best_value"])
+            self.assertEqual(part["summary"]["best_k"], part["trials"])
+            ranked = sorted((row for row in original[:size] if row["feasible"]),
+                            key=lambda row: -row["objective"])
+            exported = self.study("export")
+            for name, rows, wanted in (
+                ("best-k", part["trials"], ranked[:2]),
+                ("info", self.told("info")["best"], ranked),
+                ("export", [json.loads(line) for line in exported.splitlines()], original[:size]),
+            ):
+                with self.subTest(trials=size, output=name):
+                    self.assertCountEqual([(row["trial_id"], row["objective"]) for row in rows],
+                                          [(row["trial_id"], row["objective"]) for row in wanted])
+                    for row in rows:
+                        trial = row["trial_id"]
+                        actual = counts(row)
+                        if trial in inherited:
+                            self.assertEqual(actual, (None, None, None), f"trial {trial}")
+                            for field in original[trial]["backtest"]:
+                                self.assertIsNone((row.get("backtest") or {}).get(field), field)
+                        else:
+                            self.assertTrue(all(type(value) is int for value in actual), actual)
+                            self.assertEqual(actual, counts(original[trial]), f"trial {trial}")
+                            self.assertEqual(row["backtest"], original[trial]["backtest"])
+            return exported
+
+        options = (*grid, "--trials-out", "best-k", "--best-k", 2)
+        check(self.part(2, *options, "--warm-start", binary), 4)
+        resumed = self.part(1, *options)
+        older = self.root / "older.jsonl"
+        older.write_bytes(check(resumed, 5))
+        self.folder = self.root / "next"
+        check(self.part(1, *options, "--warm-start", older), 6)
+
+    def test_a_partial_report_keeps_the_fields_it_has(self) -> None:
+        grid = ("--sampler", "grid", "--int-dim", "Length", 10, 20, 1)
+        whole, _ = self.at_once(2, *grid)
+        first, second = whole["trials"]
+        first["total_trades"] = None
+        del first["backtest"]["needs_aggregation"]
+        second["backtest"] = {"needs_aggregation": False, "magnifier_sample_ticks_total": 0}
+        older = self.root / "older.jsonl"
+        older.write_text("".join(json.dumps(row) + "\n" for row in (first, second)))
+        self.part(1, *grid, "--warm-start", older)
+        self.part(1, *grid)
+        rows = [json.loads(line) for line in self.study("export", "--to", 1).splitlines()]
+        self.assertEqual(len(rows), 2)
+        for row, parent in zip(rows, (first, second)):
+            self.assertEqual(row.get("total_trades"), parent["total_trades"])
+            known = {key: value for key, value in row["backtest"].items() if value is not None}
+            self.assertEqual(known, parent["backtest"])
+        self.assertIs(rows[1]["backtest"]["needs_aggregation"], False)
+
+    def test_an_imported_count_must_fit_its_field(self) -> None:
+        grid = ("--sampler", "grid", "--int-dim", "Length", 10, 20, 1)
+        whole, _ = self.at_once(1, *grid)
+        row = whole["trials"][0]
+        older = self.root / "older.jsonl"
+        invalid = (("total_trades", 2**32 - 1), ("input_bars_processed", -1),
+                   ("script_tf_ratio", -2), ("needs_aggregation", 0))
+        for index, (name, value) in enumerate(invalid):
+            with self.subTest(field=name):
+                changed = dict(row, backtest=row["backtest"].copy())
+                owner = changed if name == "total_trades" else changed["backtest"]
+                owner[name] = value
+                older.write_text(json.dumps(changed) + "\n")
+                _, message = self.refused(
+                    "hpo_warm_start_rejected", "--study-dir", self.root / str(index), *grid,
+                    "--max-trials", 1, "--warm-start", older, exit_code=4)
+                self.assertIn(name, message)
+
     def test_what_an_older_study_can_hand_over(self) -> None:
         course = ("--batch-size", 8, "--workers", 3)
         first, second = self.root / "first.json", self.root / "second.json"

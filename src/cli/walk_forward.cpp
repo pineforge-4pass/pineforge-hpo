@@ -197,6 +197,9 @@ std::string identity_json(const PreparedStudy& study, const WindowPlanHelper& pl
     const Options& options = study.options;
     const EvaluationPolicy& policy = options.evaluation_policy;
     const EngineVersion engine = study.plugin->engine_version();
+    std::vector<std::string> parameter_order;
+    for (const auto& dimension : study.space.dimensions())
+        parameter_order.push_back(json_text(std::string(dimension_name(dimension))));
     std::vector<std::string> recorded;
     for (const std::string& name : options.recorded_metrics)
         recorded.push_back(json_text(name));
@@ -226,6 +229,7 @@ std::string identity_json(const PreparedStudy& study, const WindowPlanHelper& pl
         .integer("magnifier_distribution", static_cast<int>(options.magnifier_distribution))
         .json("inputs", values_json(options.fixed_inputs))
         .json("strategy_overrides", values_json(options.strategy_overrides))
+        .json("parameter_order", json_list(parameter_order))
         .json("space", *options.space_json)
         .text("space_hash", options.space_hash)
         .json("recorded_metrics", json_list(recorded))
@@ -364,6 +368,8 @@ private:
     std::string request_;
     std::string identity_;
     std::string data_;
+    // What the engine has to say of the tests ahead of any figure.
+    Json read_first_ = detail::array_json();
     // When the document was last written, and how long that took.
     StudyClock::time_point written_;
     double writing_seconds_ = 0.0;
@@ -500,9 +506,11 @@ void WalkForward::take_window(ModeRun& mode, const std::string& text) {
     ++mode.by_status[status];
     mode.trials_out_of_room += lacked_room;
     mode.windows_out_of_room += lacked_room != 0 || status == "out_of_room" ? 1 : 0;
-    if (const Json* warnings = window.find("engine_warnings"))
+    if (const Json* warnings = window.find("engine_warnings")) {
         for (const Json& warning : warnings->items)
             ++mode.tests_by_warning[detail::field(warning, "code").text()];
+        add_read_first(*warnings, read_first_);
+    }
     mode.feasible = mode.feasible || best.kind != Json::Kind::Null;
     mode.stability.add(mode.finished, best);
     mode.profit.add(detail::field(window, "profit"));
@@ -694,9 +702,11 @@ std::string WalkForward::document() {
     if (status_ == "incomplete" && open_mode_)
         stopped_at =
             place(*open_mode_, open_index_).integer("trial_id", failed_trial_id_).str();
-    return JsonObject()
-        .text("schema", kSchema)
-        .text("status", status_)
+    JsonObject out;
+    out.text("schema", kSchema);
+    if (!read_first_.items.empty())
+        out.json("read_first", detail::dump_json(read_first_));
+    return out.text("status", status_)
         .json("stop_reason", stop_reason_.empty() ? "null" : json_text(stop_reason_))
         .json("stopped_at", stopped_at)
         .json("failure", failure_)

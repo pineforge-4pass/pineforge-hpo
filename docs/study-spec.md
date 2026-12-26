@@ -1365,6 +1365,7 @@ key, and search-space definition:
 | `trials_requested` | Positive trial budget from StudySpec. |
 | `trials_completed` | Number of terminal trial records emitted. |
 | `trials_out_of_room`, `out_of_room_trial_ids` | How many of them ended because memory or disk space ran out, and the first 100 of their ids. Absent when there is none. |
+| `read_first` | [What has to be read ahead of any figure](engine-warnings.md), a list of the engine's own sentences at the top of the result. Absent when there is none. |
 | `engine_warnings` | [What the engine warns of](engine-warnings.md) in the trials: for each `code` how many of the `trials` had it, whether the `best_trial` is among them, `first_trial_id`, and `args`, the arguments of that trial's warnings with this code, eight at most. Absent when there is none. |
 | `unique_candidates_attempted` | Distinct complete parameter vectors represented by terminal trials. |
 | `duplicate_proposals_skipped` | Internal duplicate proposals rejected before trial execution; they do not consume trial budget. |

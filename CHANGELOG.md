@@ -33,7 +33,8 @@
   in months, weeks, days or bars; `start_ms`, `end_ms`, `warmup_bars` and `train_warmup_bars`. The
   folder gets the figures over all tests under the engine's names, the account as one curve, all
   trades, and the search and the test of every window. After a break the same command goes on with
-  the first window that isn't finished. The native runner has the same command with `--wf-*`
+  the first window that isn't finished. Keep the parameters in the same order when resuming:
+  a different order can give a different winner. The native runner has the same command with `--wf-*`
   options. Every chart can be cut but one of bars of several days, such as `3D`. For C++ callers,
   `compute_account_ratios()` gives the yearly figures of such an account, and
   `SelectedEvaluationResult` gains `trade_names`.
@@ -80,6 +81,12 @@
   for its tests. Before, a search named a best trial and kept the warnings to itself. For C++
   callers, `StrategyPlugin` gains `run_warnings()`, and the results of a trial and of a selected
   evaluation gain `warnings`.
+- With one of these warnings a best trial can be worth nothing: if the trading hours are cut in two
+  at midnight and the market's evening belongs to the next day, a run counts that evening for the
+  wrong day (`session_cut_at_midnight`). The result of a search and that of a walk-forward have the
+  engine's sentence on it in `read_first` at the very top, ahead of every figure.
+  `pineforge-hpo run` now brings the warnings to the screen ahead of the result in any case. Before,
+  the result of a search that took less than a second came first.
 - A price file with times in seconds, microseconds or nanoseconds is refused with the way out, and
   so is one with finer bars or with those of another symbol, and a start of trading
   (`trade_start_ms`) in such a unit. Before, the script got wrong dates, and the start had no
