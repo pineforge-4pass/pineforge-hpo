@@ -197,6 +197,9 @@ std::string identity_json(const PreparedStudy& study, const WindowPlanHelper& pl
     const Options& options = study.options;
     const EvaluationPolicy& policy = options.evaluation_policy;
     const EngineVersion engine = study.plugin->engine_version();
+    std::vector<std::string> parameter_order;
+    for (const auto& dimension : study.space.dimensions())
+        parameter_order.push_back(json_text(std::string(dimension_name(dimension))));
     std::vector<std::string> recorded;
     for (const std::string& name : options.recorded_metrics)
         recorded.push_back(json_text(name));
@@ -226,6 +229,7 @@ std::string identity_json(const PreparedStudy& study, const WindowPlanHelper& pl
         .integer("magnifier_distribution", static_cast<int>(options.magnifier_distribution))
         .json("inputs", values_json(options.fixed_inputs))
         .json("strategy_overrides", values_json(options.strategy_overrides))
+        .json("parameter_order", json_list(parameter_order))
         .json("space", *options.space_json)
         .text("space_hash", options.space_hash)
         .json("recorded_metrics", json_list(recorded))

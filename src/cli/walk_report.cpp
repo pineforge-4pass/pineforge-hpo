@@ -122,6 +122,15 @@ std::string error_json(const detail::FailureDetails& failure, const std::string&
 
 std::string first_difference(const Json& there, const Json& here, const std::string& name) {
     static const Json nothing{};
+    if (name == "identity.parameter_order") {
+        const auto saved = detail::dump_json(there);
+        const auto requested = detail::dump_json(here);
+        if (saved == requested)
+            return "";
+        if (there.kind == Json::Kind::Null)
+            return "the saved walk has no parameter order; this run has " + requested;
+        return "parameter order is " + saved + " there and " + requested + " here";
+    }
     if (there.kind == Json::Kind::Object && here.kind == Json::Kind::Object) {
         for (const auto& [key, value] : here.members) {
             const auto* other = there.find(key);
