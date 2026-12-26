@@ -2505,6 +2505,150 @@ class CliTests(unittest.TestCase):
         self.assertEqual(command[command.index("--candidate-policy") + 1], "exhaustive")
         builder_type.return_value.build.assert_called_once()
 
+    @mock.patch("pineforge_hpo.cli.ArtifactBuilder")
+    def test_prepare_leaves_a_study_folder_to_the_native_run(
+        self, builder_type: mock.Mock
+    ) -> None:
+        from pineforge_hpo.cli import prepare_run
+
+        # Two of six points make a part, and Python doesn't read the older study.
+        self._write_study(
+            sampler={
+                "kind": "grid",
+                "seed": 7,
+                "trials": 2,
+                "candidate_policy": "exhaustive",
+            }
+        )
+        older = (self.root / "older.jsonl").resolve()
+        older.write_text("no study\n", encoding="utf-8")
+        folder = (self.root / "folder").resolve()
+        builder_type.return_value.build.return_value = self._artifact()
+        command, _ = prepare_run(
+            self.study_path,
+            self.root,
+            native=self.native,
+            warm_start=older,
+            study_dir=folder,
+        )
+        self.assertEqual(command[command.index("--max-trials") + 1], "2")
+        self.assertEqual(
+            command[-4:], ["--warm-start", str(older), "--study-dir", str(folder)]
+        )
+
+    @mock.patch("pineforge_hpo.cli._run_native")
+    @mock.patch("pineforge_hpo.cli.ArtifactBuilder")
+    def test_run_forwards_the_study_folder_and_its_options(
+        self, builder_type: mock.Mock, run: mock.Mock
+    ) -> None:
+        builder_type.return_value.build.return_value = self._artifact()
+        folder = ["--study-dir", str((self.root / "folder").resolve())]
+        todays = self._todays_argv()
+        self.assertEqual(self._run_argv(run, *folder), [*todays, *folder])
+
+        commit = ["--study-commit-seconds", "5.0"]
+        flags = ["--keep-replaced", "--no-join", "--accept-new-strategy"]
+        switch = ["--tpe-history-switch", "never"]
+        command = self._run_argv(
+            run, *switch, *flags, *commit, "--max-trials", "3", *folder
+        )
+        todays[todays.index("--max-trials") + 1] = "3"
+        self.assertEqual(command, [*todays, *folder, *commit, *flags, *switch])
+
+    @mock.patch("pineforge_hpo.cli._run_native")
+    @mock.patch("pineforge_hpo.cli.ArtifactBuilder")
+    def test_options_of_a_part_require_the_study_folder(
+        self, builder_type: mock.Mock, run: mock.Mock
+    ) -> None:
+        for options in (
+            ("--max-trials", "3"),
+            ("--study-commit-seconds", "5"),
+            ("--keep-replaced",),
+            ("--no-join",),
+            ("--accept-new-strategy",),
+            ("--tpe-history-switch", "never"),
+        ):
+            with self.subTest(option=options[0]):
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with (
+                    contextlib.redirect_stdout(stdout),
+                    contextlib.redirect_stderr(stderr),
+                ):
+                    self.assertEqual(main(self._run_arguments(*options)), 1)
+                failure = json.loads(stdout.getvalue())["failure"]
+                self.assertEqual(failure["code"], "hpo_cli_usage")
+                self.assertIn(f"{options[0]} requires --study-dir", stderr.getvalue())
+        builder_type.assert_not_called()
+        run.assert_not_called()
+
+    @mock.patch("pineforge_hpo.cli._run_native")
+    @mock.patch("pineforge_hpo.cli.ArtifactBuilder")
+    def test_an_output_leaves_the_files_of_the_study_alone(
+        self, builder_type: mock.Mock, run: mock.Mock
+    ) -> None:
+        folder = self.root / "folder"
+        folder.mkdir()
+        (self.root / "link.json").symlink_to(folder / "study.json")
+        for name in (
+            "folder/study.json",
+            "folder/../folder/study.json",
+            "folder/rows-0-99.pfr",
+            "folder/tried-0-99.bits",
+            "folder/tried-0-99.points",
+            "folder/state-100.json",
+            "folder/state-100-2.json.tmp",
+            "link.json",
+        ):
+            with self.subTest(output=name):
+                stdout, stderr = io.StringIO(), io.StringIO()
+                arguments = self._run_arguments(
+                    "--study-dir", str(folder), "--output", f"{self.root}/{name}"
+                )
+                with (
+                    contextlib.redirect_stdout(stdout),
+                    contextlib.redirect_stderr(stderr),
+                ):
+                    self.assertEqual(main(arguments), 1)
+                failure = json.loads(stdout.getvalue())["failure"]
+                self.assertEqual(failure["code"], "hpo_cli_usage")
+                self.assertIn(
+                    "--output must not name a file of the study itself",
+                    stderr.getvalue(),
+                )
+        builder_type.assert_not_called()
+        run.assert_not_called()
+
+    @mock.patch("pineforge_hpo.cli._run_native")
+    @mock.patch("pineforge_hpo.cli.ArtifactBuilder")
+    def test_an_empty_name_is_no_study_folder(
+        self, builder_type: mock.Mock, run: mock.Mock
+    ) -> None:
+        from pineforge_hpo.cli import prepare_run
+
+        # A script's unset variable must not begin a study in the current folder.
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            self.assertEqual(main(self._run_arguments("--study-dir", "")), 1)
+        failure = json.loads(stdout.getvalue())["failure"]
+        self.assertEqual(failure["code"], "hpo_cli_usage")
+        self.assertIn("--study-dir takes a folder", stderr.getvalue())
+        with self.assertRaisesRegex(CliError, "--study-dir takes a folder"):
+            prepare_run(self.study_path, self.root, native=self.native, study_dir="")
+        builder_type.assert_not_called()
+        run.assert_not_called()
+
+    @mock.patch("pineforge_hpo.cli.subprocess.run")
+    def test_study_command_is_forwarded_unchanged(self, run: mock.Mock) -> None:
+        run.return_value = subprocess.CompletedProcess([], 4)
+        arguments = ["plan", "a folder", "--trials", "5", "--native", "not ours"]
+        self.assertEqual(main(["study", "--native", str(self.native), *arguments]), 4)
+        run.assert_called_once_with(
+            [str(self.native.resolve()), "study", *arguments], check=False
+        )
+
     def test_grid_continuous_real_is_rejected_before_native_execution(self) -> None:
         study = load_study_spec(self.study_path)
         parameter = study.strategy.search_space["Threshold"]

@@ -28,6 +28,8 @@
 #include "study.hpp"
 #include "command.hpp"
 #include "walk_forward.hpp"
+#include "study_command.hpp"
+#include "study_run.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -346,12 +348,26 @@ void print_help() {
               << "  pineforge-hpo-native space-info --spec FILE [--warm-start FILE] "
               << "[--symbol-feeds FILE]\n"
               << "  pineforge-hpo-native warm-encode --spec FILE --input FILE "
-                 "--output FILE [--block-trials N] [--symbol-feeds FILE]\n\n"
+                 "--output FILE [--block-trials N] [--symbol-feeds FILE]\n"
+              << "  pineforge-hpo-native study info DIR\n"
+              << "  pineforge-hpo-native study plan DIR --trials N [--max-wall-seconds S] "
+                 "[--study-commit-seconds S]\n"
+              << "  pineforge-hpo-native study check DIR [--needed]\n"
+              << "  pineforge-hpo-native study join DIR [--keep-replaced]\n"
+              << "  pineforge-hpo-native study export DIR [--from ID] [--to ID] "
+                 "[--output FILE]\n\n"
               << "Warm history options:\n"
               << "  --warm-start FILE           binary v2 blocks or v0.5 JSON/JSONL\n"
               << "  --warm-details              space-info: counts and next trial ID\n"
               << "  --warm-digest               space-info: compute warm object SHA-256\n"
               << "  --block-trials N            warm-encode: maximum rows per block\n\n"
+              << "A study that keeps its own folder:\n"
+              << "  --study-dir DIR             add --max-trials N trials to the study in DIR;\n"
+              << "                              without one there a new study begins\n"
+              << "  --study-commit-seconds S    time between two commits; default: 60\n"
+              << "  --keep-replaced             leave files in DIR that others have replaced\n"
+              << "  --no-join                   put off joining small files\n"
+              << "  --accept-new-strategy       go on with another build of the strategy\n\n"
               << "Search-space options (repeatable):\n"
               << "  --int-dim NAME LOW HIGH STEP\n"
               << "  --log-int-dim NAME LOW HIGH\n"
@@ -420,6 +436,7 @@ void print_help() {
               << "  --tpe-max-threads N        fit/score workers; 0: min(8, available CPUs)\n"
               << "  --tpe-history-switch N     completed observations before bounded TPE"
                  " (default unset: never switch; JSON null)\n"
+              << "                              with --study-dir default: 1000; never: no switch\n"
               << "  --tpe-scale-ei-candidates N acquisition draws after the history switch\n"
               << "  --tpe-bad-reservoir-size N  older non-elite reservoir (default 448)\n"
               << "  --tpe-gamma-fraction X      good-observation fraction in (0, 1]\n"
@@ -459,7 +476,8 @@ void print_help() {
               << "            2 no feasible trial; 3 trial timeout or wall grace expiry\n"
               << "            (no worker join), a failed trial with --fail-fast, or trials that\n"
               << "            ended because memory or disk space ran out;\n"
-              << "            4 warm-start incompatible; 5 space exhausted.\n";
+              << "            4 warm-start incompatible, or DIR holds another study;\n"
+              << "            5 space exhausted.\n";
 }
 
 void add_categorical_choice(Options& options, std::string name, pfh::ParameterValue value) {
@@ -467,6 +485,46 @@ void add_categorical_choice(Options& options, std::string name, pfh::ParameterVa
         options.categorical_order.push_back(name);
     }
     options.categorical_choices[std::move(name)].push_back(std::move(value));
+}
+
+// The options of a study that keeps its own folder. False if this is none of them.
+bool parse_study_option(Options& out, const std::string& option, int argc, char** argv, int& i) {
+    if (option == "--study-dir") {
+        out.study_dir = require_value(argc, argv, i, option);
+        if (out.study_dir.empty())
+            usage_error("--study-dir takes a folder");
+    } else if (option == "--study-commit-seconds") {
+        out.study_commit_seconds = parse_double(require_value(argc, argv, i, option), option);
+        if (out.study_commit_seconds < 0.0)
+            usage_error("--study-commit-seconds must not be negative");
+    } else if (option == "--keep-replaced") {
+        out.keep_replaced = true;
+    } else if (option == "--no-join") {
+        out.no_join = true;
+    } else if (option == "--accept-new-strategy") {
+        out.accept_new_strategy = true;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+// `companion` is one of those options besides the folder itself, if one was given.
+void check_study_options(Options& options, const std::string& companion,
+                         bool history_switch_given) {
+    if (options.study_dir.empty()) {
+        if (!companion.empty())
+            usage_error(companion + " requires --study-dir");
+        return;
+    }
+    if (options.sampler == "dlib_global")
+        throw pfh::TypedHpoError<std::invalid_argument>(
+            "hpo_study_spec_invalid", {{"reason", "sampler"}},
+            "dlib_global can't be used with --study-dir: the library gives no way to take its "
+            "model out and put it back");
+    // Without a switch the state of TPE grows with every trial.
+    if (options.sampler == "tpe" && !history_switch_given)
+        options.tpe_config.history_switch = 1000;
 }
 
 Options parse_options(int argc, char** argv) {
@@ -481,6 +539,8 @@ Options parse_options(int argc, char** argv) {
     bool ohlcv_given = false;
     bool ohlcv_bin_given = false;
     bool verify_bin_given = false;
+    bool history_switch_given = false;
+    std::string study_companion;
     for (int i = 2; i < argc; ++i) {
         const std::string option = argv[i];
         if (option == "--strategy") {
@@ -672,8 +732,11 @@ Options parse_options(int argc, char** argv) {
                 usage_error("--tpe-max-threads must be between 0 and 1024");
             out.tpe_config.max_threads = static_cast<std::uint32_t>(count);
         } else if (option == "--tpe-history-switch") {
-            out.tpe_config.history_switch =
-                parse_u64(require_value(argc, argv, i, option), option);
+            const auto value = require_value(argc, argv, i, option);
+            out.tpe_config.history_switch.reset();
+            if (value != "never")
+                out.tpe_config.history_switch = parse_u64(value, option);
+            history_switch_given = true;
         } else if (option == "--tpe-scale-ei-candidates") {
             out.tpe_config.scale_ei_candidates =
                 parse_u64(require_value(argc, argv, i, option), option);
@@ -788,6 +851,9 @@ Options parse_options(int argc, char** argv) {
             const auto name = require_value(argc, argv, i, option);
             const auto value = parse_bool(require_value(argc, argv, i, option), option);
             add_categorical_choice(out, name, value);
+        } else if (parse_study_option(out, option, argc, argv, i)) {
+            if (option != "--study-dir")
+                study_companion = option;
         } else {
             usage_error("unknown option `" + option + "`");
         }
@@ -823,9 +889,12 @@ Options parse_options(int argc, char** argv) {
         out.sampler != "grid") {
         usage_error("finite candidate policies are supported only by tpe and grid samplers");
     }
-    if (out.candidate_policy != pfh::CandidatePolicy::SamplerDefault && out.max_trials == 0) {
+    // In a folder a part ends with the last point if nobody asks for fewer trials.
+    if (out.candidate_policy != pfh::CandidatePolicy::SamplerDefault && out.max_trials == 0 &&
+        out.study_dir.empty()) {
         usage_error("finite candidate policies require --max-trials > 0");
     }
+    check_study_options(out, study_companion, history_switch_given);
     if (out.sampler == "dlib_global" &&
         out.seed > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) {
         usage_error("dlib_global requires --seed in [0, 2147483647]");
@@ -1475,8 +1544,8 @@ public:
         : options_(options), space_(space), finite_(finite),
           ordinals_(finite ? space.finite_cardinality().value_or(0) : 0) {
         if (options.trials_out == "all")
-            spool_.emplace(options.output,
-                           options.warm_history ? options.warm_history->next_id : 0);
+            spool_.emplace(options.output, options.warm_history ? options.warm_history->next_id
+                                                                : options.first_trial_id);
         if (options.candidate_list)
             coverage_.emplace(options.candidate_list->size());
         if (options.sobol_descriptor)
@@ -1491,6 +1560,41 @@ public:
         }
     }
 
+    // Goes on with a study whose earlier parts have finished every trial below `end` that isn't
+    // open. How many of those were scored matters here, not which ones.
+    void go_on(const std::vector<std::uint64_t>& open, std::uint64_t end, std::uint64_t scored,
+               std::shared_ptr<const pfh::ReturnBlockLayout> layout) {
+        for (std::uint64_t position = 0; coverage_ && position < end; ++position) {
+            if (std::binary_search(open.begin(), open.end(), position))
+                continue;
+            coverage_->record(position, scored != 0);
+            scored -= scored != 0 ? 1 : 0;
+        }
+        if (layout) {
+            return_block_layout_ = std::move(layout);
+            return_block_layout_trial_id_ = 0;
+        }
+    }
+
+    // The result of a study in a folder counts all its trials, not only those of this part.
+    void speak_for_study(const pfh::study::Session& session,
+                         std::optional<std::uint64_t> points) {
+        of_study_ = true;
+        study_points_ = points;
+        completed = session.trials();
+        counts = session.by_status();
+        out_of_room = session.out_of_room().trials;
+        out_of_room_ids = session.out_of_room().ids;
+        objective_coverage = session.objective_coverage();
+        best_trial_id.reset();
+        best_value.reset();
+        if (!session.best().rows().empty()) {
+            const auto& best = session.best().rows().begin()->first;
+            best_trial_id = best.id;
+            best_value = best.objective;
+        }
+    }
+
     // Called only under RunState's mutex (finish() and timeout records), so the
     // coverage and the Sobol part accounting need no lock of their own and a position is never
     // recorded twice. Every terminal trial feeds them, whether or not its row is retained.
@@ -1502,6 +1606,7 @@ public:
         if (coverage_)
             coverage_->record(record.trial_id, record.status == "ok" ||
                                                    record.status == "constraint_violation");
+        ++added;
         ++completed;
         ++counts[record.status];
         if (record.out_of_room) {
@@ -1563,6 +1668,8 @@ public:
     }
 
     std::optional<std::uint64_t> unique() const {
+        if (of_study_)
+            return study_points_;
         if (!finite_)
             return std::nullopt;
         if (options_.warm_history)
@@ -1588,6 +1695,7 @@ public:
 
     pfh::detail::TrialSpool* spool() { return spool_ ? &*spool_ : nullptr; }
 
+    std::uint64_t added = 0;  // the trials of this run
     std::uint64_t completed = 0;
     std::map<std::string, std::uint64_t> counts;
     // The trials that ended because memory or disk space ran out, and the ids of the first ones.
@@ -1635,6 +1743,8 @@ private:
     std::optional<pfh::detail::SobolPartAccumulator> sobol_part_;
     std::shared_ptr<const pfh::ReturnBlockLayout> return_block_layout_;
     std::optional<std::uint64_t> return_block_layout_trial_id_;
+    bool of_study_ = false;
+    std::optional<std::uint64_t> study_points_;
 };
 
 class RunState final {
@@ -1651,13 +1761,16 @@ public:
              std::function<bool()> cancelled,
              TimeoutResult timeout_result,
              std::function<void(const std::exception&)> timeout_failure,
-             bool exclusive_outputs = false)
+             bool exclusive_outputs = false, std::vector<std::uint64_t> left_over = {},
+             std::uint64_t first_new_id = 0)
         : options_(options), started_(started), archive_(archive),
           cancelled_(std::move(cancelled)), timeout_result_(std::move(timeout_result)),
-          timeout_failure_(std::move(timeout_failure)),
-          has_trials_file_(!options_.trials_file.empty()) {
+          timeout_failure_(std::move(timeout_failure)), left_over_(std::move(left_over)),
+          first_new_id_(first_new_id), has_trials_file_(!options_.trials_file.empty()) {
         if (options.warm_history)
             next_progress_id_ = options.warm_history->next_id;
+        else
+            next_progress_id_ = left_over_.empty() ? first_new_id_ : left_over_.front();
         if (!options_.trials_file.empty()) {
             if (exclusive_outputs) {
                 study_trials_file_ = std::make_unique<StudyOutputFile>(options_.trials_file);
@@ -1721,11 +1834,13 @@ public:
         restart(trial_id, Clock::time_point::max());
     }
 
-    // False once the study has stopped: the trial keeps its first end then.
+    // False once the study has stopped. Then the trial keeps its first end, unless a later part
+    // of the study can give it both runs.
     bool repeat(std::uint64_t trial_id) {
         restart(trial_id, Clock::now());
         return !stopped();
     }
+    bool made_in_parts() const noexcept { return !options_.study_dir.empty(); }
 
     // Counts a finisher from the moment it leaves active_ until its record is archived and
     // queued; the watch thread publishes a timeout result only when no finisher is counted.
@@ -1794,9 +1909,45 @@ public:
 
     void skip(std::uint64_t trial_id) {
         std::lock_guard<std::mutex> lock(mutex_);
+        active_.erase(trial_id);
         if (streaming())
             pending_.emplace(trial_id, "");
         changed_.notify_all();
+    }
+
+    // Ends the run early, as a signal does.
+    void cancel() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        reason_.store(StopReason::kCancelled);
+        changed_.notify_all();
+    }
+
+    // Gives --progress-fd a row that isn't a trial.
+    void announce(std::string row) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (options_.progress_fd < 0 || progress_failed_)
+            return;
+        announcements_.push_back(std::move(row));
+        changed_.notify_all();
+    }
+
+    // Writes such rows after a timeout, when the thread that writes doesn't come back.
+    void write_announcements() {
+        for (const auto& row : std::exchange(announcements_, {}))
+            if (!progress_failed_)
+                write_row(row, false);
+    }
+
+    // Whether a trial has used up its time. The rows before it are written first, so the caller is
+    // told of it later, perhaps when that trial has ended by itself.
+    bool timed_out() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return timed_out_;
+    }
+
+    // The trials that a timeout has ended. Only for the caller that was told of it.
+    const std::vector<TrialRecord>& timed_out_trials() const noexcept {
+        return timed_out_trials_;
     }
 
     void shutdown() {
@@ -1848,7 +1999,13 @@ private:
         return options_.progress_fd >= 0 || has_trials_file_;
     }
 
-    void write_progress(const std::string& line) {
+    // The trial whose row follows. A part of a study first runs what earlier ones have left over.
+    std::uint64_t id_after(std::uint64_t id) const {
+        const auto next = std::upper_bound(left_over_.begin(), left_over_.end(), id);
+        return next != left_over_.end() ? *next : std::max(id + 1, first_new_id_);
+    }
+
+    void write_progress(const std::string& line, bool of_trial) {
         if (line.empty())
             return;
         // A row of one of several studies names it first, on this stream only.
@@ -1898,7 +2055,7 @@ private:
                     "hpo_output_io_failed", {}, "failed writing terminal trial to --progress-fd");
             written += static_cast<std::size_t>(count);
         }
-        if (has_trials_file_) {
+        if (has_trials_file_ && of_trial) {
             if (study_trials_file_) {
                 study_trials_file_->write(line);
             } else {
@@ -1912,6 +2069,26 @@ private:
         }
     }
 
+    // Writes one row outside of the lock. If that fails the run ends, and no later row is tried.
+    void write_row(const std::string& line, bool of_trial) {
+        try {
+            const auto begin = Clock::now();
+            write_progress(line, of_trial);
+            progress_write_seconds_ += seconds_since(begin);
+            progress_bytes_ += line.size();
+        } catch (const std::exception& error) {
+            std::lock_guard<std::mutex> failed_lock(mutex_);
+            error_ = error.what();
+            error_exception_ = std::current_exception();
+            progress_failed_ = true;
+            pending_.clear();
+            announcements_.clear();
+            changed_.notify_all();
+            StopReason expected = StopReason::kNone;
+            reason_.compare_exchange_strong(expected, StopReason::kCancelled);
+        }
+    }
+
     void record_timeout(std::uint64_t trial_id, const ActiveTrial& trial, const char* diagnostic) {
         auto record = trial.record;
         record.status = "trial_timeout";
@@ -1922,6 +2099,8 @@ private:
             spool->append(trial_id, render_trial(record) + "\n");
         if (streaming() && !progress_failed_)
             pending_.emplace(trial_id, render_trial(record) + "\n");
+        if (!options_.study_dir.empty())
+            timed_out_trials_.push_back(std::move(record));
     }
 
     void check_timeouts() {
@@ -1944,9 +2123,11 @@ private:
             StopReason expected = reason_.load();
             if (expected == StopReason::kNone || expected == StopReason::kDeadline)
                 reason_.compare_exchange_strong(expected, StopReason::kDeadline);
+            // A study in a folder runs these trials with its next part, from their beginning.
             for (const auto& [trial_id, trial] : active_)
-                record_timeout(trial_id, trial,
-                               "trial exceeded --max-wall-seconds plus --wall-grace-seconds");
+                if (options_.study_dir.empty())
+                    record_timeout(trial_id, trial,
+                                   "trial exceeded --max-wall-seconds plus --wall-grace-seconds");
             changed_.notify_all();
         }
     }
@@ -1955,33 +2136,28 @@ private:
         try {
             for (;;) {
                 std::unique_lock<std::mutex> lock(mutex_);
-                changed_.wait_for(lock, std::chrono::milliseconds(5),
-                                  [&] { return done_ || pending_.count(next_progress_id_) != 0; });
+                changed_.wait_for(lock, std::chrono::milliseconds(5), [&] {
+                    return done_ || !announcements_.empty() ||
+                           pending_.count(next_progress_id_) != 0;
+                });
                 check_timeouts();
+                if (!announcements_.empty()) {
+                    const auto row = std::move(announcements_.front());
+                    announcements_.pop_front();
+                    lock.unlock();
+                    write_row(row, false);
+                    continue;
+                }
                 auto next = pending_.find(next_progress_id_);
                 if (next == pending_.end() && (timed_out_ || done_))
                     next = pending_.begin();
                 if (next != pending_.end()) {
-                    next_progress_id_ = next->first + 1;
+                    next_progress_id_ = id_after(next->first);
                     auto line = std::move(next->second);
                     pending_.erase(next);
                     changed_.notify_all();
                     lock.unlock();
-                    try {
-                        const auto begin = Clock::now();
-                        write_progress(line);
-                        progress_write_seconds_ += seconds_since(begin);
-                        progress_bytes_ += line.size();
-                    } catch (const std::exception& error) {
-                        std::lock_guard<std::mutex> failed_lock(mutex_);
-                        error_ = error.what();
-                        error_exception_ = std::current_exception();
-                        progress_failed_ = true;
-                        pending_.clear();
-                        changed_.notify_all();
-                        StopReason expected = StopReason::kNone;
-                        reason_.compare_exchange_strong(expected, StopReason::kCancelled);
-                    }
+                    write_row(line, true);
                     continue;
                 }
                 if (timed_out_) {
@@ -2028,7 +2204,12 @@ private:
     std::condition_variable changed_;
     std::map<std::uint64_t, ActiveTrial> active_;
     std::map<std::uint64_t, std::string> pending_;
+    std::deque<std::string> announcements_;
+    std::vector<TrialRecord> timed_out_trials_;
     std::size_t finishing_ = 0;
+    // The trials of this run: these and all from the first new one on.
+    const std::vector<std::uint64_t> left_over_;
+    const std::uint64_t first_new_id_;
     std::uint64_t next_progress_id_ = 0;
     std::ofstream trials_file_;
     std::unique_ptr<StudyOutputFile> study_trials_file_;
@@ -2516,7 +2697,7 @@ pfh::detail::ResultDocument render_results(
 
     pfh::detail::ResultDocument document;
     if (auto* spool = archive.spool()) {
-        spool->seal(archive.completed);
+        spool->seal(archive.added);
         document.trials = spool;
         document.before_trials = out.str();
         out.str(std::string{});
@@ -2617,7 +2798,8 @@ pfh::detail::ResultDocument render_results(
         out << ",\n  \"early_stop\": {\"patience_trials\": " << early_stop.patience_trials
             << ", \"trigger_trial_id\": " << id(early_stop.trigger_trial_id)
             << ", \"drained_through_trial_id\": " << id(early_stop.drained_through_trial_id)
-            << ", \"reference_scope\": \"part\"";
+            << ", \"reference_scope\": \"" << (options.study_dir.empty() ? "part" : "study")
+            << '"';
         if (early_stop.fail_fast)
             out << ", \"failed_trial_id\": " << id(early_stop.failed_trial_id);
         out << '}';
@@ -3108,15 +3290,18 @@ PreparedStudy prepare(Options options) {
         // Whole-file admission before any symbol feed, plugin, dataset or trial work.
         auto list = pfh::detail::load_candidate_list(options.candidates, space,
                                                      options.fixed_inputs, options.output);
-        // An explicit budget must be N and N is positive, so an explicit 0 is refused; zero
-        // keeps its "not given" meaning for every other sampler.
-        if (options.max_trials_given && options.max_trials == 0)
-            throw pfh::TypedHpoError<std::invalid_argument>(
-                "hpo_study_spec_invalid", {{"reason", "sampler"}},
-                "the trial budget (0) must be omitted or equal the candidate list length (" +
-                    std::to_string(list.size()) + ")");
-        pfh::detail::require_candidate_list_budget(options.max_trials, list.size());
-        options.max_trials = list.size();
+        // A part of a study in a folder can be shorter than what is left of the list.
+        if (options.study_dir.empty()) {
+            // An explicit budget must be N and N is positive, so an explicit 0 is refused; zero
+            // keeps its "not given" meaning for every other sampler.
+            if (options.max_trials_given && options.max_trials == 0)
+                throw pfh::TypedHpoError<std::invalid_argument>(
+                    "hpo_study_spec_invalid", {{"reason", "sampler"}},
+                    "the trial budget (0) must be omitted or equal the candidate list length (" +
+                        std::to_string(list.size()) + ")");
+            pfh::detail::require_candidate_list_budget(options.max_trials, list.size());
+            options.max_trials = list.size();
+        }
         options.candidate_list =
             std::make_shared<const pfh::detail::CandidateList>(std::move(list));
     }
@@ -3214,6 +3399,10 @@ PreparedStudy prepare(Options options) {
                 "hpo_study_spec_invalid", {{"reason", "study"}},
                 "finite candidate policy requires a step on every varying real dimension");
         }
+    }
+    // A part of a study in a folder can be shorter than what is left of the space.
+    if (options.candidate_policy != pfh::CandidatePolicy::SamplerDefault &&
+        options.study_dir.empty()) {
         const auto remaining = *finite_cardinality -
             (options.warm_history ? options.warm_history->tried_count() : 0);
         if (options.warm_history && (options.max_trials > remaining ||
@@ -3327,7 +3516,7 @@ struct TrialContextPlan {
 };
 
 // A trial that has ended, and whether the study counts it: not one that was skipped because the
-// study had stopped, and not one that came after a timeout.
+// study had stopped, not one that came after a timeout, and not one that the next part runs anew.
 struct TrialEnd {
     TrialRecord trial;
     bool counts = false;
@@ -3338,8 +3527,9 @@ struct TrialEnd {
 // own, where there is one. One that still lacks memory or disk space runs once more when no other
 // trial does, with the room of all of them. A single worker had that room at once, but the system
 // may have killed its run for the sake of another program. A limit on the files of each single run
-// stays the same then, so that failure stands. `evaluate` makes the finished record in the place
-// that it gets, and knows whether the trial runs alone there.
+// stays the same then, so that failure stands. If a study in a folder stops before such a run, the
+// trial isn't finished, like any other that it skips. `evaluate` makes the finished record in the
+// place that it gets, and knows whether the trial runs alone there.
 template <class Evaluate>
 TrialEnd run_trial(const TrialRecord& record, unsigned workers, RunState& state,
                    RunPlaces& places, const Evaluate& evaluate) {
@@ -3359,6 +3549,7 @@ TrialEnd run_trial(const TrialRecord& record, unsigned workers, RunState& state,
         return trial;
     };
     auto trial = run(false);
+    bool left_open = false;
     const auto once_more = [&](bool alone) {
         turn.reset();
         state.wait_to_repeat(record.trial_id);
@@ -3366,18 +3557,140 @@ TrialEnd run_trial(const TrialRecord& record, unsigned workers, RunState& state,
         release_free_heap();
         if (state.repeat(record.trial_id))
             trial = run(alone);
+        else
+            left_open = state.made_in_parts();
     };
     if (trial.out_of_room && !ended_for_files(trial.failure) &&
         turn->place() == RunPlaces::Place::kThread && places.found_no_room())
         once_more(false);
     if (trial.out_of_room && trial.failure.code != "run_resource_quota_exceeded" &&
-        (workers > 1 || trial.killed))
+        (workers > 1 || trial.killed) && !left_open)
         once_more(true);
     // Without a turn: finish() can wait for a trial that still waits for its own.
     turn.reset();
+    if (left_open) {
+        state.skip(record.trial_id);
+        return {record, false};
+    }
     const bool counts = state.finish(trial);
     return {std::move(trial), counts};
 }
+
+// The runs of one study: each has a thread of this program or a process of its own, see RunPlaces.
+class StudyRuns final {
+public:
+    using Cuts = std::vector<std::optional<double>>;
+
+    // The processes split off here, with all that stands then, and this program must have no other
+    // thread yet. What is given here has to outlive the runs. They ask `pruner` only for what never
+    // changes: the cuts come with each trial.
+    StudyRuns(const PreparedStudy& prepared, const Options& options,
+              const std::vector<pfh::TrialExecutor>& executors, const pfh::Pruner& pruner,
+              unsigned workers)
+        : prepared_(prepared), options_(options), pruner_(pruner), workers_(workers),
+          room_(options, workers, executors), constraint_policy_(options.evaluation_policy),
+          expressions_{&prepared.objective} {
+        contexts_.reserve(executors.size());
+        for (std::size_t index = 0; index < executors.size(); ++index)
+            contexts_.push_back(
+                std::make_unique<const TrialContextPlan>(room_.executors(index), pruner));
+        room_.note_limit(contexts_.front()->runs.beside_others);
+        constraint_policy_.division_by_zero = pfh::DivisionByZeroPolicy::Reject;
+        constraint_policy_.non_finite_metric = pfh::NonFinitePolicy::Reject;
+        constraint_policy_.non_finite_result = pfh::NonFinitePolicy::Reject;
+        for (const auto* list : {&prepared.constraints, &prepared.recorded_metrics})
+            for (const auto& expression : *list)
+                expressions_.push_back(&expression);
+        if (options.processes && room_.known())
+            processes_ = pfh::detail::WorkerProcesses::start(
+                [this](std::string_view request) { return serve(request); }, options.only_here);
+        places_.emplace(room_, workers, processes_ != nullptr);
+        share_heap_if_short(workers);
+    }
+
+    TrialEnd run(const TrialRecord& record, const Cuts& cuts, RunState& state) {
+        const auto in_its_place = [&](RunPlaces::Place place, bool alone) {
+            return place == RunPlaces::Place::kProcess ? evaluate_in_process(record, cuts, alone)
+                                                       : evaluate(record, cuts, place, alone);
+        };
+        return run_trial(record, workers_, state, *places_, in_its_place);
+    }
+
+    // No run follows: the result gets their memory. No other thread may call end_all() any more.
+    void finish() {
+        processes_.reset();
+        places_->finish();
+    }
+
+    // For a program that ends in the middle of its runs, see WorkerProcesses.
+    void end_all() noexcept {
+        if (processes_)
+            processes_->end_all();
+    }
+
+private:
+    TrialRecord evaluate(const TrialRecord& record, const Cuts& cuts, RunPlaces::Place place,
+                         bool alone) const {
+        const auto id = record.data_context ? record.data_context->id.value : 0;
+        const auto& context = *contexts_.at(static_cast<std::size_t>(id));
+        const auto& executor = alone ? context.runs.alone
+                               : place == RunPlaces::Place::kProcess
+                                   ? context.runs.in_process
+                                   : context.runs.beside_others;
+        return evaluate_candidate(record, prepared_.space, options_, executor, prepared_.objective,
+                                  prepared_.constraints, expressions_, constraint_policy_, pruner_,
+                                  context.bar_counts, cuts);
+    }
+
+    // In a run's process: the answer to the request of evaluate_in_process().
+    std::string serve(std::string_view request) const {
+        pfh::Candidate candidate;
+        Cuts cuts;
+        bool alone = false;
+        pfh::detail::MessageReader reader(request);
+        reader(candidate.id, candidate.values, cuts, alone);
+        const auto trial = evaluate(make_trial_record(candidate, options_), cuts,
+                                    RunPlaces::Place::kProcess, alone);
+        pfh::detail::MessageWriter answer;
+        exchange_result(answer, trial);
+        return answer.take();
+    }
+
+    TrialRecord evaluate_in_process(const TrialRecord& record, const Cuts& cuts, bool alone) {
+        pfh::detail::MessageWriter request;
+        request(record.candidate.id, record.candidate.values, cuts, alone);
+        if (alone)
+            processes_->dismiss();
+        const auto begin = std::chrono::steady_clock::now();
+        const auto answer = processes_->ask(request.take(), places_->begin_in_process(alone));
+        if (answer.no_worker) {
+            places_->no_process();
+            return evaluate(record, cuts, RunPlaces::Place::kThread, alone);
+        }
+        auto trial = record;
+        if (answer.text) {
+            pfh::detail::MessageReader reader(*answer.text);
+            exchange_result(reader, trial);
+            if (places_->ended_in_process(answer.peak, std::chrono::steady_clock::now() - begin))
+                processes_->let_go();
+        } else {
+            name_ended_process(trial, answer.status);
+            places_->lost_process(trial.out_of_room);
+        }
+        return trial;
+    }
+
+    const PreparedStudy& prepared_;
+    const Options& options_;
+    const pfh::Pruner& pruner_;
+    const unsigned workers_;
+    const RunRoom room_;
+    pfh::EvaluationPolicy constraint_policy_;
+    std::vector<const pfh::MetricExpression*> expressions_;
+    std::vector<std::unique_ptr<const TrialContextPlan>> contexts_;
+    std::unique_ptr<pfh::detail::WorkerProcesses> processes_;
+    std::optional<RunPlaces> places_;
+};
 
 bool restore_context_tpe_history(
     pfh::TpeSampler& sampler, const pfh::detail::WarmHistory& history,
@@ -3462,13 +3775,6 @@ StudyResult run_study_contexts(
     const auto& finite_cardinality = prepared.finite_cardinality;
     auto pruner = prepared.pruner;
     admit_context_continuation(options, space, pruner);
-    const auto& objective = prepared.objective;
-    const auto& constraints = prepared.constraints;
-    std::vector<const pfh::MetricExpression*> expressions{&objective};
-    for (const auto& constraint : constraints)
-        expressions.push_back(&constraint);
-    for (const auto& metric : prepared.recorded_metrics)
-        expressions.push_back(&metric);
     const bool rolling = options.schedule == "rolling";
     if ((options.trial_timeout_seconds > 0.0 || options.max_wall_seconds > 0.0) &&
         (!callbacks.timeout_publish || !callbacks.timeout_exit || !callbacks.timeout_failure))
@@ -3504,80 +3810,14 @@ StudyResult run_study_contexts(
     } else {
         add_context(*single_view, prepared.configuration);
     }
-    const RunRoom room(options, worker_count, executors);
-    std::vector<std::unique_ptr<const TrialContextPlan>> contexts;
-    contexts.reserve(executors.size());
-    for (std::size_t index = 0; index < executors.size(); ++index)
-        contexts.push_back(
-            std::make_unique<const TrialContextPlan>(room.executors(index), pruner));
-    room.note_limit(contexts.front()->runs.beside_others);
 #ifdef PINEFORGE_HPO_PROOF_CURVES
     if (outputs && !options.proof_curves.empty())
         options.proof_curve_writer = std::make_shared<ProofCurveWriter>(options.proof_curves, true);
 #endif
-    const auto context_for = [&](const TrialRecord& record) -> const TrialContextPlan& {
-        const auto id = record.data_context ? record.data_context->id.value : 0;
-        return *contexts.at(static_cast<std::size_t>(id));
-    };
+    StudyRuns runs(prepared, options, executors, pruner, worker_count);
     const auto verify_bound_inputs = [&] {
         if (options.context_selector)
             options.context_selector->catalogue().verify_unchanged();
-    };
-    pfh::EvaluationPolicy constraint_policy = options.evaluation_policy;
-    constraint_policy.division_by_zero = pfh::DivisionByZeroPolicy::Reject;
-    constraint_policy.non_finite_metric = pfh::NonFinitePolicy::Reject;
-    constraint_policy.non_finite_result = pfh::NonFinitePolicy::Reject;
-
-    using Cuts = std::vector<std::optional<double>>;
-    const auto evaluate = [&](const TrialRecord& record, const Cuts& cuts,
-                              RunPlaces::Place place, bool alone) {
-        const auto& context = context_for(record);
-        const auto& executor = alone ? context.runs.alone
-                               : place == RunPlaces::Place::kProcess
-                                   ? context.runs.in_process
-                                   : context.runs.beside_others;
-        return evaluate_candidate(record, space, options, executor, objective, constraints,
-                                  expressions, constraint_policy, pruner, context.bar_counts,
-                                  cuts);
-    };
-    // The processes begin with all that stands above, and this one must have no thread yet.
-    std::unique_ptr<pfh::detail::WorkerProcesses> processes;
-    if (options.processes && room.known())
-        processes = pfh::detail::WorkerProcesses::start([&](std::string_view request) {
-            pfh::Candidate candidate;
-            Cuts cuts;
-            bool alone = false;
-            pfh::detail::MessageReader reader(request);
-            reader(candidate.id, candidate.values, cuts, alone);
-            const auto trial = evaluate(make_trial_record(candidate, options), cuts,
-                                        RunPlaces::Place::kProcess, alone);
-            pfh::detail::MessageWriter answer;
-            exchange_result(answer, trial);
-            return answer.take();
-        }, options.only_here);
-    RunPlaces places(room, worker_count, processes != nullptr);
-    const auto evaluate_in_process = [&](const TrialRecord& record, const Cuts& cuts, bool alone) {
-        pfh::detail::MessageWriter request;
-        request(record.candidate.id, record.candidate.values, cuts, alone);
-        if (alone)
-            processes->dismiss();
-        const auto begin = std::chrono::steady_clock::now();
-        const auto answer = processes->ask(request.take(), places.begin_in_process(alone));
-        if (answer.no_worker) {
-            places.no_process();
-            return evaluate(record, cuts, RunPlaces::Place::kThread, alone);
-        }
-        auto trial = record;
-        if (answer.text) {
-            pfh::detail::MessageReader reader(*answer.text);
-            exchange_result(reader, trial);
-            if (places.ended_in_process(answer.peak, std::chrono::steady_clock::now() - begin))
-                processes->let_go();
-        } else {
-            name_ended_process(trial, answer.status);
-            places.lost_process(trial.out_of_room);
-        }
-        return trial;
     };
 
     TrialArchive archive(options, space, finite_cardinality.has_value());
@@ -3616,12 +3856,10 @@ StudyResult run_study_contexts(
         callbacks.timeout_publish(document);
         if (auto* spool = archive.spool())
             spool->close();
-        if (processes)
-            processes->end_all();
+        runs.end_all();
         callbacks.timeout_exit(failure);
     }, [&](const std::exception& error) {
-        if (processes)
-            processes->end_all();
+        runs.end_all();
         callbacks.timeout_failure(error);
     }, outputs.has_value());
     const auto direction = options.direction == Direction::kMaximize
@@ -3630,16 +3868,6 @@ StudyResult run_study_contexts(
     const auto batch_size = options.batch_size ? options.batch_size : options.workers;
     const auto available_ids = std::numeric_limits<std::uint64_t>::max() -
         (options.warm_history ? options.warm_history->next_id : 0);
-    const auto run_one = [&](const TrialRecord& record, const Cuts& cuts) {
-        return run_trial(record, worker_count, state, places,
-                         [&](RunPlaces::Place place, bool alone) {
-                             return place == RunPlaces::Place::kProcess
-                                        ? evaluate_in_process(record, cuts, alone)
-                                        : evaluate(record, cuts, place, alone);
-                         })
-            .trial;
-    };
-    share_heap_if_short(worker_count);
     pfh::BatchExecutor<TrialRecord> workers(worker_count);
     double proposal_seconds = 0.0;
     double barrier_seconds = 0.0;
@@ -3671,7 +3899,7 @@ StudyResult run_study_contexts(
                 ++proposed;
                 auto record = make_trial_record(*candidate, options);
                 batch.push_back(workers.submit([&, record = std::move(record), cuts] {
-                    return run_one(record, cuts);
+                    return runs.run(record, cuts, state).trial;
                 }));
             }
             if (!batch.empty())
@@ -3762,7 +3990,7 @@ StudyResult run_study_contexts(
             auto record = make_trial_record(*candidate, options);
             // Every task takes its finish number as its last step, whichever way it returns.
             inflight.push_back(workers.submit([&, record = std::move(record), cuts] {
-                auto trial = run_one(record, cuts);
+                auto trial = runs.run(record, cuts, state).trial;
                 rolling_finish.stamp(trial.trial_id);
                 return trial;
             }));
@@ -3942,10 +4170,7 @@ StudyResult run_study_contexts(
     const double capacity = workers.elapsed_seconds() * worker_count;
     // Where a time limit has ended the study, its thread ends the runs and then the program.
     state.shutdown();
-    // The result gets the memory of the runs.
-    processes.reset();
-    places.finish();
-
+    runs.finish();
     if (archive.completed == 0 && !state.stopped())
         throw pfh::TypedHpoError<std::runtime_error>("hpo_invariant", {},
                                                      "sampler produced no candidates");
@@ -4054,6 +4279,389 @@ void publish(const Options& options, const pfh::detail::ResultDocument& json,
     publish_result(json);
 }
 
+// Opens the folder of the study before anything else is loaded. So a run is refused early if
+// another one is at work there, or if a file is missing that it needs. Rows it only joins, and
+// without them it leaves that to a later part.
+std::unique_ptr<pfh::study::StudyWriter> open_study_folder(Options& options) {
+    if (options.study_dir.empty())
+        return nullptr;
+    pfh::study::make_folder(options.study_dir);
+    const std::pair<const char*, const std::filesystem::path*> outputs[] = {
+        {"--output", &options.output},
+        {"--trials-file", &options.trials_file},
+        {"--scheduler-stats", &options.scheduler_stats},
+    };
+    for (const auto& [option, path] : outputs)
+        if (!path->empty() && pfh::study::is_own_file(options.study_dir, *path))
+            usage_error(std::string(option) + " must not name a file of the study itself: " +
+                        path->string());
+    auto folder =
+        std::make_unique<pfh::study::StudyWriter>(options.study_dir, options.keep_replaced);
+    const auto& study = folder->study();
+    if (!study || !study->state)
+        return folder;
+    for (const auto* entry : pfh::study::needed_files(*study))
+        if (entry->kind != pfh::study::FileKind::kRows &&
+            !pfh::study::stands(folder->folder() / entry->name))
+            pfh::study::file_missing(entry->name);
+    if (!options.warm_start.empty()) {
+        pfh::study::require_taken_over(folder->folder(), *study, options.warm_start);
+        options.warm_start.clear();
+    }
+    // The size of a batch belongs to the study, the number of workers doesn't.
+    const auto& batch_size = pfh::detail::field(study->identity, "batch_size");
+    if (options.schedule == "batches" && !options.batch_size_given &&
+        batch_size.kind == pfh::detail::Json::Kind::String)
+        options.batch_size = pfh::study::decimal_number(batch_size);
+    return folder;
+}
+
+pfh::study::Outcome trial_outcome(const TrialRecord& trial) {
+    // The row of an older study doesn't say what a trial lacked, but its failure can.
+    return {failed_trial(trial), trial.feasible, trial.status == "ok" && trial.feasible,
+            trial.objective, trial.rung_scores,
+            trial.out_of_room || ended_for_room(trial.failure)};
+}
+
+// What --progress-fd has to say of the commits at the start of a part, when nobody can write yet.
+// If the part fails before somebody takes these rows, they are written all the same, since the
+// commits stand: the reader has to know which files came and went.
+class EarlyRows final {
+public:
+    explicit EarlyRows(int descriptor) : descriptor_(descriptor) {}
+    ~EarlyRows() {
+        for (const auto& row : rows_)
+            if (descriptor_ < 0 || !write(row))
+                return;
+    }
+    EarlyRows(const EarlyRows&) = delete;
+    EarlyRows& operator=(const EarlyRows&) = delete;
+
+    void add(std::string row) { rows_.push_back(std::move(row)); }
+    std::vector<std::string> take() { return std::exchange(rows_, {}); }
+
+private:
+    // False if the reader has gone, or if it makes no room for two seconds.
+    bool write(std::string_view row) const noexcept {
+        while (!row.empty()) {
+            struct pollfd descriptor {descriptor_, POLLOUT, 0};
+            const int ready = ::poll(&descriptor, 1, 2000);
+            if (ready < 0 && errno == EINTR)
+                continue;
+            if (ready <= 0 || (descriptor.revents & POLLOUT) == 0)
+                return false;
+            const auto count = ::write(descriptor_, row.data(),
+                                       std::min<std::size_t>(row.size(), PIPE_BUF));
+            if (count > 0)
+                row.remove_prefix(static_cast<std::size_t>(count));
+            else if (count == 0 || (errno != EINTR && errno != EAGAIN))
+                return false;
+        }
+        return true;
+    }
+
+    int descriptor_;
+    std::vector<std::string> rows_;
+};
+
+// Makes one part of a study that keeps its own folder.
+StudyResult run_in_folder(PreparedStudy& prepared, pfh::study::StudyWriter& folder,
+                          const StudyCallbacks& callbacks, StudyClock::time_point started) {
+    namespace study = pfh::study;
+    using Desk = study::Desk<TrialRecord>;
+    constexpr auto kNoLimit = std::numeric_limits<std::uint64_t>::max();
+    const auto seconds_since = [](StudyClock::time_point begin) {
+        return std::chrono::duration<double>(StudyClock::now() - begin).count();
+    };
+    auto options = prepared.options;
+    auto pruner = prepared.pruner;
+    const auto& space = prepared.space;
+    const bool rolling = options.schedule == "rolling";
+    const auto worker_count = workers_of(prepared);
+    const std::vector<pfh::TrialExecutor> executors{pfh::TrialExecutor(
+        prepared.plugin, pfh::DatasetView(prepared.dataset), prepared.configuration)};
+    // The lock on the folder ends with this program, however long a run's process is still there.
+    options.only_here.push_back(folder.lock());
+    StudyRuns runs(prepared, options, executors, pruner, worker_count);
+
+    // --progress-fd gets a row for every commit.
+    RunState* rows = nullptr;
+    EarlyRows early_rows(options.progress_fd);
+    const study::Tell tell = [&](const study::Study& now, const study::FileChanges& changes) {
+        auto row = study::commit_row(now, changes);
+        if (rows)
+            rows->announce(std::move(row));
+        else
+            early_rows.add(std::move(row));
+    };
+
+    const auto before = folder.study();
+    const auto strategy = study::begin_part(prepared, folder, tell);
+    const auto layout = folder.study()->layout;
+    study::Points points(prepared, *folder.study());
+    options.numeric_build_identity = points.numeric_build();
+    study::Part part;
+    part.trials = options.max_trials ? options.max_trials : kNoLimit;
+    part.patience = options.no_improvement_trials;
+    part.fail_fast = options.fail_fast;
+    part.best_rows = options.best_k;
+    part.show = [&](const study::RowBlock& block, std::size_t row) {
+        auto trial = study::trial_at<TrialRecord>(layout, block, row);
+        trial.row_space = RowSpace::kNone;
+        return pfh::detail::parse_json(render_trial(trial));
+    };
+    study::Session session(
+        folder, points.numbers(),
+        {options.batch_size ? options.batch_size : options.workers, options.batch_lag, rolling,
+         options.direction == Direction::kMinimize},
+        part, points.proposer(), pruner, points.tried());
+    study::note_strategy(session, strategy);
+
+    auto committed = StudyClock::now();
+    const auto commit = [&](bool last, bool may_join) {
+        callbacks.before_publish();
+        study::commit_part(session, folder, points.tried().get(), last,
+                           may_join && !options.no_join, tell);
+        committed = StudyClock::now();
+    };
+    if (options.warm_history) {
+        study::take_over(
+            session, prepared,
+            [&](const pfh::Candidate& candidate) { return make_trial_record(candidate, options); },
+            trial_outcome);
+        points.learn(options);
+        commit(false, true);
+        // All of it stands in the folder now.
+        options.warm_history.reset();
+        prepared.options.warm_history.reset();
+    }
+
+    const std::vector<std::uint64_t> left_over(session.left_over().begin(),
+                                               session.left_over().end());
+    const auto first_new = session.next_id();
+    const auto trials_before = session.trials();
+    const bool had_end = session.no_point_left();
+    options.first_trial_id = session.first_id();
+    options.sobol_first_index = session.first_id();
+    options.sobol_parent_exact = trials_before == session.first_id() && !session.inexact_from();
+    std::uint64_t scored = 0;
+    for (const auto& [status, many] : session.by_status())
+        scored += status == "ok" || status == "constraint_violation" ? many : 0;
+    TrialArchive archive(options, space, false);
+    archive.go_on(left_over, first_new, scored, study::noted_block_layout(session.notes()));
+
+    Desk desk;
+    RunState state(options, started, archive, callbacks.cancelled,
+                   [&](const std::vector<TrialRecord>&, const char* reason, std::exception_ptr) {
+                       desk.time_out(reason);
+                   },
+                   [&](const std::exception& error) {
+                       runs.end_all();
+                       callbacks.timeout_failure(error);
+                   },
+                   false, left_over, first_new);
+    rows = &state;
+    for (auto& row : early_rows.take())
+        state.announce(std::move(row));
+    CompletionLog log;
+    pfh::BatchExecutor<void> workers(worker_count);
+    std::uint64_t running = 0;
+    std::optional<std::uint64_t> last_id;
+    double proposal_seconds = 0.0;
+    double barrier_seconds = 0.0;
+
+    // With batches the session itself says how many trials may wait for a worker.
+    const auto hand_out = [&] {
+        while ((!rolling || running < worker_count) && !state.stopped()) {
+            const auto begin = StudyClock::now();
+            auto work = session.next();
+            proposal_seconds += seconds_since(begin);
+            if (!work)
+                return;
+            if (rolling && work->candidate.id >= first_new)
+                log.note_proposal(work->candidate.id - first_new);
+            workers.submit([&, record = make_trial_record(work->candidate, options),
+                            cuts = std::move(work->cuts)] {
+                Desk::Item item;
+                try {
+                    auto end = runs.run(record, *cuts, state);
+                    if (end.counts)
+                        item.trial = std::move(end.trial);
+                } catch (...) {
+                    item.failure = std::current_exception();
+                    // Like put(): others can wait for this trial's place among the rows.
+                    [&]() noexcept { state.skip(record.trial_id); }();
+                }
+                desk.put(std::move(item));
+            });
+            ++running;
+        }
+    };
+    const auto learn = [&](const TrialRecord& trial) {
+        if (study::has_return_blocks(trial) && !session.notes().find(study::kBlocksNote))
+            session.notes().members[study::kBlocksNote] =
+                study::block_layout_json(*trial.return_block_layout);
+        last_id = std::max(last_id.value_or(0), trial.trial_id);
+        session.finish(trial, trial_outcome(trial));
+    };
+    // Waits for a moment if no trial has finished since the last call.
+    const auto take = [&] {
+        const auto begin = StudyClock::now();
+        const auto items = desk.take();
+        barrier_seconds += seconds_since(begin);
+        running -= items.size();
+        for (const auto& item : items) {
+            if (item.failure)
+                std::rethrow_exception(item.failure);
+            if (!item.trial)
+                continue;
+            if (rolling)
+                log.note_completion(item.trial->trial_id);
+            learn(*item.trial);
+        }
+    };
+
+    try {
+        for (;;) {
+            hand_out();
+            if (desk.timeout() || (running == 0 && !state.timed_out()))
+                break;
+            take();
+            if (session.changed() && (seconds_since(committed) >= options.study_commit_seconds ||
+                                      session.waiting_bytes() >= study::kMostWaitingBytes))
+                commit(false, !state.stopped());
+        }
+        const auto timeout = desk.timeout();
+        double capacity = 0.0;
+        if (timeout) {
+            // The trials that had finished before are on their way.
+            while (session.trials_here() + state.timed_out_trials().size() < archive.added)
+                take();
+            for (const auto& trial : state.timed_out_trials())
+                learn(trial);
+        } else {
+            workers.close();
+            capacity = workers.elapsed_seconds() * worker_count;
+            runs.finish();
+        }
+        auto stop = session.stops();
+        const bool study_stopped = stop.trigger_trial_id || stop.failed_trial_id;
+        if (session.changed() || study_stopped || session.no_point_left() != had_end)
+            commit(true, !timeout && !state.stopped());
+        if (session.trials_here() == 0 && !study_stopped && !timeout && !state.stopped()) {
+            if (session.no_point_left())
+                throw pfh::detail::SpaceExhausted();
+            if (session.no_id_left())
+                throw pfh::TypedHpoError<std::runtime_error>(
+                    "hpo_study_ids_exhausted", {},
+                    "the study in " + folder.folder().string() +
+                        " has used up all trial ids; only a new folder can go on");
+        }
+        if (timeout)
+            state.write_announcements();
+        else
+            state.shutdown();
+        const auto failure = state.progress_error();
+
+        // The best trials of the whole study, those of earlier parts too.
+        const auto blocks = study::noted_block_layout(session.notes());
+        const study::RowTable table(layout.columns());
+        study::RowBlock block(table);
+        std::vector<TrialRecord> best;
+        for (const auto& entry : session.best().rows()) {
+            if (best.size() == options.best_k)
+                break;
+            block.clear();
+            entry.second.append_to(block);
+            auto trial = study::trial_at<TrialRecord>(layout, block, 0);
+            trial.row_space = options.row_space;
+            trial.space_json = options.space_json;
+            if (blocks && trial.return_blocks) {
+                trial.return_block_layout = blocks;
+                // An older study can have had other blocks.
+                if (trial.return_blocks->status == pfh::ReturnBlocksStatus::Ok &&
+                    trial.return_blocks->count != blocks->n_b)
+                    trial.return_block_layout.reset();
+            }
+            best.push_back(std::move(trial));
+        }
+        StudyResult result;
+        if (!best.empty())
+            result.best_candidate = best.front().candidate;
+        std::sort(best.begin(), best.end(), [](const auto& left, const auto& right) {
+            return left.trial_id < right.trial_id;
+        });
+
+        // How many trials were asked for, from the beginning of the study on.
+        if (options.max_trials)
+            options.max_trials =
+                trials_before + std::min(options.max_trials, kNoLimit - trials_before);
+        if (options.candidate_list)
+            options.max_trials = std::min<std::uint64_t>(
+                options.max_trials ? options.max_trials : kNoLimit, options.candidate_list->size());
+        if (rolling && stop.enabled() && last_id)
+            stop.drained_through_trial_id = last_id;
+        std::string stop_reason = timeout ? *timeout : state.stop_reason();
+        if (!timeout && stop.failed_trial_id)
+            stop_reason = "trial_failed";
+        else if (stop_reason.empty() && stop.trigger_trial_id)
+            stop_reason = "no_improvement";
+        const auto different = points.different(session, *folder.study());
+        const bool lacked_room = archive.out_of_room != 0;  // in this part
+        archive.speak_for_study(session, different);
+
+        const auto render_start = RunState::Clock::now();
+        auto document = render_results(options, space, prepared.finite_cardinality, best, archive,
+                                       points.duplicates_skipped(), stop_reason, stop,
+                                       rolling ? &log : nullptr);
+        const auto missing = study::missing_rows(folder.folder(), *folder.study());
+        if (!missing.empty())
+            std::cerr << "pineforge-hpo-native: " << missing.size() << " of "
+                      << folder.study()->rows.size()
+                      << " row files are not in the study folder, the first one is "
+                      << missing.front() << "; their trials count, but study export needs them\n";
+        const auto member = study::part_json(
+            session, *folder.study(), first_new, last_id,
+            study::file_changes(before ? &*before : nullptr, *folder.study()), missing, rolling,
+            different ? nullptr : points.why_unknown());
+        document.end.insert(document.end.rfind("\n}"),
+                            ",\n  \"study_folder\": " + pfh::detail::dump_json(member));
+        document = append_process_failure(std::move(document), failure, timeout ? 3 : 1);
+        if (timeout) {
+            callbacks.timeout_publish(document);
+            if (auto* spool = archive.spool())
+                spool->close();
+            runs.end_all();
+            callbacks.timeout_exit(failure);
+        }
+        callbacks.publish(document, {capacity, workers.busy_seconds(), proposal_seconds,
+                                     barrier_seconds, state.serialization_seconds(),
+                                     state.progress_write_seconds(), state.progress_bytes(),
+                                     render_start});
+        if (auto* spool = archive.spool())
+            spool->close();
+        result.best_value = archive.best_value;
+        result.trials_completed = archive.completed;
+        result.trials_out_of_room = archive.out_of_room;
+        result.progress_failure = failure;
+        result.exit_code = failure                                ? 1
+                           : stop.failed_trial_id || lacked_room  ? 3
+                           : archive.best_trial_id                ? 0
+                                                                  : 2;
+        return result;
+    } catch (const std::exception& error) {
+        // The folder holds the study of the last commit. The workers still use what stands above.
+        state.cancel();
+        while (!desk.timeout() && (running != 0 || state.timed_out()))
+            running -= desk.take().size();
+        if (desk.timeout()) {
+            runs.end_all();
+            callbacks.timeout_failure(error);
+        }
+        throw;
+    }
+}
+
 int run(Options options) {
 #ifdef PINEFORGE_HPO_TEST_EVALUATION_COMPLETION
     // The study split must not give RunState a real start and an injected current time.
@@ -4061,7 +4669,8 @@ int run(Options options) {
 #else
     const auto started = StudyClock::now();
 #endif
-    const auto prepared = prepare(std::move(options));
+    const auto folder = open_study_folder(options);
+    auto prepared = prepare(std::move(options));
     StudyCallbacks callbacks;
     callbacks.cancelled = [] { return signal_cancelled.load(std::memory_order_relaxed); };
     callbacks.before_publish = [&] { prepared.verify_unchanged(); };
@@ -4084,7 +4693,9 @@ int run(Options options) {
         std::cout.flush();
         ::_exit(3);
     };
-    const auto result = run_study(prepared, pfh::DatasetView(prepared.dataset), callbacks, started);
+    const auto result = folder
+        ? run_in_folder(prepared, *folder, callbacks, started)
+        : run_study(prepared, pfh::DatasetView(prepared.dataset), callbacks, started);
     if (result.progress_failure)
         print_process_failure(result.progress_failure);
     if (result.trials_out_of_room)
@@ -4099,6 +4710,11 @@ int run(Options options) {
 int main(int argc, char** argv) {
     using namespace pineforge::hpo::cli;
     try {
+        if (argc > 1 && std::string(argv[1]) == "study")
+            return pfh::study::run_command(
+                argc, argv, [](const auto& layout, const auto& block, std::size_t row) {
+                    return render_trial(pfh::study::trial_at<TrialRecord>(layout, block, row));
+                });
         if (argc > 1 && std::string(argv[1]) == "warm-encode") {
             std::filesystem::path spec;
             std::filesystem::path symbol_feeds;
@@ -4227,6 +4843,10 @@ int main(int argc, char** argv) {
 #endif
         return run(std::move(options));
     } catch (const pfh::detail::WarmStartError& error) {
+        std::cerr << "pineforge-hpo-native: " << error.what() << '\n';
+        std::cout << pfh::detail::failure_document(error, 4);
+        return 4;
+    } catch (const pfh::study::OtherStudy& error) {
         std::cerr << "pineforge-hpo-native: " << error.what() << '\n';
         std::cout << pfh::detail::failure_document(error, 4);
         return 4;

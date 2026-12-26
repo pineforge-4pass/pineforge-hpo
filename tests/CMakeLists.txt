@@ -114,6 +114,11 @@ endif()
 target_compile_definitions(pineforge_hpo_test_warm_start PRIVATE
     PFH_TPE_SERIAL_GOLDENS="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/tpe-serial-goldens.txt")
 
+add_executable(pineforge_hpo_test_sampler_state test_sampler_state.cpp)
+target_link_libraries(pineforge_hpo_test_sampler_state PRIVATE PineForgeHPO::core)
+target_compile_options(pineforge_hpo_test_sampler_state PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME pineforge_hpo_sampler_state COMMAND pineforge_hpo_test_sampler_state)
+
 add_executable(pineforge_hpo_checkpoint_exchange checkpoint_exchange.cpp)
 target_link_libraries(pineforge_hpo_checkpoint_exchange PRIVATE PineForgeHPO::core)
 
@@ -897,6 +902,41 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t* bars, int bar_co
         $<TARGET_FILE:pineforge_hpo_fake_routing_strategy>
         "${CMAKE_CURRENT_BINARY_DIR}/symbol-continuation")
 
+    # A study's folder. Its files are read with the engine's header, so these need the engine.
+    add_executable(pineforge_hpo_test_study_rows test_study_rows.cpp)
+    target_include_directories(pineforge_hpo_test_study_rows PRIVATE
+        "${PROJECT_SOURCE_DIR}/src/cli")
+    target_link_libraries(pineforge_hpo_test_study_rows PRIVATE PineForgeHPO::engine_adapter)
+    target_compile_options(pineforge_hpo_test_study_rows PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME pineforge_hpo_study_rows COMMAND pineforge_hpo_test_study_rows
+        "${CMAKE_CURRENT_BINARY_DIR}/study-rows.pfr")
+
+    add_executable(pineforge_hpo_test_study_folder test_study_folder.cpp
+        ${PINEFORGE_HPO_CLI_SOURCES})
+    target_compile_definitions(pineforge_hpo_test_study_folder PRIVATE
+        PINEFORGE_HPO_VERSION="${PINEFORGE_HPO_VERSION}")
+    target_include_directories(pineforge_hpo_test_study_folder PRIVATE
+        "${PFH_RETURN_STATS_IDENTITY_DIRECTORY}")
+    target_link_libraries(pineforge_hpo_test_study_folder PRIVATE
+        PineForgeHPO::engine_adapter Threads::Threads ${CMAKE_DL_LIBS})
+    add_dependencies(pineforge_hpo_test_study_folder ${PFH_RETURN_STATS_IDENTITY_TARGET})
+    target_compile_options(pineforge_hpo_test_study_folder PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME pineforge_hpo_study_folder COMMAND pineforge_hpo_test_study_folder
+        "${CMAKE_CURRENT_BINARY_DIR}/study-folder")
+
+    add_executable(pineforge_hpo_test_study_session test_study_session.cpp
+        ${PINEFORGE_HPO_CLI_SOURCES})
+    target_compile_definitions(pineforge_hpo_test_study_session PRIVATE
+        PINEFORGE_HPO_VERSION="${PINEFORGE_HPO_VERSION}")
+    target_include_directories(pineforge_hpo_test_study_session PRIVATE
+        "${PFH_RETURN_STATS_IDENTITY_DIRECTORY}")
+    target_link_libraries(pineforge_hpo_test_study_session PRIVATE
+        PineForgeHPO::engine_adapter Threads::Threads ${CMAKE_DL_LIBS})
+    add_dependencies(pineforge_hpo_test_study_session ${PFH_RETURN_STATS_IDENTITY_TARGET})
+    target_compile_options(pineforge_hpo_test_study_session PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME pineforge_hpo_study_session COMMAND pineforge_hpo_test_study_session
+        "${CMAKE_CURRENT_BINARY_DIR}/study-session")
+
     add_executable(pineforge_hpo_symbol_feed_report symbol_feed_report.cpp)
     add_dependencies(pineforge_hpo_symbol_feed_report pineforge_hpo_test_study_split)
     target_include_directories(pineforge_hpo_symbol_feed_report PRIVATE "${PROJECT_SOURCE_DIR}/src/cli")
@@ -1043,8 +1083,8 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t* bars, int bar_co
                 $<TARGET_FILE:pineforge-hpo-native> $<TARGET_FILE:pineforge_hpo_fake_strategy>)
         set(memory_room_cases)
         if(PINEFORGE_HPO_ENABLE_SANITIZERS OR PINEFORGE_HPO_ENABLE_THREAD_SANITIZER)
-            # "refused" is left out: a sanitizer needs more memory than its limit.
-            set(memory_room_cases beside waits never limit bars)
+            # The two of "refused" are left out: a sanitizer needs more memory than its limit.
+            set(memory_room_cases beside waits never limit bars folder folder_stopped)
         endif()
         add_test(NAME pineforge_hpo_memory_room
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_memory_room.py"
@@ -1339,6 +1379,18 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t* bars, int bar_co
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_row_space.py"
                 $<TARGET_FILE:pineforge-hpo-native>
                 $<TARGET_FILE:pineforge_hpo_fake_strategy>)
+        add_test(NAME pineforge_hpo_study_dir
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_study_dir.py"
+                $<TARGET_FILE:pineforge-hpo-native>
+                $<TARGET_FILE:pineforge_hpo_fake_strategy>)
+        if(PINEFORGE_HPO_REQUIRE_RETURN_STATS_IDENTITY)
+            set_property(TEST pineforge_hpo_study_dir APPEND PROPERTY
+                ENVIRONMENT "PFH_REQUIRE_RETURN_STATS_IDENTITY=1")
+        endif()
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT PINEFORGE_HPO_ENABLE_THREAD_SANITIZER)
+            set_property(TEST pineforge_hpo_study_dir APPEND PROPERTY
+                ENVIRONMENT "PFH_RUNS_HAVE_PROCESSES=1")
+        endif()
         add_test(NAME pineforge_hpo_streamed_trial_retention
             COMMAND "${Python3_EXECUTABLE}" -I
                 "${CMAKE_CURRENT_SOURCE_DIR}/test_streamed_trial_retention.py"

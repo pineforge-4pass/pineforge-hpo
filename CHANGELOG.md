@@ -48,6 +48,22 @@
   all.
 - The `interpretation` text in the results of `dsr`, `holdout_compare` and `walkforward` has a new
   note (f), which names this command.
+- A study can keep its own folder and go on without an upper limit: `run --study-dir DIR
+  --max-trials N` adds N trials to it. N trials in any number of parts are the same N trials as in
+  one run, to the last bit, also after a part was killed; with the rolling schedule, whose order
+  depends on timing, no trial is lost and none counts twice. The folder takes the place of handing
+  the whole history over, so starting and committing no longer cost more with every trial. With it
+  come `--study-commit-seconds`, `--keep-replaced`, `--no-join`, `--accept-new-strategy` and
+  `--tpe-history-switch never`, the commands `study info`, `plan`, `check`, `join` and `export`, a
+  row on `--progress-fd` for every commit, the member `study_folder` in the result, and eight
+  failure codes. `prepare_run` accepts `study_dir=`. Without `--study-dir` a search gives what it
+  gave before. See `docs/study-folder.md`.
+- `--warm-start` refuses a Sobol study of an earlier version with a real setting, or an integer one
+  with `log`, with exit 4. Finish it with that version or begin it again; the same study gives the
+  same trials. For every other study nothing changes.
+- C++: `RandomSampler`, `TpeSampler` and `Pruner` give their state out and go on from it
+  (`state`/`restore`, `study_state`/`restore_study_state`), and `TpeSampler::reserve_in` keeps the
+  tried points of a finite policy in a set of the caller's own (`ReservedPoints`).
 
 ## 2.0.2 (2026-12-25)
 

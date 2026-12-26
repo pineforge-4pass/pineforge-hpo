@@ -19,9 +19,12 @@ ROOT = Path(__file__).resolve().parents[1]
 PREFIX = "hpo_fd6_"
 UINT64_MAX = (1 << 64) - 1
 IDS = (0, 17, (1 << 63) + 17, UINT64_MAX)
+# The sum and the number of these entries grow with every new code. The last eight are those of a
+# study's folder, as docs/failure-codes.md lists them.
 LEGACY_CATALOG_SHA256 = (
-    "37ba86dfd675530d3b847dfe484a6d05be8c94f3ef6a69a883470cf46ef5d00c"
+    "7a94a0f40f66f54f886b976db9740bbd8ba7ebfaa1a5b16a30d65713bc407135"
 )
+LEGACY_CATALOG_ENTRIES = 35
 ID_MESSAGES = {
     "hpo_fd6_finalized": ("FD6 projector is finalized",),
     "hpo_fd6_below_floor": ("FD6 trial ID is below the projector floor",),
@@ -290,7 +293,9 @@ def catalog_contract(document: dict, sites: list[SourceSite], failures: list[str
         "schema": document["schema"],
         "codes": {code: entry for code, entry in codes.items() if not code.startswith(PREFIX)},
     }
-    compare(len(legacy["codes"]), 27, "unrelated catalog entry count", failures)
+    compare(
+        len(legacy["codes"]), LEGACY_CATALOG_ENTRIES, "unrelated catalog entry count", failures
+    )
     legacy_bytes = (json.dumps(legacy, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     compare(
         hashlib.sha256(legacy_bytes).hexdigest(),

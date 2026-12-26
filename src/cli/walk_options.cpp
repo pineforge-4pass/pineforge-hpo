@@ -113,6 +113,7 @@ WalkOptions parse_walk_options(int argc, char** argv) {
     refuse(!study.trials_file.empty(), "--trials-file",
            "the trials of every window go into --output-dir");
     refuse(!study.scheduler_stats.empty(), "--scheduler-stats", "it runs one search per window");
+    refuse(!study.study_dir.empty(), "--study-dir", "every window has a study of its own");
 
     if (out.folder.empty())
         usage_error("walk-forward needs --output-dir");

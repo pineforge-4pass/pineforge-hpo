@@ -4,6 +4,7 @@
 #include <pineforge/memory_plan.h>
 #include <pineforge/pineforge.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -80,15 +81,28 @@ bool wait_until(int milliseconds, Condition condition) {
     return true;
 }
 
-// The best settings need all the memory. The first run of theirs has another one beside it, and
+// The best settings need all the memory. The first run of theirs has a later one beside it, and
 // one that shares the user's limit is not alone either.
 void need_all_the_memory(Strategy& strategy, int length, int attempt) {
-    if (length != kBest) {
-        if (length == kBest + 1)
-            wait_until(20'000, [] { return study.best_has_ended.load(); });
-        return;
+    if (length > kBest)
+        wait_until(20'000, [] { return study.best_has_ended.load(); });
+    // While this one runs, the best settings wait to run alone. The test can end the study then, by
+    // a signal or by a run of so many milliseconds.
+    if (const char* const stop = std::getenv("PFH_TEST_STOP"); stop && length == kBest + 1) {
+        const int pause = std::atoi(stop);
+        if (pause == 0)
+            ::kill(study.process, SIGTERM);
+        // This run can have a process of its own, so the study's needs a moment to meet the signal.
+        std::this_thread::sleep_for(std::chrono::milliseconds(pause != 0 ? pause : 300));
     }
-    const bool company = wait_until(attempt == 1 ? 20'000 : 300, [] { return study.running > 1; });
+    if (length != kBest)
+        return;
+    const auto later_one = [] {
+        return std::any_of(study.attempts.begin() + kBest + 1, study.attempts.end(),
+                           [](const auto& runs) { return runs > 0; });
+    };
+    const bool company = attempt == 1 ? wait_until(20'000, later_one)
+                                      : wait_until(300, [] { return study.running > 1; });
     if (company || strategy.limit == kUsersLimit)
         strategy.fail("out_of_memory", "std::bad_alloc");
     study.best_has_ended = true;

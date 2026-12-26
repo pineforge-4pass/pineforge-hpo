@@ -754,8 +754,8 @@ deduplicated, cached or fanned out.
   list's path or a value of it.
 - **Refused combinations:** a candidate policy other than `sampler_default`, a pruner other than
   `none`, a positive `--no-improvement-trials` (zero is accepted), and `--warm-start` (exit 4,
-  `hpo_warm_start_rejected`). There is no resume for a candidate list in this release and no
-  Python-side rewriting or merging of histories.
+  `hpo_warm_start_rejected`). A candidate list goes on in parts only in a study with a folder of
+  its own (`--study-dir`). There is no Python-side rewriting or merging of histories.
 - **Rows** are ordinary rows. Constraint violations and engine errors on admitted vectors are
   terminal rows, not admission errors, and the run continues past them unless `--fail-fast` is
   given, which leaves the rest of the list unevaluated. Cancellation, deadline,
@@ -944,8 +944,8 @@ TPE retains and refits the complete usable history. It is intended for bounded
 adaptive refinement, not `10^6`-`10^8` trial enumeration; use an external partitioned
 stateless search to reduce a mega-scale domain before starting a TPE study.
 
-CMA-ES, evolutionary sampling, durable study storage,
-and multi-objective Pareto optimization are not currently available.
+CMA-ES, evolutionary sampling, and multi-objective Pareto optimization are not
+currently available.
 
 ## Execution
 
@@ -980,8 +980,9 @@ from the start of the native run, so without the time that compiling the strateg
 passed on as `--max-wall-seconds`. At the limit no further trial starts, and `stop_reason` is
 `deadline`. Trials that are running then may finish. One that still runs 30 seconds later is
 recorded as `trial_timeout`, and the study ends with exit 3 and the result of its finished
-trials. Without the field, or with `null`, there is no limit. In a walk-forward the limit is for
-all windows together.
+trials. In a study with a folder of its own the next part runs that trial instead. Without the
+field, or with `null`, there is no limit. In a walk-forward the limit is for all windows
+together.
 
 `fail_fast: true` ends the study at its first failed trial. It is passed on as `--fail-fast`. A
 trial has failed when its status is `engine_error`, `objective_error`, `constraint_error`, or
@@ -1168,7 +1169,8 @@ The native executable accepts additional flags without extending StudySpec v1:
 - `--progress-fd N`: inherited writable descriptor for one flushed terminal-trial
   JSON object per line. One writer prevents interleaving. Each object equals its
   final `trials[]` entry; drain pipes concurrently and do not assume completion
-  order matches trial-ID order.
+  order matches trial-ID order. With `--study-dir` every commit adds a row with the one
+  member `study_commit`.
 - `--max-wall-seconds S`: positive finite wall seconds, including native
   initialization. Workers check before claiming a candidate and adaptive samplers
   check before a batch. At S, new work stops with `stop_reason: "deadline"`.
@@ -1181,6 +1183,7 @@ The native executable accepts additional flags without extending StudySpec v1:
   `failure_code: "hpo_trial_timeout"`, `failure_origin: "hpo"`, and empty
   `failure_args`. It keeps `stop_reason: "deadline"` or an earlier `"cancelled"`,
   publishes completed trials plus these unfinished records, then `_exit(3)` without worker joins.
+  With `--study-dir` these trials get no record, and the next part of the study runs them.
   With no active trials the deadline keeps its cooperative exit 0/2 behavior.
   This grace has no effect without `--max-wall-seconds`.
   Behavior change: a study with a wall cap whose in-flight trials outlast the default grace
@@ -1734,6 +1737,39 @@ rows never go to fd 3. A final `trials_out=all` result reconstructs minimal ance
 records only at rendering time; summary/none users should retain the original
 binary plus independently encoded new-trial chunks for subsequent continuation.
 
+## Studies that keep their own folder
+
+`run STUDY --study-dir DIR --max-trials N` makes N new trials of the study that lies in the
+folder DIR, or begins one there. Nothing else has to be handed over from part to part: no
+result, no history. N trials in any number of parts are the same N trials as in one run, to
+the last bit, for every sampler but `dlib_global`. With the `rolling` schedule two single
+runs differ too; there every id has one trial in the study, and none counts twice. If a part
+is killed, the next one runs again what had ended after the last commit.
+
+- The folder is an option of the command and no member of a study file, so the same file
+  makes every part. `sampler.trials` is then the size of a part, if `--max-trials` doesn't
+  give another one. Finite candidate policies and candidate lists take parts of any size;
+  the budget rules above hold for a study without a folder.
+- What decides over the trials has to stay the same: the study with its space, objective,
+  sampler and datasets, the symbol options, the pruner and the strategy. Another value is
+  refused with exit **4** before the first trial, and the message names it with both values.
+  `execution.workers`, `execution.timeout_seconds`, `execution.fail_fast`, `--best-k` and
+  `--no-improvement-trials` may change.
+- `sampler.config.history_switch` is 1000 if the study gives none. Then the state of TPE
+  stays small however long the study gets. `--tpe-history-switch never` keeps every
+  observation as a study without a folder does.
+- `--warm-start FILE --study-dir NEW` takes an older study over once, by the rules of
+  [Continuation and space identity](#continuation-and-space-identity-050). The page below
+  says what the older study can hand over.
+- `--accept-new-strategy` goes on with another build of the strategy, for example from a
+  newer engine. The result then says from which trial on.
+- A finite space without a point left ends a part with exit **5**, as it does without a
+  folder.
+
+The page [Studies that keep their own folder](study-folder.md) has all options, the members
+of the result, the files with their formats, the commands `pineforge-hpo study ...`, and the
+steps for a program that keeps the files elsewhere.
+
 ## Resolution and validation rules
 
 1. All file paths resolve against the directory containing `study.json`.
@@ -1758,8 +1794,8 @@ binary plus independently encoded new-trial chunks for subsequent continuation.
 - portfolio mode and multiple strategies/datasets;
 - account-equity aggregation and allocation optimization;
 - custom C++ objectives in study files;
-- persistence, resume, and worker recovery;
-- continuation or resume of a `candidates` list (its results can seed TPE history only);
+- worker recovery;
+- continuation of a `candidates` list by `--warm-start` (its results can seed TPE history only);
 - conditional/hierarchical spaces;
 - multi-objective directions and Pareto output;
 - true shared-account execution.

@@ -177,6 +177,15 @@ struct Options {
     bool batch_size_given = false;
     bool batch_lag_given = false;
     std::filesystem::path scheduler_stats;
+    // A study that keeps its own folder (docs/study-folder.md). Without the folder nothing below
+    // has a meaning.
+    std::filesystem::path study_dir;
+    double study_commit_seconds = 60.0;
+    bool keep_replaced = false;
+    bool no_join = false;
+    bool accept_new_strategy = false;
+    // The first trial that this part of the study runs.
+    std::uint64_t first_trial_id = 0;
     PrunerKind pruner = PrunerKind::None;
     std::string pruner_name = "none";
     std::vector<double> pruner_rungs{0.25, 0.5};

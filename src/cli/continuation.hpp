@@ -880,6 +880,9 @@ struct WarmHistory {
     bool binary = false;                       // the parent's form
     std::string sampler_state;
     std::vector<std::vector<std::optional<double>>> rung_scores;  // of the trials that have some
+    // In the order in which a complete result lists them. Rows without a space of their own have
+    // their constraint_values in this order.
+    std::vector<std::string> constraints;
     std::uint64_t completed = 0;
     std::uint64_t feasible = 0;
     std::uint64_t next_id = 0;
@@ -981,6 +984,9 @@ inline WarmHistory admit_json_parent(JsonParent parent, const std::filesystem::p
             throw TypedHpoError<std::runtime_error>(
                 "hpo_study_spec_invalid", {{"reason", "study"}},
                 "search space or objective differs (space_hash)");
+        if (parent_space)
+            for (const auto& item : field(field(*parent_space, "objective"), "constraints").items)
+                history.constraints.push_back(item.text());
         if (parent_space && (!data_context || parent_space->find("symbol_feeds")))
             validate_symbol_feeds_identity(parent_space->find("symbol_feeds"), current_space);
         if (document && document->kind == Json::Kind::Object) {

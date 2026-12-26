@@ -8,14 +8,168 @@
   "to": {
     "version": null,
     "unreleased": true,
-    "catalogSha256": "70ebcf5315bb09222e501ecba1b63a16fb334b27b64c4829bb19c9d470352b2a"
+    "catalogSha256": "40050e583e922070f5b1b2323ad9da8bf8b617ef3a397063b7c874658c528955"
   },
   "catalogSchema": {
     "before": "pineforge-hpo-failure-catalog/v1",
     "after": "pineforge-hpo-failure-catalog/v1"
   },
   "metadataChanges": [],
-  "added": [],
+  "added": [
+    {
+      "code": "hpo_study_disk_full",
+      "collection": "codes",
+      "entry": {
+        "class": "resource",
+        "retryable": true,
+        "args": {},
+        "templates": [
+          "There is no room on the disk for the study folder."
+        ],
+        "since": "2.0.4"
+      }
+    },
+    {
+      "code": "hpo_study_file_damaged",
+      "collection": "codes",
+      "entry": {
+        "class": "continuation",
+        "retryable": false,
+        "args": {},
+        "templates": [
+          "A file of the study folder is damaged."
+        ],
+        "since": "2.0.4"
+      }
+    },
+    {
+      "code": "hpo_study_file_missing",
+      "collection": "codes",
+      "entry": {
+        "class": "continuation",
+        "retryable": false,
+        "args": {},
+        "templates": [
+          "A file of the study folder is missing."
+        ],
+        "since": "2.0.4"
+      }
+    },
+    {
+      "code": "hpo_study_format_unsupported",
+      "collection": "codes",
+      "entry": {
+        "class": "continuation",
+        "retryable": false,
+        "args": {},
+        "templates": [
+          "This version doesn't know the format of the study folder."
+        ],
+        "since": "2.0.4"
+      }
+    },
+    {
+      "code": "hpo_study_identity_mismatch",
+      "collection": "codes",
+      "entry": {
+        "class": "continuation",
+        "retryable": false,
+        "args": {
+          "member": {
+            "kind": "string",
+            "values": [
+              "bar_magnifier",
+              "batch_lag",
+              "batch_size",
+              "candidate_list",
+              "candidate_policy",
+              "chart_bars",
+              "chart_timezone",
+              "constraints",
+              "direction",
+              "evaluation_policy",
+              "finer_bars",
+              "fixed_inputs",
+              "input_timeframe",
+              "objective",
+              "pbo_blocks",
+              "pruner",
+              "recorded_metrics",
+              "sampler",
+              "sampler_settings",
+              "schedule",
+              "script_timeframe",
+              "search_space",
+              "seed",
+              "session_calendar",
+              "strategy",
+              "strategy_overrides",
+              "symbol_facts",
+              "symbol_feeds",
+              "trade_start",
+              "warm_start"
+            ]
+          }
+        },
+        "templates": [
+          "The study folder holds a study that was made with other settings ({member})."
+        ],
+        "since": "2.0.4"
+      }
+    },
+    {
+      "code": "hpo_study_ids_exhausted",
+      "collection": "codes",
+      "entry": {
+        "class": "continuation",
+        "retryable": false,
+        "args": {},
+        "templates": [
+          "The study has used up all trial ids."
+        ],
+        "since": "2.0.4"
+      }
+    },
+    {
+      "code": "hpo_study_io_failed",
+      "collection": "codes",
+      "entry": {
+        "class": "resource",
+        "retryable": true,
+        "args": {
+          "operation": {
+            "kind": "string",
+            "values": [
+              "create",
+              "lock",
+              "open",
+              "read",
+              "rename",
+              "sync",
+              "write"
+            ]
+          }
+        },
+        "templates": [
+          "The study folder could not be used ({operation})."
+        ],
+        "since": "2.0.4"
+      }
+    },
+    {
+      "code": "hpo_study_locked",
+      "collection": "codes",
+      "entry": {
+        "class": "resource",
+        "retryable": true,
+        "args": {},
+        "templates": [
+          "Another program is at work in the study folder."
+        ],
+        "since": "2.0.4"
+      }
+    }
+  ],
   "changed": [
     {
       "code": "hpo_walkforward_unavailable",

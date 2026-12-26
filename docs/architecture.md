@@ -253,8 +253,9 @@ rejects any binary64 or strategy-ABI collision before execution.
 Four native samplers are implemented:
 
 - `GridSampler` exhausts the Cartesian product in stable dimension/value order;
-- `RandomSampler` uses `std::mt19937_64`, an explicit seed, rejection sampling
-  for bounded integers, and a stable 53-bit conversion for real values;
+- `RandomSampler` uses the numbers of `std::mt19937_64`, an explicit seed,
+  rejection sampling for bounded integers, and a stable 53-bit conversion for
+  real values;
 - `DlibGlobalSampler` wraps dlib `global_function_search` with move-only
   outstanding requests and explicit `ask()`, `tell()`, and `abandon()` calls;
 - `TpeSampler` fits independent per-dimension Parzen marginals and exposes the
@@ -542,7 +543,6 @@ objective, and constraint inputs.
 ## Not implemented yet
 
 - account/portfolio execution;
-- study persistence and checkpoint/resume;
 - distributed execution or process-worker recovery;
 - CMA-ES, evolutionary, or other additional Optuna-style samplers;
 - conditional/hierarchical spaces and multi-objective Pareto studies;

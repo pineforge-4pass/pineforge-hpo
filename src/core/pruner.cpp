@@ -7,6 +7,11 @@
 #include <utility>
 
 namespace pineforge::hpo {
+namespace {
+
+constexpr std::size_t kObservations = 1024;  // per rung
+
+}  // namespace
 
 Pruner::Pruner(PrunerKind kind, std::vector<double> rungs, unsigned eta, bool minimize)
     : kind_(kind), rungs_(std::move(rungs)), eta_(eta), minimize_(minimize),
@@ -73,12 +78,41 @@ void Pruner::observe(const std::vector<std::optional<double>>& scores) {
     for (std::size_t rung = 0; rung < std::min(scores.size(), history_.size()); ++rung) {
         if (!scores[rung] || !std::isfinite(*scores[rung]))
             continue;
-        if (history_[rung].size() < 1024) {
+        if (history_[rung].size() < kObservations) {
             history_[rung].push_back(*scores[rung]);
         } else {
             history_[rung][cursors_[rung]] = *scores[rung];
-            cursors_[rung] = (cursors_[rung] + 1) % 1024;
+            cursors_[rung] = (cursors_[rung] + 1) % kObservations;
         }
+    }
+}
+
+std::vector<Pruner::Rung> Pruner::state() const {
+    std::vector<Rung> result;
+    result.reserve(history_.size());
+    for (std::size_t rung = 0; rung < history_.size(); ++rung)
+        result.push_back({history_[rung], cursors_[rung]});
+    return result;
+}
+
+void Pruner::restore(const std::vector<Rung>& rungs) {
+    const bool enabled = kind_ != PrunerKind::None;
+    bool right = !enabled || rungs.size() == history_.size();
+    for (const auto& rung : rungs) {
+        const auto many = rung.observations.size();
+        right = right && many <= kObservations && (enabled || many == 0) &&
+                rung.cursor < kObservations && (rung.cursor == 0 || many == kObservations) &&
+                std::all_of(rung.observations.begin(), rung.observations.end(),
+                            [](double value) { return std::isfinite(value); });
+    }
+    if (!right)
+        throw TypedHpoError<std::invalid_argument>("hpo_study_spec_invalid", {{"reason", "pruner"}},
+                                                   "the pruner can't go on from this state");
+    if (!enabled)
+        return;
+    for (std::size_t rung = 0; rung < rungs.size(); ++rung) {
+        history_[rung] = rungs[rung].observations;
+        cursors_[rung] = rungs[rung].cursor;
     }
 }
 

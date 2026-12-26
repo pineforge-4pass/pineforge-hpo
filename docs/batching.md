@@ -240,6 +240,13 @@ continues a parent of P trials writes P leading zeros before the entries of its 
 which takes at least 8 bytes of memory per parent trial (about 800 MB for a parent of 100
 million trials) and puts the same P zeros into the result file.
 
+With `--study-dir` the log speaks of one part of the study, so its size follows the part and
+not the study. `completion_order` holds the trials that finished in this part.
+`completed_before` has an entry for each trial that this part proposed, and the first entry
+belongs to the trial `study_folder.first_proposed_id`. Trials that an earlier part had left
+unfinished run first and have no entry. Every proposal has also seen all trials that finished
+in earlier parts. See [Studies that keep their own folder](study-folder.md).
+
 ## Sobol replay
 
 The `sobol` sampler has no feedback: candidate `n` is a pure function of the run identity and `n`,
@@ -303,6 +310,13 @@ TPE continuation still requires a matching complete checkpoint/numerical build a
 a matching future lag-zero schedule. Random continuation reseeds and excludes
 parent candidates; future lag-one TPE rebuilds history. Patience does not strengthen
 those existing continuation contracts.
+
+A study in a folder (`--study-dir`) doesn't begin anew with every part. Its folder holds the
+count and the best objective, so the patience runs through all parts and stops at the same
+trial as one run, and `reference_scope` is `"study"`. The reference is the best trial that
+the study has made itself. Trials that it took over with `--warm-start` aren't part of it,
+even if the result shows one of them as the best. After a stop the next part begins with
+count zero. See [Studies that keep their own folder](study-folder.md).
 
 The coordinator checks patience in ordered completion/feedback, independently of
 worker arrival and progress-write timing. Under the `rolling` schedule the same

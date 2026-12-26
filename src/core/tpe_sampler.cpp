@@ -24,6 +24,7 @@
 #include <string>
 #include <thread>
 #include <type_traits>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -101,10 +102,11 @@ void state_value(std::ostream& output, const ParameterValue& value) {
 
 std::string state_signature(const SearchSpace& space, std::uint64_t seed,
                             ObjectiveDirection direction, CandidatePolicy policy,
-                            const TpeSamplerConfig& config, const std::string& numeric_build) {
+                            const TpeSamplerConfig& config, const std::string& numeric_build,
+                            std::uint32_t revision = detail::kTpeAlgorithmRevision) {
     std::ostringstream output;
     output.imbue(std::locale::classic());
-    output << "tpe_revision:" << detail::kTpeAlgorithmRevision << ' ' << seed << ' '
+    output << "tpe_revision:" << revision << ' ' << seed << ' '
            << static_cast<int>(direction) << ' '
            << static_cast<int>(policy) << ' ' << config.startup_trials << ' '
            << config.ei_candidates << ' ' << double_bits(config.gamma_fraction) << ' '
@@ -133,6 +135,112 @@ std::string state_signature(const SearchSpace& space, std::uint64_t seed,
     }
     return detail::sha256(output.str());
 }
+
+// What a study state has to agree with. Both finite policies take the same course, and the
+// revision of the arithmetic is part of the numeric build, which may be another one.
+std::string study_settings(const SearchSpace& space, std::uint64_t seed,
+                           ObjectiveDirection direction, CandidatePolicy policy,
+                           const TpeSamplerConfig& config) {
+    return state_signature(space, seed, direction,
+                           policy == CandidatePolicy::Exhaustive
+                               ? CandidatePolicy::WithoutReplacement : policy,
+                           config, "", 0);
+}
+
+[[noreturn]] void refuse_study_state(const std::string& why) {
+    throw TypedHpoError<std::invalid_argument>("hpo_study_spec_invalid", {{"reason", "sampler"}},
+                                               "the TPE sampler can't go on from this state: " +
+                                                   why);
+}
+
+// A parameter's value as one whole number: an integer in two's complement, a double by its bits,
+// 0 or 1, or the place of a choice in its list.
+std::uint64_t value_word(const Dimension& dimension, const ParameterValue& value) {
+    return std::visit([&](const auto& item) -> std::uint64_t {
+        using Kind = std::decay_t<decltype(item)>;
+        if constexpr (std::is_same_v<Kind, IntegerDimension>) {
+            return static_cast<std::uint64_t>(std::get<std::int64_t>(value));
+        } else if constexpr (std::is_same_v<Kind, RealDimension>) {
+            return double_bits(std::get<double>(value));
+        } else if constexpr (std::is_same_v<Kind, BooleanDimension>) {
+            return std::get<bool>(value) ? 1 : 0;
+        } else {
+            const auto found = std::find(item.choices().begin(), item.choices().end(), value);
+            return static_cast<std::uint64_t>(found - item.choices().begin());
+        }
+    }, dimension);
+}
+
+double double_of(std::uint64_t bits) {
+    double value;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+ParameterValue word_value(const Dimension& dimension, std::uint64_t word) {
+    const auto value = std::visit([&](const auto& item) -> std::optional<ParameterValue> {
+        using Kind = std::decay_t<decltype(item)>;
+        if constexpr (std::is_same_v<Kind, IntegerDimension>) {
+            return ParameterValue(static_cast<std::int64_t>(word));
+        } else if constexpr (std::is_same_v<Kind, RealDimension>) {
+            return ParameterValue(double_of(word));
+        } else if constexpr (std::is_same_v<Kind, BooleanDimension>) {
+            if (word <= 1)
+                return ParameterValue(word == 1);
+            return std::nullopt;
+        } else {
+            if (word < item.choices().size())
+                return item.choices()[static_cast<std::size_t>(word)];
+            return std::nullopt;
+        }
+    }, dimension);
+    if (!value || !dimension_contains(dimension, *value))
+        refuse_study_state("a value lies outside of " + std::string(dimension_name(dimension)));
+    return *value;
+}
+
+// Reads a study state from front to back; whatever isn't there is refused.
+class StudyStateInput {
+public:
+    explicit StudyStateInput(const std::string& text) : length_(text.size()), text_(text) {
+        text_.imbue(std::locale::classic());
+    }
+
+    std::string quoted() {
+        std::string value;
+        if (!(text_ >> std::quoted(value)))
+            refuse_study_state("it ends too early");
+        return value;
+    }
+
+    std::uint64_t number() {
+        std::uint64_t value;
+        if (!(text_ >> value))
+            refuse_study_state("it ends too early");
+        return value;
+    }
+
+    bool flag() {
+        const auto value = number();
+        if (value > 1)
+            refuse_study_state("a mark is neither 0 nor 1");
+        return value == 1;
+    }
+
+    // How many entries follow; every one takes at least two characters.
+    std::uint64_t count() {
+        const auto value = number();
+        if (value > length_ / 2)
+            refuse_study_state("it names more entries than it can hold");
+        return value;
+    }
+
+    void generator(detail::Mt19937_64& engine) { engine.read(text_); }
+
+private:
+    std::size_t length_;
+    std::istringstream text_;
+};
 
 using StateFingerprint = std::array<std::uint64_t, 4>;
 
@@ -783,10 +891,22 @@ public:
             }
         }
 
+        // From here on the caller's set is the one that counts.
+        void keep_in(std::shared_ptr<ReservedPoints> points) {
+            outside_ = std::move(points);
+            std::vector<std::uint64_t>().swap(dense_words_);
+            sparse_ordinals_.clear();
+        }
+
+        const std::shared_ptr<ReservedPoints>& outside() const noexcept { return outside_; }
+
         bool contains(std::uint64_t ordinal) const {
             if (ordinal >= cardinality_) {
                 throw TypedHpoError<std::out_of_range>(
                     "hpo_invariant", {}, "TPE finite candidate ordinal is out of range");
+            }
+            if (outside_) {
+                return outside_->contains(ordinal);
             }
             if (dense_) {
                 const std::size_t word = static_cast<std::size_t>(ordinal / 64U);
@@ -796,10 +916,18 @@ public:
             return sparse_ordinals_.contains(ordinal);
         }
 
+        void expect(const std::vector<std::uint64_t>& ordinals) const {
+            if (outside_)
+                outside_->expect(ordinals);
+        }
+
         bool insert(std::uint64_t ordinal) {
             if (ordinal >= cardinality_) {
                 throw TypedHpoError<std::out_of_range>(
                     "hpo_invariant", {}, "TPE finite candidate ordinal is out of range");
+            }
+            if (outside_) {
+                return outside_->insert(ordinal);
             }
             if (dense_) {
                 const std::size_t word = static_cast<std::size_t>(ordinal / 64U);
@@ -824,7 +952,7 @@ public:
             size_ = 0;
         }
 
-        std::uint64_t size() const noexcept { return size_; }
+        std::uint64_t size() const noexcept { return outside_ ? outside_->size() : size_; }
 
     private:
         static constexpr std::uint64_t kDenseCardinalityLimit = 100'000'000;
@@ -834,6 +962,7 @@ public:
         std::vector<std::uint64_t> dense_words_;
         detail::OrdinalSet sparse_ordinals_;
         std::uint64_t size_ = 0;
+        std::shared_ptr<ReservedPoints> outside_;
     };
 
     enum class EncodingKind {
@@ -895,9 +1024,41 @@ public:
             source_->parameter(observation.row, column);
     }
 
+    // An observation can leave the history while a model that was fitted on it is still in use.
+    // Its values stay then, because study_state() has to hold them.
     void discard_observation(std::uint64_t reference) {
-        if (reference & owned_marker)
-            owned_history_.erase(reference);
+        const auto found = owned_history_.find(reference);
+        if (found == owned_history_.end())
+            return;
+        auto& candidate = found->second.candidate;
+        if (cached_compact_ && fitted_on(candidate.id))
+            fitted_rows_.emplace(candidate.id, std::move(candidate));
+        owned_history_.erase(found);
+    }
+
+    // Whether the good or the bad model in use rests on this observation.
+    bool fitted_on(std::uint64_t identifier) const {
+        return std::binary_search(good_ids_.begin(), good_ids_.end(), identifier) ||
+               std::binary_search(bad_model_ids_.begin(), bad_model_ids_.end(), identifier);
+    }
+
+    // The row of the imported history that has this ID.
+    std::uint64_t source_row(std::uint64_t identifier) const {
+        std::uint64_t begin = 0;
+        const std::uint64_t size = source_ ? source_->size() : 0;
+        std::uint64_t end = size;
+        while (begin < end) {
+            const auto middle = begin + (end - begin) / 2;
+            if (source_->id(middle) < identifier)
+                begin = middle + 1;
+            else
+                end = middle;
+        }
+        if (begin == size || source_->id(begin) != identifier)
+            throw TypedHpoError<std::invalid_argument>(
+                "hpo_study_spec_invalid", {{"reason", "sampler"}},
+                "TPE sampler-state references missing trial");
+        return begin;
     }
 
     struct DimensionModel {
@@ -942,6 +1103,10 @@ public:
             throw TypedHpoError<std::logic_error>(
                 "hpo_invariant", {}, "TPE cannot reset while candidates are outstanding");
         }
+        if (reservations_ && reservations_->outside()) {
+            throw TypedHpoError<std::logic_error>(
+                "hpo_invariant", {}, "TPE cannot reset while its caller keeps the reserved points");
+        }
         engine_.seed(seed);
         reservoir_engine_.seed(seed ^ 0xd1b54a32d192ed03ULL);
         history_.clear();
@@ -957,6 +1122,7 @@ public:
         good_ids_.clear();
         bad_ids_.clear();
         bad_model_ids_.clear();
+        fitted_rows_.clear();
         fingerprint_ = {};
         attempted_ = 0;
         pending_.clear();
@@ -1091,6 +1257,7 @@ public:
                 good_ids_.clear();
                 bad_ids_.clear();
                 bad_model_ids_.clear();
+                fitted_rows_.clear();
                 throw;
             }
             cached_models_ = std::move(updated);
@@ -1100,6 +1267,8 @@ public:
             bad_ids_ = std::move(bad_ids);
             cached_compact_ = compact_history_;
             cached_epoch_ = model_epoch;
+            for (auto row = fitted_rows_.begin(); row != fitted_rows_.end();)
+                row = fitted_on(row->first) ? std::next(row) : fitted_rows_.erase(row);
         }
     }
 
@@ -1141,6 +1310,26 @@ public:
         values.reserve(models.size());
         std::unordered_set<std::uint64_t> acquisition_ordinals;
         double best_log_ratio = -std::numeric_limits<double>::infinity();
+        // With reserved points the draws are judged in groups, so that the set can look many of
+        // them up at the same time. No draw depends on an answer.
+        constexpr std::size_t kAskedTogether = 64;
+        std::vector<std::pair<Candidate, double>> draws;  // with their log ratios
+        std::vector<std::uint64_t> ordinals;
+        const auto judge_draws = [&] {
+            reservations_->expect(ordinals);
+            for (std::size_t index = 0; index < draws.size(); ++index) {
+                auto& [candidate, log_ratio] = draws[index];
+                if (reservations_->contains(ordinals[index]) ||
+                    !acquisition_ordinals.insert(ordinals[index]).second) {
+                    duplicate_proposals_skipped_.fetch_add(1, std::memory_order_relaxed);
+                } else if (!best.has_value() || log_ratio > best_log_ratio) {
+                    best_log_ratio = log_ratio;
+                    best = std::move(candidate);
+                }
+            }
+            draws.clear();
+            ordinals.clear();
+        };
         const auto attempts = compact_history_
             ? std::min(config.ei_candidates, config.scale_ei_candidates) : config.ei_candidates;
         for (std::uint64_t attempt = 0; attempt < attempts; ++attempt) {
@@ -1209,12 +1398,11 @@ public:
                 for (std::size_t index = 0; index < values.size(); ++index)
                     candidate.values.emplace(std::string(dimension_name(space.dimensions()[index])),
                                              values[index]);
-                const std::uint64_t ordinal = space.candidate_ordinal(candidate);
-                if (reservations_->contains(ordinal) ||
-                    !acquisition_ordinals.insert(ordinal).second) {
-                    duplicate_proposals_skipped_.fetch_add(1, std::memory_order_relaxed);
-                    continue;
-                }
+                ordinals.push_back(space.candidate_ordinal(candidate));
+                draws.emplace_back(std::move(candidate), log_ratio);
+                if (draws.size() == kAskedTogether)
+                    judge_draws();
+                continue;
             }
             if (!best.has_value() || log_ratio > best_log_ratio) {
                 best_log_ratio = log_ratio;
@@ -1222,7 +1410,9 @@ public:
                 best_values = values;
             }
         }
-        if (best && !reservations_) {
+        if (reservations_) {
+            judge_draws();
+        } else if (best) {
             for (std::size_t index = 0; index < best_values.size(); ++index)
                 best->values.emplace(std::string(dimension_name(space.dimensions()[index])),
                                      std::move(best_values[index]));
@@ -1326,6 +1516,18 @@ public:
         return inserted;
     }
 
+    // Nothing was proposed, told or imported yet.
+    bool pristine() const noexcept {
+        return generated_ == 0 && completed_ == 0 && next_id_ == 0 && pending_.empty();
+    }
+
+    // The reserved points aren't part of a study state, so somebody else has to keep them.
+    void require_points_outside() const {
+        if (reservations_ && !reservations_->outside())
+            throw TypedHpoError<std::logic_error>(
+                "hpo_invariant", {}, "a TPE study state needs its reserved points kept outside");
+    }
+
     bool finite_space_exhausted() const noexcept {
         return reservations_.has_value() && finite_cardinality_.has_value() &&
                reservations_->size() == *finite_cardinality_;
@@ -1349,6 +1551,7 @@ public:
     std::vector<std::uint64_t> good_ids_;
     std::vector<std::uint64_t> bad_ids_;
     std::vector<std::uint64_t> bad_model_ids_;
+    std::map<std::uint64_t, Candidate> fitted_rows_;  // left the history, but not yet the models
     StateFingerprint fingerprint_{};
     std::uint64_t attempted_ = 0;
     std::map<std::uint64_t, Candidate> pending_;
@@ -1471,26 +1674,10 @@ public:
             throw TypedHpoError<std::invalid_argument>("hpo_study_spec_invalid",
                                                        {{"reason", "sampler"}},
                                                        "invalid TPE sampler-state structure");
-        const auto row_for_id = [&](std::uint64_t identifier) {
-            std::uint64_t begin = 0;
-            std::uint64_t end = source_->size();
-            while (begin < end) {
-                const auto middle = begin + (end - begin) / 2;
-                if (source_->id(middle) < identifier)
-                    begin = middle + 1;
-                else
-                    end = middle;
-            }
-            if (begin == source_->size() || source_->id(begin) != identifier)
-                throw TypedHpoError<std::invalid_argument>(
-                    "hpo_study_spec_invalid", {{"reason", "sampler"}},
-                    "TPE sampler-state references missing trial");
-            return begin;
-        };
         const auto references = [&](const auto& values) {
             std::vector<std::uint64_t> rows;
             for (const auto identifier : values) {
-                const auto row = row_for_id(identifier);
+                const auto row = source_row(identifier);
                 if (!source_->objective(row))
                     throw TypedHpoError<std::invalid_argument>(
                         "hpo_study_spec_invalid", {{"reason", "sampler"}},
@@ -1505,17 +1692,10 @@ public:
             std::vector<ObservationView> good_views;
             std::vector<ObservationView> bad_views;
             for (const auto identifier : good)
-                good_views.push_back(view(row_for_id(identifier)));
+                good_views.push_back(view(source_row(identifier)));
             for (const auto identifier : bad)
-                bad_views.push_back(view(row_for_id(identifier)));
-            if (!good.empty() || !bad.empty()) {
-                const auto good_weights = observation_weights(good.size());
-                const auto bad_weights = observation_weights(bad.size());
-                for (std::size_t column = 0; column < encodings_.size(); ++column)
-                    cached_models_.push_back(build_model(column, space.dimensions()[column],
-                        encodings_[column], good_views, bad_views, good_weights, bad_weights,
-                        config.prior_weight, cached_compact != 0, nullptr, false, false));
-            }
+                bad_views.push_back(view(source_row(identifier)));
+            fit_models(space, config, good_views, bad_views, cached_compact != 0);
             good_ids_ = std::move(good);
             bad_ids_ = bad;
             bad_model_ids_ = std::move(bad);
@@ -1530,7 +1710,182 @@ public:
         return true;
     }
 
+    // All that the next proposals depend on. Models fitted before the history switch aren't
+    // named: the next proposal fits them again from the same observations, to the same bits.
+    std::string write_study_state(const SearchSpace& space, const std::string& settings,
+                                  const std::string& numeric_build) const {
+        std::ostringstream output;
+        output.imbue(std::locale::classic());
+        output << kStudyState << std::quoted(settings) << '\n' << std::quoted(numeric_build) << '\n'
+               << attempted_ << ' ' << next_id_ << ' ' << generated_.load() << ' '
+               << completed_.load() << ' ' << duplicate_proposals_skipped_.load() << ' '
+               << fallback_cursor_ << ' ' << older_bad_seen_ << ' ' << compact_history_ << ' '
+               << cached_compact_ << ' ' << (cached_compact_ ? cached_epoch_ : 0) << '\n';
+        for (const auto word : fingerprint_)
+            output << word << ' ';
+        output << '\n';
+        engine_.write(output);
+        reservoir_engine_.write(output);
+
+        std::vector<std::string> names;
+        for (const auto& dimension : space.dimensions())
+            names.emplace_back(dimension_name(dimension));
+        const auto values = [&](const ObservationView& observation) {
+            for (std::size_t column = 0; column < names.size(); ++column)
+                output << ' ' << value_word(space.dimensions()[column],
+                                            observation_value(observation, column, names[column]));
+            output << '\n';
+        };
+        std::unordered_set<std::uint64_t> retained;
+        for (const auto* references : {&history_, &older_bad_}) {
+            output << references->size() << '\n';
+            for (const auto reference : *references) {
+                const auto observation = view(reference);
+                const auto identifier = observation_id(observation);
+                retained.insert(identifier);
+                output << identifier << ' ' << double_bits(observation_score(reference));
+                values(observation);
+            }
+        }
+        // The models in use, by the observations that they were fitted on, and the values of
+        // those that the history doesn't hold any more.
+        std::map<std::uint64_t, ObservationView> gone;
+        for (const auto* identifiers : {&good_ids_, &bad_model_ids_}) {
+            output << (cached_compact_ ? identifiers->size() : 0);
+            if (cached_compact_) {
+                for (const auto identifier : *identifiers) {
+                    output << ' ' << identifier;
+                    if (retained.count(identifier) == 0)
+                        gone.emplace(identifier, fitted_row(identifier));
+                }
+            }
+            output << '\n';
+        }
+        output << gone.size() << '\n';
+        for (const auto& [identifier, observation] : gone) {
+            output << identifier;
+            values(observation);
+        }
+        output << pending_.size() << '\n';
+        for (const auto& [identifier, candidate] : pending_) {
+            output << identifier;
+            values({&candidate, 0});
+        }
+        return output.str();
+    }
+
+    // Fills a new Impl. What is read has to give the same text again, so a mistake in it can't be
+    // overlooked; the checks here only keep the reading itself safe.
+    void read_study_state(StudyStateInput& input, const SearchSpace& space,
+                          const TpeSamplerConfig& config) {
+        attempted_ = input.number();
+        next_id_ = input.number();
+        generated_ = input.number();
+        completed_ = input.number();
+        duplicate_proposals_skipped_ = input.number();
+        fallback_cursor_ = input.number();
+        older_bad_seen_ = input.number();
+        compact_history_ = input.flag();
+        cached_compact_ = input.flag();
+        cached_epoch_ = input.number();
+        if ((compact_history_ && !config.history_switch) ||
+            (cached_compact_ && !compact_history_) ||
+            (finite_cardinality_ && fallback_cursor_ > *finite_cardinality_))
+            refuse_study_state("its counters don't fit together");
+        for (auto& word : fingerprint_)
+            word = input.number();
+        input.generator(engine_);
+        input.generator(reservoir_engine_);
+
+        std::unordered_map<std::uint64_t, const Candidate*> rows;
+        const auto candidate = [&](std::uint64_t identifier) {
+            if (identifier >= next_id_)
+                refuse_study_state("it names a trial that wasn't proposed");
+            Candidate result;
+            result.id = identifier;
+            for (const auto& dimension : space.dimensions())
+                result.values.emplace(std::string(dimension_name(dimension)),
+                                      word_value(dimension, input.number()));
+            return result;
+        };
+        for (auto* references : {&history_, &older_bad_}) {
+            const auto count = input.count();
+            for (std::uint64_t index = 0; index < count; ++index) {
+                const auto identifier = input.number();
+                const auto score = double_of(input.number());
+                if (!std::isfinite(score))
+                    refuse_study_state("a score isn't finite");
+                const auto reference = owned_marker | next_owned_++;
+                const auto added = owned_history_.emplace(
+                    reference, CompletedObservation{candidate(identifier), score}).first;
+                if (!rows.emplace(identifier, &added->second.candidate).second)
+                    refuse_study_state("it names a trial twice");
+                references->push_back(reference);
+            }
+        }
+        for (auto* identifiers : {&good_ids_, &bad_model_ids_}) {
+            const auto count = input.count();
+            for (std::uint64_t index = 0; index < count; ++index) {
+                const auto identifier = input.number();
+                if (!identifiers->empty() && identifier <= identifiers->back())
+                    refuse_study_state("a model's observations aren't in order");
+                identifiers->push_back(identifier);
+            }
+        }
+        const auto gone = input.count();
+        for (std::uint64_t index = 0; index < gone; ++index) {
+            const auto identifier = input.number();
+            const auto added = fitted_rows_.emplace(identifier, candidate(identifier));
+            if (!added.second || !rows.emplace(identifier, &added.first->second).second)
+                refuse_study_state("it names a trial twice");
+        }
+        std::vector<ObservationView> good;
+        std::vector<ObservationView> bad;
+        const auto add_views = [&](const std::vector<std::uint64_t>& identifiers,
+                                   std::vector<ObservationView>& views) {
+            for (const auto identifier : identifiers) {
+                const auto row = rows.find(identifier);
+                if (row == rows.end())
+                    refuse_study_state("a model's observation is missing");
+                views.push_back({row->second, 0});
+            }
+        };
+        add_views(good_ids_, good);
+        add_views(bad_model_ids_, bad);
+        bad_ids_ = bad_model_ids_;
+        fit_models(space, config, good, bad, cached_compact_);
+
+        const auto outstanding = input.count();
+        for (std::uint64_t index = 0; index < outstanding; ++index)
+            if (!register_pending(space, candidate(input.number())))
+                refuse_study_state("it names a trial twice");
+        outstanding_ = outstanding;
+    }
+
+    static constexpr const char* kStudyState = "PFHTPE-STUDY 1\n";
+
 private:
+    // Fits both models of every dimension anew; without any observation there are none.
+    void fit_models(const SearchSpace& space, const TpeSamplerConfig& config,
+                    const std::vector<ObservationView>& good,
+                    const std::vector<ObservationView>& bad, bool compact) {
+        if (good.empty() && bad.empty())
+            return;
+        const auto good_weights = observation_weights(good.size());
+        const auto bad_weights = observation_weights(bad.size());
+        for (std::size_t column = 0; column < encodings_.size(); ++column)
+            cached_models_.push_back(build_model(column, space.dimensions()[column],
+                encodings_[column], good, bad, good_weights, bad_weights,
+                config.prior_weight, compact, nullptr, false, false));
+    }
+
+    // An observation that a model in use was fitted on and that the history doesn't hold.
+    ObservationView fitted_row(std::uint64_t identifier) const {
+        const auto found = fitted_rows_.find(identifier);
+        return found == fitted_rows_.end() ? ObservationView{nullptr, source_row(identifier)}
+                                           : ObservationView{&found->second, 0};
+    }
+
     template <typename Function>
     void dimension_work(std::size_t dimensions, bool parallel, const TpeSamplerConfig& config,
                         Function&& function) {
@@ -2225,8 +2580,7 @@ bool TpeSampler::warm_start(std::shared_ptr<const WarmStartSource> source,
                             const std::string& sampler_state) {
     std::unique_ptr<Impl> previous;
     std::lock_guard<std::mutex> lock(impl_->mutex_);
-    if (impl_->generated_ != 0 || impl_->completed_ != 0 || impl_->next_id_ != 0 ||
-        !impl_->pending_.empty())
+    if (!impl_->pristine())
         throw TypedHpoError<std::logic_error>("hpo_invariant", {},
                                               "TPE warm start requires a pristine sampler");
     if (!source || source->size() >= Impl::owned_marker)
@@ -2253,6 +2607,8 @@ bool TpeSampler::warm_start(std::shared_ptr<const WarmStartSource> source,
     TpeSampler restored(space_, seed_, direction_, 0, config_, policy);
     restored.impl_ = std::make_unique<Impl>(space_, continuation_seed(seed_, source->size()),
                                            impl_->finite_cardinality_);
+    if (impl_->reservations_ && impl_->reservations_->outside())
+        restored.impl_->reservations_->keep_in(impl_->reservations_->outside());
     restored.impl_->source_ = source;
     restored.impl_->source_direction_ = direction_ == ObjectiveDirection::Maximize ? 1.0 : -1.0;
     for (std::uint64_t row = 0; row < source->size(); ++row) {
@@ -2291,6 +2647,56 @@ std::string TpeSampler::sampler_state() const {
         ? CandidatePolicy::WithoutReplacement : candidate_policy_;
     return impl_->write_state(
         state_signature(space_, seed_, direction_, policy, config_, impl_->numeric_build_));
+}
+
+void TpeSampler::reserve_in(std::shared_ptr<ReservedPoints> points) {
+    if (!points)
+        throw TypedHpoError<std::invalid_argument>("hpo_study_spec_invalid",
+                                                   {{"reason", "sampler"}},
+                                                   "TPE got no set for its reserved points");
+    std::lock_guard<std::mutex> lock(impl_->mutex_);
+    if (!impl_->pristine() || !impl_->reservations_)
+        throw TypedHpoError<std::logic_error>(
+            "hpo_invariant", {},
+            "TPE takes a set of reserved points with a finite policy and before its first trial");
+    impl_->reservations_->keep_in(std::move(points));
+}
+
+std::string TpeSampler::study_state() const {
+    std::lock_guard<std::mutex> lock(impl_->mutex_);
+    impl_->require_points_outside();
+    return impl_->write_study_state(
+        space_, study_settings(space_, seed_, direction_, candidate_policy_, config_),
+        impl_->numeric_build_);
+}
+
+bool TpeSampler::restore_study_state(const std::string& state) {
+    std::unique_ptr<Impl> previous;
+    std::lock_guard<std::mutex> lock(impl_->mutex_);
+    if (!impl_->pristine())
+        throw TypedHpoError<std::logic_error>("hpo_invariant", {},
+                                              "a TPE study state requires a pristine sampler");
+    impl_->require_points_outside();
+    const std::string head = Impl::kStudyState;
+    if (state.compare(0, head.size(), head) != 0)
+        refuse_study_state("it isn't one that this version writes");
+    StudyStateInput input(state.substr(head.size()));
+    const auto settings = study_settings(space_, seed_, direction_, candidate_policy_, config_);
+    if (input.quoted() != settings)
+        refuse_study_state("it was written with other settings");
+    const auto numeric_build = input.quoted();
+
+    auto restored = std::make_unique<Impl>(space_, seed_, impl_->finite_cardinality_);
+    if (impl_->reservations_)
+        restored->reservations_->keep_in(impl_->reservations_->outside());
+    restored->read_study_state(input, space_, config_);
+    if (restored->write_study_state(space_, settings, numeric_build) != state)
+        refuse_study_state("it isn't what this version writes");
+    const bool exact = numeric_build == restored->numeric_build_ &&
+                       numeric_build.find(";flags_sha256:unavailable") == std::string::npos;
+    previous.swap(impl_);
+    impl_.swap(restored);
+    return exact;
 }
 
 void TpeSampler::reset() {

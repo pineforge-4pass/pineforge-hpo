@@ -185,7 +185,7 @@ candidate ordering or scoring for runs that omit them:
 | --- | --- |
 | `--syminfo FILE` | Apply the chart symbol's facts after inputs and overrides: the members that the engine's own report reads, in its order, with every other text and number of the record, so that a trial and the report of its settings trade the same market. Accept a flat JSON object or `{"syminfo": {...}}`; omitted values keep engine defaults. The Python `run --syminfo FILE` forwards the file unread. |
 | `--session-calendar FILE` | Apply an engine session calendar (`pineforge-symbol-calendar/v1`) as the engine's `symbol_calendar_days`, `symbol_calendar_open:I` and `symbol_calendar_close:I` keys, after `series_origin_ms` and before `mintick`. A malformed calendar, or a `--syminfo` file that already holds `symbol_calendar_` keys, is refused before any trial. The Python `run` checks and forwards the same option. |
-| `--progress-fd N` | Write and flush one JSONL object per terminal trial to an inherited writable descriptor. A single writer emits exactly the objects in the final `trials[]`, in trial-id order. Blocking and non-blocking descriptors are supported; drain pipes while the process runs. |
+| `--progress-fd N` | Write and flush one JSONL object per terminal trial to an inherited writable descriptor. A single writer emits exactly the objects in the final `trials[]`, in trial-id order. With `--study-dir` there is one more row, `{"study_commit": {...}}`, for every commit. Blocking and non-blocking descriptors are supported; drain pipes while the process runs. |
 | `--max-wall-seconds S` | Positive, finite study wall limit in seconds, including native initialization. Stop taking candidates cooperatively, including inside grid/random batches. A study file sets it as `execution.timeout_seconds`. |
 | `--fail-fast` | End the study at its first failed trial, with exit 3. A study file sets it as `execution.fail_fast`. |
 | `--record-metric PATH` | Repeatable additional report-metric path. Validate before execution and preserve the path spelling in each trial's `metrics`; unavailable values are JSON `null`. |
@@ -438,6 +438,9 @@ Ties, infeasible results, errors, and pruned trials do not reset the count.
 No-improvement is judged against the best found in THIS part, not the lineage's best ever.
 Continuation resets both the count and its reference best; warm history still trains
 the sampler. No patience state is added to `sampler_checkpoint_v2`.
+A study in a folder (`--study-dir`) counts through all its parts instead, against the best
+trial that it has made itself. Trials that it took over with `--warm-start` don't count,
+even if the result shows one of them as the best. After a stop the next part counts anew.
 
 When patience triggers, `stop_reason` is `no_improvement`. The runner finishes and
 reports the current batch and all already-proposed queued batches, then stops
@@ -458,15 +461,16 @@ failed trial is an ordinary row, and the study goes on.
 
 Only studies with patience or `--fail-fast` add `early_stop`: `patience_trials` (0 without
 patience), `trigger_trial_id` (null if untriggered), `drained_through_trial_id` (the last
-terminal ID consumed by ordered feedback, null if none), and `reference_scope: "part"`; with
-`--fail-fast` also `failed_trial_id`, the first failed trial (null if none). External
-interruption can leave a partial drain. Other result/progress/trial and checkpoint formats
-are unchanged. See [the batching contract](docs/batching.md).
+terminal ID consumed by ordered feedback, null if none), and `reference_scope: "part"`, or
+`"study"` for a study in a folder; with `--fail-fast` also `failed_trial_id`, the first
+failed trial (null if none). External interruption can leave a partial drain. Other
+result/progress/trial and checkpoint formats are unchanged. See
+[the batching contract](docs/batching.md).
 
 `"timeout_seconds": S` in a study's `execution` is the wall limit of the whole study, passed on
 as `--max-wall-seconds S`. A trial that still runs 30 seconds after the limit is recorded as
-`trial_timeout`, and the study then ends with exit 3 and the result of its finished trials. The
-per-trial timeout is native-only, and the Python CLI does not relay signals.
+`trial_timeout`, and the study then ends with exit 3 and the result of its finished trials. With
+`--study-dir` the next part runs that trial instead. The per-trial timeout is native-only.
 Launchers can use public `pineforge_hpo.prepare_run(study_path, engine_root,
 cache_dir)` to obtain `(native_argv, artifact_json)` without starting the native
 process, then append native flags and execute directly. Optional keyword arguments
@@ -551,6 +555,23 @@ targets; x86-64 builds without FMA retain their previous stream. `sampler.config
 is `min(8, available CPUs)`, respecting affinity and Linux cgroup v1/v2 quotas.
 `history_switch` is still opt-in. Warm files are trusted input: the checkpoint
 checksum detects corruption, not forgery or authenticity.
+
+## Make a study in parts
+
+A study can keep its own folder and go on as often as you like. Each run adds trials to it:
+
+```bash
+pineforge-hpo run study.json --study-dir my-study --max-trials 100000
+pineforge-hpo run study.json --study-dir my-study --max-trials 100000
+pineforge-hpo study info my-study
+pineforge-hpo study export my-study --output trials.jsonl
+```
+
+N trials in any number of parts are the same N trials as in one run, to the last bit, also
+after a part was killed. Starting and committing cost the same after ten thousand and after
+a hundred million trials. `pineforge-hpo study plan` says which files the next part needs,
+for programs that keep the files elsewhere. See
+[Studies that keep their own folder](docs/study-folder.md).
 
 ## Define a study
 
@@ -785,7 +806,7 @@ Implemented today:
 Not implemented yet:
 
 - multiple-strategy shared cash/margin/order sequencing and portfolio CLI execution;
-- durable study storage, resume/checkpointing, or distributed workers;
+- distributed workers;
 - conditional/hierarchical spaces and multi-objective Pareto optimization;
 - custom C++ objectives in study files.
 

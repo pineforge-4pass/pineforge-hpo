@@ -3,10 +3,10 @@
 
 A native binary built from the v0.12.0 tag (the baseline) and the build under test run the same
 studies at 1, 2, 4 and 8 workers: the baseline without any schedule option, the build under test
-once without it and once with `--schedule batches`. For grid, random, tpe and dlib_global the
-`trials[]` bytes and the whole result must match byte for byte; the only difference allowed is the
-version string that names the running release. (The sobol and candidates samplers do not exist in
-v0.12.0, so they have no baseline.)
+once without it and once with `--schedule batches`. For grid, random, tpe (with and without
+replacement) and dlib_global the `trials[]` bytes and the whole result must match byte for byte;
+the only difference allowed is the version string that names the running release. (The sobol and
+candidates samplers do not exist in v0.12.0, so they have no baseline.)
 
 The test needs two binaries, so it takes the baseline path as an argument. When the path is not a
 file, optional mode reports a skip (exit status 77); --require-baseline instead reports an error
@@ -119,12 +119,15 @@ class DefaultUnchangedTests(unittest.TestCase):
         """Fails on any byte of difference in trials[] or anywhere else in the whole result,
         except the version string, between the baseline and the build under test with the
         schedule unset or set to batches, for each sampler at each worker count."""
-        for sampler in ("grid", "random", "tpe", "dlib_global"):
+        # With so many candidates the sampler asks in two groups which of them are taken.
+        once = ("--candidate-policy", "without_replacement", "--tpe-ei-candidates", "100")
+        for sampler, *policy in (("grid",), ("random",), ("tpe",), ("tpe", *once),
+                                 ("dlib_global",)):
             for workers in (1, 2, 4, 8):
-                with self.subTest(sampler=sampler, workers=workers):
-                    baseline = self.invoke(BASELINE, sampler=sampler, workers=workers)
-                    omitted = self.invoke(NATIVE, sampler=sampler, workers=workers)
-                    explicit = self.invoke(NATIVE, "--schedule", "batches",
+                with self.subTest(sampler=sampler, policy=policy, workers=workers):
+                    baseline = self.invoke(BASELINE, *policy, sampler=sampler, workers=workers)
+                    omitted = self.invoke(NATIVE, *policy, sampler=sampler, workers=workers)
+                    explicit = self.invoke(NATIVE, "--schedule", "batches", *policy,
                                            sampler=sampler, workers=workers)
                     reference = self.trial_bytes(baseline)
                     self.assertEqual(self.trial_bytes(omitted), reference,
