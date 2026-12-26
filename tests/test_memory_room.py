@@ -27,6 +27,8 @@ SHORT = re.compile(
     r"results stay the same, but the study takes longer; with more memory(?: or fewer workers)? "
     r"it is faster\n"
 )
+# No strategy here trades. A whole study says so behind everything else that it has to say.
+NO_TRADE = "pineforge-hpo-native: no scored trial made a trade\n"
 SMALLEST_LIMIT = 437_664
 # The strategy of tests/test_engine_adapter.cpp refuses a run without these settings.
 OLDER_STRATEGY_OPTIONS = (
@@ -62,7 +64,8 @@ class Studies:
         stderr=subprocess.PIPE,
         **environment,
     ):
-        """Eight trials, Length 1 to 8 in this order; returns the result and standard error."""
+        """Eight trials, Length 1 to 8 in this order; returns the result and standard error, without
+        the closing line that no trial made a trade."""
 
         def bound():
             resource.setrlimit(resource.RLIMIT_DATA, (private_memory, private_memory))
@@ -92,7 +95,8 @@ class Studies:
             f"{case}: exit {completed.returncode} for {exit_code}: "
             f"{completed.stderr}{completed.stdout[:2000]}",
         )
-        return json.loads(completed.stdout), completed.stderr
+        errors = completed.stderr
+        return json.loads(completed.stdout), errors and errors.removesuffix(NO_TRADE)
 
 
 def beside(studies):

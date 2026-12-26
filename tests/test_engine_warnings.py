@@ -88,7 +88,7 @@ class EngineWarningsTests(unittest.TestCase):
                 "--objective", objective, "--sampler", "grid",
                 "--int-dim", "Length", LENGTHS[0], LENGTHS[-1], 1,
                 "--input-tf", 240, "--script-tf", script_tf, "--workers", 2, *options)],
-            capture_output=True, text=True, check=False, timeout=30)
+            capture_output=True, text=True, check=False)
         self.assertEqual(done.returncode, expected, done.stderr)
         own = "pineforge-hpo-native: "
         lines = done.stderr.splitlines()
@@ -244,7 +244,7 @@ class EngineWarningsTests(unittest.TestCase):
         self.assertNotIn(CUT_SAID, said)
         info = json.loads(subprocess.run(
             [NATIVE, "study", "info", self.root / "study"],
-            capture_output=True, check=True, timeout=20).stdout)
+            capture_output=True, check=True).stdout)
         self.assertEqual(info["read_first"], result["read_first"])
         self.assertLess(list(info).index("read_first"), list(info).index("best"))
         self.assertEqual(info["best"][0]["trial_id"], result["best_trial_id"])

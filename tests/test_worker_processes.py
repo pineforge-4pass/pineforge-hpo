@@ -18,7 +18,7 @@ import sys
 import tempfile
 import time
 
-from test_memory_room import SHORT, require
+from test_memory_room import NO_TRADE, SHORT, require
 
 WORKERS = 4
 # As the command does: it starts the runner and says who it is.
@@ -73,7 +73,7 @@ class Studies:
             f"{case}: exit {completed.returncode}: {completed.stderr}{completed.stdout[:2000]}",
         )
         trials = json.loads(completed.stdout)["trials"]
-        return trials, completed.stderr
+        return trials, completed.stderr.removesuffix(NO_TRADE)
 
     def alive(self):
         """{process: its parent}, of those that have this study's chart in their command."""
