@@ -92,6 +92,7 @@ D_PREIMAGES = (
     '["w3",3,"ok",4.0]',
 )
 
+# The interpretation from docs/walkforward.md, typed here to catch wording drift.
 FIXED_TEXT = (
     "(a) This module runs no window and evaluates nothing. The studies were run by "
     "the caller's own application; this module reads rows that already exist.\n"
@@ -110,7 +111,8 @@ FIXED_TEXT = (
     "(e) The number of windows is small. The stability table is a summary of the "
     "selected values in window order; it is not a trajectory, not a robustness "
     "measure, and no threshold and no verdict is produced.\n"
-    "(f) v1 analyses finished studies; native in-loop walk-forward comes later."
+    "(f) v1 analyses finished studies; pineforge-hpo walk-forward searches and tests "
+    "window by window."
 )
 
 

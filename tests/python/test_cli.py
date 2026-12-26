@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import platform
 import signal
 import subprocess
 import struct
@@ -42,7 +43,7 @@ from pineforge_hpo.study_spec import StudySpec, StudySpecError, load_study_spec
 # waits for no signal any longer.
 _RUNNER = f"""#!{sys.executable}
 import json, os, signal, sys, time
-from signal import SIGINT, SIGTERM
+from signal import SIGINT, SIGKILL, SIGTERM
 
 command = int(os.environ["COMMAND_PID"])
 heard = []
@@ -2273,16 +2274,26 @@ class CliTests(unittest.TestCase):
         self.assertEqual(document["dataset_id"], "bars")
         self.assertEqual(document["artifact"]["artifact_key"], artifact.artifact_key)
 
-    def _run_in_a_process(
+    def _prepare(self, command: str) -> list[str]:
+        """Write a study for the command, and return the command's arguments."""
+        if command == "run":
+            self._write_study()
+            self._precompiled_run_artifact()
+            return self._run_arguments("--output", str(self.root / "result.json"))
+        self._write_study(walk_forward={"train": {"days": 10}, "test": {"days": 5}})
+        self._precompiled_run_artifact()
+        planner = self._record_planner("manifest.json")
+        return self._walk_arguments("--window-plan", str(planner))
+
+    def _in_a_process(
         self,
-        does: str,
+        arguments: list[str],
+        does: str = "",
         *,
         sigint: str = "default_int_handler",
         one_stop_seconds: str = "float('inf')",
     ) -> tuple[int, str, str]:
         """Run the command with a stand-in for the native runner, both as programs."""
-        self._write_study()
-        self._precompiled_run_artifact()
         self.native.write_text(_RUNNER, encoding="utf-8")
         command_line = _COMMAND_LINE.format(
             sigint=sigint, one_stop_seconds=one_stop_seconds
@@ -2295,9 +2306,7 @@ class CliTests(unittest.TestCase):
                         sys.executable,
                         "-c",
                         command_line,
-                        *self._run_arguments(
-                            "--output", str(self.root / "result.json")
-                        ),
+                        *arguments,
                         "--progress-fd",
                         str(writer),
                     ],
@@ -2314,39 +2323,59 @@ class CliTests(unittest.TestCase):
 
     def test_runner_learns_who_started_it(self) -> None:
         # The native runner ends when that process does: tests/test_worker_processes.py.
-        code, _, stderr = self._run_in_a_process(
-            'end = int(os.environ["PINEFORGE_HPO_PARENT"] != str(command))'
-        )
-        self.assertEqual(code, 0, stderr)
+        for command in ("run", "walk-forward"):
+            with self.subTest(command=command):
+                code, _, stderr = self._in_a_process(
+                    self._prepare(command),
+                    'end = int(os.environ["PINEFORGE_HPO_PARENT"] != str(command))',
+                )
+                self.assertEqual(code, 0, stderr)
 
     def test_stop_signal_ends_the_search_and_keeps_its_result(self) -> None:
-        for number in (signal.SIGINT, signal.SIGTERM):
-            with self.subTest(signal=number.name):
-                # The second one comes at once, like that of `timeout`: one stop.
-                code, stdout, stderr = self._run_in_a_process(
-                    f"send({number.name}); hear(1); send({number.name}); end = 2"
-                )
-                self.assertEqual(code, 2, stderr)
-                self.assertEqual(json.loads(stdout)["heard"], [number])
-                written = (self.root / "result.json").read_text(encoding="utf-8")
-                self.assertEqual(written, stdout)
+        for command in ("run", "walk-forward"):
+            arguments = self._prepare(command)
+            for number in (signal.SIGINT, signal.SIGTERM):
+                with self.subTest(command=command, signal=number.name):
+                    # The second one comes at once, like that of `timeout`: one stop.
+                    code, stdout, stderr = self._in_a_process(
+                        arguments,
+                        f"send({number.name}); hear(1); send({number.name}); end = 2",
+                    )
+                    self.assertEqual(code, 2, stderr)
+                    self.assertEqual(json.loads(stdout)["heard"], [number])
+                    if command == "run":
+                        written = (self.root / "result.json").read_text(
+                            encoding="utf-8"
+                        )
+                        self.assertEqual(written, stdout)
 
     def test_second_stop_signal_kills_a_runner_that_does_not_end(self) -> None:
-        code, stdout, stderr = self._run_in_a_process(
-            "send(SIGTERM); hear(1); send(SIGTERM); hear(2)", one_stop_seconds="0"
-        )
-        self.assertEqual(code, 1, stderr)
-        self.assertEqual(
-            json.loads(stdout)["failure"]["code"], "hpo_unclassified_error"
-        )
-        self.assertIn("native runner failed with exit -9", stderr)
+        for command, message in (
+            ("run", "native runner failed with exit -9"),
+            ("walk-forward", "native runner was ended by signal 9"),
+        ):
+            with self.subTest(command=command):
+                code, stdout, stderr = self._in_a_process(
+                    self._prepare(command),
+                    "send(SIGTERM); hear(1); send(SIGTERM); hear(2)",
+                    one_stop_seconds="0",
+                )
+                self.assertEqual(code, 1, stderr)
+                self.assertEqual(
+                    json.loads(stdout)["failure"]["code"], "hpo_unclassified_error"
+                )
+                self.assertIn(message, stderr)
 
     def test_ignored_stop_signal_stays_ignored(self) -> None:
-        code, stdout, stderr = self._run_in_a_process(
-            "send(SIGINT); send(SIGTERM); hear(1)", sigint="SIG_IGN"
-        )
-        self.assertEqual(code, 0, stderr)
-        self.assertEqual(json.loads(stdout)["heard"], [signal.SIGTERM])
+        for command in ("run", "walk-forward"):
+            with self.subTest(command=command):
+                code, stdout, stderr = self._in_a_process(
+                    self._prepare(command),
+                    "send(SIGINT); send(SIGTERM); hear(1)",
+                    sigint="SIG_IGN",
+                )
+                self.assertEqual(code, 0, stderr)
+                self.assertEqual(json.loads(stdout)["heard"], [signal.SIGTERM])
 
     def test_signal_handlers_are_replaced_only_while_the_runner_runs(self) -> None:
         from pineforge_hpo.cli import _native_process
@@ -2747,6 +2776,241 @@ class CliTests(unittest.TestCase):
                 plugin=self.root / "strategy.dylib",
                 artifact_key="a" * 64,
             )
+
+    def _record_planner(self, *documents: str) -> Path:
+        """Write a planner library, and its identity into the strategy's documents."""
+        planner = self.root / "planner.so"
+        planner.write_bytes(b"abc")
+        engine = {
+            "version": "2.0.0",
+            "abi_version": 10,
+            "headers_sha256": "1" * 64,
+            "static_library_sha256": "2" * 64,
+        }
+        host = {"system": platform.system(), "machine": platform.machine()}
+        identity = {
+            "request_identity": {"engine": engine, "platform": host},
+            "window_plan": {
+                "schema": "pineforge-hpo-window-plan/v1",
+                "build_path": "/build-machine/lib/libpineforge_window_plan.so",
+                "sha256": hashlib.sha256(b"abc").hexdigest(),
+                "planner_abi_version": 1,
+                **{f"engine_{name}": value for name, value in engine.items()},
+                **{f"platform_{name}": value for name, value in host.items()},
+                "self_test_id": "selected-plan-utc-six-hours/v3",
+            },
+        }
+        for name in documents:
+            path = self.root / name
+            document = (
+                json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+            )
+            path.write_text(json.dumps({**document, **identity}), encoding="utf-8")
+        return planner
+
+    def _walk_arguments(self, *options: str) -> list[str]:
+        return [
+            "walk-forward",
+            str(self.study_path),
+            "--native",
+            str(self.native),
+            "--output-dir",
+            str(self.root / "walk"),
+            *options,
+        ]
+
+    def test_walk_forward_hands_the_section_and_the_options_to_the_runner(self) -> None:
+        for section, lengths in (
+            (
+                {"train": {"months": 12}, "test": {"weeks": 8}},
+                ["--wf-mode", "rolling", "--wf-train", "12mo", "--wf-test", "8w"],
+            ),
+            (
+                {
+                    "mode": "both",
+                    "train": {"days": 90},
+                    "test": {"bars": 500},
+                    "step": {"bars": 250},
+                    "gap": {"days": 0},
+                    "start_ms": 1704067200000,
+                    "end_ms": 1735689600000,
+                    "warmup_bars": 200,
+                    "train_warmup_bars": 0,
+                },
+                [
+                    *("--wf-mode", "both", "--wf-train", "90d", "--wf-test", "500bars"),
+                    *("--wf-step", "250bars", "--wf-gap", "0d"),
+                    *("--wf-start-ms", "1704067200000", "--wf-end-ms", "1735689600000"),
+                    *("--wf-warmup-bars", "200", "--wf-train-warmup-bars", "0"),
+                ],
+            ),
+        ):
+            with self.subTest(section=section):
+                self._write_study(walk_forward=section)
+                self._precompiled_run_artifact()
+                planner = self._record_planner("manifest.json")
+                options = [
+                    *("--trials-out", "best-k", "--row-space", "hash"),
+                    *("--max-recorded-space-bytes", "unlimited", "--best-k", "3"),
+                    *("--no-improvement-trials", "4"),
+                ]
+                code, stdout, stderr = self._in_a_process(
+                    self._walk_arguments("--window-plan", str(planner), *options)
+                )
+                self.assertEqual(code, 0, stderr)
+                given = json.loads(stdout)["options"]
+                progress = given.index("--progress-fd")
+                del given[progress : progress + 2]
+                study = _native_command(
+                    load_study_spec(self.study_path, require_files=True),
+                    native=self.native.resolve(),
+                    plugin=(self.root / "strategy.dylib").resolve(),
+                    artifact_key="a" * 64,
+                )
+                self.assertEqual(
+                    given,
+                    [
+                        "walk-forward",
+                        *study[2:],
+                        "--output-dir",
+                        str((self.root / "walk").resolve()),
+                        *lengths,
+                        "--window-plan",
+                        str(planner.resolve()),
+                        "--window-plan-sha256",
+                        hashlib.sha256(b"abc").hexdigest(),
+                        *options,
+                    ],
+                )
+
+    def test_walk_forward_ends_as_its_runner_ends(self) -> None:
+        arguments = self._prepare("walk-forward")
+        for end in (0, 1, 2, 3):
+            with self.subTest(end=end):
+                code, stdout, stderr = self._in_a_process(arguments, f"end = {end}")
+                self.assertEqual((code, stderr), (end, "a message\n"))
+                self.assertEqual(json.loads(stdout)["options"][0], "walk-forward")
+        code, stdout, stderr = self._in_a_process(
+            arguments, "os.kill(os.getpid(), SIGKILL)"
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            json.loads(stdout)["failure"],
+            {
+                "origin": "hpo",
+                "code": "hpo_unclassified_error",
+                "args": {},
+                "exit_code": 1,
+            },
+        )
+        self.assertIn("native runner was ended by signal 9", stderr)
+
+    @mock.patch("pineforge_hpo.cli.ArtifactBuilder")
+    def test_walk_forward_gives_an_older_artifact_its_planner(
+        self, builder_type: mock.Mock
+    ) -> None:
+        from pineforge_hpo.cli import prepare_run
+
+        self._write_study(walk_forward={"train": {"days": 10}, "test": {"days": 5}})
+        builder = builder_type.return_value
+        builder.build.return_value = self._artifact()
+        builder.enrich_window_plan.side_effect = lambda *_, **__: self._record_planner(
+            "manifest.json", "provenance.json"
+        )
+        planner = self.root / "planner.so"
+        command, _ = prepare_run(
+            self.study_path,
+            self.root,
+            native=self.native,
+            output_dir=self.root / "walk",
+            window_plan=planner,
+        )
+        builder.enrich_window_plan.assert_called_once_with(
+            self._artifact(), explicit_path=planner.resolve()
+        )
+        self.assertEqual(
+            command[-4:],
+            [
+                "--window-plan",
+                str(planner.resolve()),
+                "--window-plan-sha256",
+                hashlib.sha256(b"abc").hexdigest(),
+            ],
+        )
+
+    @mock.patch("pineforge_hpo.cli.subprocess.Popen")
+    def test_walk_forward_takes_only_the_planner_that_the_artifact_records(
+        self, start: mock.Mock
+    ) -> None:
+        self._write_study(walk_forward={"train": {"days": 10}, "test": {"days": 5}})
+        self._precompiled_run_artifact()
+        manifest = self.root / "manifest.json"
+        without = manifest.read_bytes()
+        planner = self._record_planner("manifest.json")
+        recorded = manifest.read_bytes()
+        for document, library, reason in (
+            (without, b"abc", "window_plan_manifest_missing"),
+            (recorded, b"abd", "window_plan_hash_mismatch"),
+        ):
+            with self.subTest(reason=reason):
+                manifest.write_bytes(document)
+                planner.write_bytes(library)
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with (
+                    contextlib.redirect_stdout(stdout),
+                    contextlib.redirect_stderr(stderr),
+                ):
+                    returned = main(self._walk_arguments("--window-plan", str(planner)))
+                self.assertEqual(returned, 1)
+                self.assertEqual(
+                    json.loads(stdout.getvalue())["failure"],
+                    {
+                        "origin": "hpo",
+                        "code": "hpo_walkforward_unavailable",
+                        "args": {"reason": reason},
+                        "exit_code": 1,
+                    },
+                )
+                self.assertNotIn("Traceback", stderr.getvalue())
+                start.assert_not_called()
+
+    @mock.patch("pineforge_hpo.cli.ArtifactBuilder")
+    def test_run_and_walk_forward_refuse_each_others_studies(
+        self, builder_type: mock.Mock
+    ) -> None:
+        for section, arguments, message in (
+            (
+                {"train": {"days": 10}, "test": {"days": 5}},
+                self._run_arguments(),
+                "this study has a walk_forward section: use "
+                "`pineforge-hpo walk-forward STUDY --output-dir DIR`",
+            ),
+            (
+                None,
+                self._walk_arguments(),
+                "walk-forward needs a walk_forward section in the study, "
+                "which says how to cut the price file",
+            ),
+        ):
+            with self.subTest(section=section):
+                self._write_study(walk_forward=section)
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with (
+                    contextlib.redirect_stdout(stdout),
+                    contextlib.redirect_stderr(stderr),
+                ):
+                    self.assertEqual(main(arguments), 1)
+                self.assertEqual(
+                    json.loads(stdout.getvalue())["failure"],
+                    {
+                        "origin": "hpo",
+                        "code": "hpo_cli_usage",
+                        "args": {},
+                        "exit_code": 1,
+                    },
+                )
+                self.assertEqual(stderr.getvalue(), f"pineforge-hpo: {message}\n")
+                builder_type.assert_not_called()
 
 
 if __name__ == "__main__":

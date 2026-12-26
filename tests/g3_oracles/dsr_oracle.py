@@ -10,7 +10,8 @@ replay the specified binary64 rounding sequence; this is labelled reproduction.
 
 Python 3.11+, standard library only. Writes no files. Exit codes: 0 agreement
 including the module, 1 disagreement or harness failure, 2 usage, 3 phase 1 only.
-v1 analyses finished studies; native in-loop walk-forward comes later.
+v1 analyses finished studies; pineforge-hpo walk-forward searches and tests window by
+window.
 """
 
 from __future__ import annotations

@@ -633,6 +633,7 @@ class FailureCodeTests(unittest.TestCase):
                             "window_plan_manifest_missing",
                             "window_plan_missing",
                             "window_plan_missing_pf_plan_selected_primary_v1",
+                            "window_plan_missing_pf_plan_selected_primary_with_days_v1",
                             "window_plan_missing_pf_selected_plan_version",
                             "window_plan_path",
                             "window_plan_self_test",

@@ -12,6 +12,7 @@ samplers.
 
 - [README and quick start](../README.md)
 - [StudySpec v1](study-spec.md)
+- [Native walk-forward](native-walkforward.md)
 - [Stable failure codes and checked settings](failure-codes.md)
 - [Architecture](architecture.md)
 - [Deterministic batching and prefix pruning](batching.md)
@@ -56,6 +57,8 @@ The `pineforge_hpo` package provides the control-plane API:
   used by the CLI, without starting a native child. Optional keyword-only
   `native`, `compiler`, and `eigen_include` select existing CLI overrides;
   `syminfo` and `session_calendar` match `run --syminfo` and `--session-calendar`.
+  A study with a `walk_forward` section needs `output_dir` and takes `window_plan`, as
+  `walk-forward --output-dir` and `--window-plan`; the argv is then the native `walk-forward`.
 
 `ArtifactBuilder` exposes these keyword-only execution budgets:
 

@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "mode": "single_strategy",
+  "strategies": [
+    {
+      "id": "average",
+      "source": "average.pine",
+      "datasets": ["ten-days"],
+      "fixed_inputs": {},
+      "strategy_overrides": {},
+      "search_space": {
+        "Length": {
+          "kind": "integer",
+          "low": 2,
+          "high": 6,
+          "step": 1
+        }
+      }
+    }
+  ],
+  "datasets": [
+    {
+      "id": "ten-days",
+      "ohlcv": "ohlcv.csv",
+      "input_tf": "240",
+      "script_tf": "240",
+      "chart_timezone": "UTC"
+    }
+  ],
+  "objective": {
+    "kind": "expression",
+    "direction": "maximize",
+    "expression": "metrics.all.net_profit",
+    "constraints": [
+      "metrics.all.num_trades >= 1"
+    ],
+    "nan_policy": "fail_trial",
+    "division_by_zero": "fail_trial"
+  },
+  "sampler": {
+    "kind": "grid",
+    "seed": 17,
+    "trials": 5
+  },
+  "execution": {
+    "workers": 2,
+    "isolation": "threads"
+  },
+  "walk_forward": {
+    "mode": "both",
+    "train": {"days": 4},
+    "test": {"days": 2}
+  }
+}

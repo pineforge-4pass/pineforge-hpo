@@ -7,6 +7,8 @@
 #include <filesystem>
 #include <functional>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace pineforge::hpo {
 
@@ -36,7 +38,7 @@ struct PlanRequest {
     std::int64_t end_ms = 0;
     /// Supplied-feed floor F, in Unix milliseconds.
     std::int64_t fed_start_ms = 0;
-    /// Requested pre-roll script groups N; the engine admits at most 5000.
+    /// Requested pre-roll script groups N. The planners up to engine 1.16.0 admit at most 5000.
     std::uint32_t preroll_bars = 0;
     /// Explicit input timeframe token.
     std::string input_tf;
@@ -50,6 +52,18 @@ struct PlanRequest {
     std::string session;
     /// Enables the engine's feed-tolerant grouping.
     bool feed_tolerant = true;
+    /// What a run is told of the market's days beside the usual hours; its plan needs the same.
+    /// `symbol_type` is the run's `syminfo.type`, with `;extended` behind it where `session_kind`
+    /// is `extended`. A day is written YYYYMMDD, and `trading_days` holds every trading day's
+    /// opening and exclusive close in Unix milliseconds, in order.
+    std::string symbol_type;
+    std::vector<std::int32_t> holidays;
+    std::vector<std::pair<std::int32_t, std::string>> corrections;
+    std::vector<std::pair<std::int64_t, std::int64_t>> trading_days;
+    /// The finer bars the run gets for its requests beside the chart's, not owned: their dates
+    /// are trading dates too. Read for a chart of several days made from other bars only.
+    const pf_bar_t* security_rows = nullptr;
+    std::size_t security_row_count = 0;
 };
 
 /// Value copy of the complete 248-byte engine result, including planner refusals.
@@ -128,6 +142,7 @@ private:
     friend struct detail::WindowPlanTestAccess;
     using VersionFn = decltype(&::pf_selected_plan_version);
     using PlanFn = decltype(&::pf_plan_selected_primary_v1);
+    using DaysPlanFn = decltype(&::pf_plan_selected_primary_with_days_v1);
 
     WindowPlanHelper() = default;
     /// Test-only synchronization; production load() always supplies empty hooks.
@@ -145,6 +160,7 @@ private:
                                           after_snapshot_close);
     static VersionFn bind_version(void* library);
     static PlanFn bind_plan(void* library);
+    static DaysPlanFn bind_days_plan(void* library);
     void self_test() const;
     void close() noexcept;
 
@@ -153,6 +169,7 @@ private:
     std::string sha256_;
     void* library_ = nullptr;
     PlanFn plan_ = nullptr;
+    DaysPlanFn days_plan_ = nullptr;
     std::uint32_t version_ = 0;
     std::uint64_t source_device_ = 0;
     std::uint64_t source_inode_ = 0;

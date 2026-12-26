@@ -336,4 +336,39 @@ ReturnBlockLayout compute_block_layout(const EquityPointsView& points,
 ReturnBlockMoments reduce_return_blocks(const EquityPointsView& points,
                                         const ReturnBlockLayout& layout);
 
+// ---------------------------------------------------------------------------------------------
+// Yearly figures of an account
+// ---------------------------------------------------------------------------------------------
+
+/// The yearly figures of one account's curve, under the names of the engine's equity metrics.
+///
+/// They are the engine's own formulas in the engine's order of operations, for a curve that no
+/// single run made, such as the account that several runs hand on to each other. A figure that
+/// can't be formed is NaN.
+struct AccountRatios {
+    /// Sharpe ratio of the month-end returns in the chart timezone, times the root of 12.
+    double sharpe_monthly = std::numeric_limits<double>::quiet_NaN();
+    /// The same returns against the root of their mean squared shortfall below the risk-free rate.
+    double sortino_monthly = std::numeric_limits<double>::quiet_NaN();
+    /// Sharpe ratio of the returns between adjacent points, times the root of the points per year.
+    double sharpe_bar = std::numeric_limits<double>::quiet_NaN();
+    /// The Sortino ratio of the returns between adjacent points.
+    double sortino_bar = std::numeric_limits<double>::quiet_NaN();
+    /// Growth per year in percent: compounded, or in proportion to the time below one day.
+    double cagr = std::numeric_limits<double>::quiet_NaN();
+};
+
+/// Computes the yearly figures of an account from its curve.
+///
+/// The growth goes from @p initial_equity to @p ending_equity over the time from the first point
+/// to the last one. The two amounts are given apart from the points because the last point of a
+/// run shows the account after the last fill, not at the last close. @p chart_timezone and
+/// @p months are those of ReturnStatsRequest. The function allocates nothing, throws nothing and
+/// keeps no pointer; a view that can't be read leaves every figure NaN.
+AccountRatios compute_account_ratios(const EquityPointsView& points,
+                                     double initial_equity,
+                                     double ending_equity,
+                                     std::string_view chart_timezone = {},
+                                     const std::vector<ChartMonth>* months = nullptr) noexcept;
+
 }  // namespace pineforge::hpo

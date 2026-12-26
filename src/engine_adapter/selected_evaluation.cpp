@@ -150,7 +150,8 @@ void check_result(const pf_selected_window_counts_v1& counts,
         counts.preroll_script_bars != expected.preroll_script_bars ||
         counts.window_input_bars != expected.window_input_bars ||
         counts.window_script_bars != expected.window_script_bars)
-        invariant("native selected counts differ from the plan");
+        invariant("native selected counts differ from the plan; build the window planner and the "
+                  "strategy from the same engine release, and report this if they are");
     // The state words are the engine header's Results / None / ResultsOpen values.
     if (observation.phase != 4 || observation.fault_stage != 0 ||
         observation.attempt_outcome != 4 || observation.boundary_delivered != 1)
@@ -226,6 +227,11 @@ SelectedEvaluationResult SelectedEvaluation::evaluate(
     result.effective_settings = std::move(settings);
     result.report =
         detail::copy_report(resources.report, capture, months, capture.pbo_blocks != 0);
+    // The names belong to the handle, which ends with this function.
+    result.trade_names.reserve(result.report.trades.size());
+    for (std::size_t index = 0; index < result.report.trades.size(); ++index)
+        result.trade_names.push_back(
+            plugin.trade_names(resources.strategy(), static_cast<std::int32_t>(index)));
     cleanup.finish();
     return result;
 }

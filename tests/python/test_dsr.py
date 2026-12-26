@@ -75,7 +75,7 @@ RESULT_KEYS = (
     "interpretation",
 )
 
-# Typed copy of the fixed text, independent of the module constant.
+# Typed copy of the fixed text in docs/dsr.md, independent of the module constant.
 FIXED_TEXT = (
     "(a) The number is conditional on the trial count N and on the variance V, and "
     "both are read from the finished rows of this one source: the default N is the "
@@ -97,7 +97,8 @@ FIXED_TEXT = (
     "and the module reports a number only. "
     "(e) The number is in-sample: it says nothing about how the strategy would perform "
     "on data the study did not see, and no out-of-sample performance is claimed. "
-    "(f) v1 analyses finished studies; native in-loop walk-forward comes later."
+    "(f) v1 analyses finished studies; pineforge-hpo walk-forward searches and tests "
+    "window by window."
 )
 
 FIELDS = ("sharpe_per_period", "count", "skew", "kurt_raw", "status")
@@ -292,7 +293,8 @@ class ConstantsTests(DsrTestCase):
         """Catches text drift, favourable default-N wording or lost limitations."""
         self.assertEqual(INTERPRETATION, FIXED_TEXT)
         self.assertIn(
-            "v1 analyses finished studies; native in-loop walk-forward comes later.",
+            "v1 analyses finished studies; pineforge-hpo walk-forward searches and "
+            "tests window by window.",
             INTERPRETATION,
         )
 

@@ -21,6 +21,8 @@ from .study_spec import (
     StudySpecError,
     TpeSamplerConfig,
     ValidationIssue,
+    WalkForwardSpec,
+    WalkLengthSpec,
     load_study_spec,
 )
 from .transpile import (
@@ -57,6 +59,8 @@ def prepare_run(
     Optional keyword arguments are native, compiler, and eigen_include, matching
     the existing CLI build/executable overrides. Explicit wrapper_launched=True
     requires the wrapper codegen policy and refuses prebuilt/cache bypasses.
+    A study with a walk_forward section needs output_dir, like the walk-forward
+    command, and takes window_plan; the argv is then that of the native walk-forward.
     """
     from .cli import prepare_run as prepare
 
@@ -86,6 +90,8 @@ __all__ = [
     "TranspileFailure",
     "TranspileResult",
     "ValidationIssue",
+    "WalkForwardSpec",
+    "WalkLengthSpec",
     "build_strategy_artifact",
     "codegen_identity",
     "load_study_spec",

@@ -17,6 +17,7 @@
 #include <system_error>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #if defined(__unix__) || defined(__APPLE__)
 #include <dlfcn.h>
@@ -434,6 +435,12 @@ void require_result(const pf_selected_plan_result_v1& result) {
     }
 }
 
+// A chart of several days made from other bars begins its bars by trading dates.
+bool counts_trading_dates(const PlanRequest& request) noexcept {
+    const auto& script = request.script_tf;
+    return script.size() > 1 && script.back() == 'D' && request.input_tf != script;
+}
+
 }  // namespace
 
 WindowPlanHelper WindowPlanHelper::load(const std::filesystem::path& absolute_path,
@@ -533,6 +540,7 @@ WindowPlanHelper WindowPlanHelper::load_impl(
         }
         const auto version = bind_version(helper.library_);
         helper.plan_ = bind_plan(helper.library_);
+        helper.days_plan_ = bind_days_plan(helper.library_);
         helper.version_ = version();
         if (helper.version_ != 1)
             unavailable("window_plan_version", "planner helper does not report bridge version 1");
@@ -570,6 +578,17 @@ WindowPlanHelper::PlanFn WindowPlanHelper::bind_plan(void* library) {
 #endif
 }
 
+WindowPlanHelper::DaysPlanFn WindowPlanHelper::bind_days_plan(void* library) {
+#if defined(__unix__) || defined(__APPLE__)
+    return required_symbol<DaysPlanFn>(
+        library, "pf_plan_selected_primary_with_days_v1",
+        "window_plan_missing_pf_plan_selected_primary_with_days_v1");
+#else
+    (void)library;
+    unavailable("window_plan_load", "planner helper loading requires a POSIX dynamic loader");
+#endif
+}
+
 WindowPlanHelper::~WindowPlanHelper() { close(); }
 
 WindowPlanHelper::WindowPlanHelper(WindowPlanHelper&& other) noexcept {
@@ -584,6 +603,7 @@ WindowPlanHelper& WindowPlanHelper::operator=(WindowPlanHelper&& other) noexcept
         sha256_ = std::move(other.sha256_);
         library_ = std::exchange(other.library_, nullptr);
         plan_ = std::exchange(other.plan_, nullptr);
+        days_plan_ = std::exchange(other.days_plan_, nullptr);
         version_ = std::exchange(other.version_, 0);
         source_device_ = std::exchange(other.source_device_, 0);
         source_inode_ = std::exchange(other.source_inode_, 0);
@@ -599,6 +619,7 @@ void WindowPlanHelper::close() noexcept {
 #endif
     library_ = nullptr;
     plan_ = nullptr;
+    days_plan_ = nullptr;
     version_ = 0;
 }
 
@@ -607,8 +628,12 @@ PlanResult WindowPlanHelper::plan_selected_primary(const pf_bar_t* rows, std::si
     if (plan_ == nullptr)
         unavailable("window_plan_load", "planner helper has no bound bridge");
     for (const auto* text : {&request.input_tf, &request.script_tf, &request.chart_timezone,
-                             &request.engine_timezone, &request.session}) {
+                             &request.engine_timezone, &request.session, &request.symbol_type}) {
         if (text->find('\0') != std::string::npos)
+            unavailable("window_plan_load", "planner request contains an embedded NUL");
+    }
+    for (const auto& [date, hours] : request.corrections) {
+        if (hours.find('\0') != std::string::npos)
             unavailable("window_plan_load", "planner request contains an embedded NUL");
     }
     static_assert(sizeof(std::size_t) <= sizeof(std::uint64_t), "row count must fit the C ABI");
@@ -628,10 +653,46 @@ PlanResult WindowPlanHelper::plan_selected_primary(const pf_bar_t* rows, std::si
     pf_selected_plan_result_v1 result{};
     result.struct_size = static_cast<std::uint32_t>(sizeof(result));
     result.version = 1;
-    const int bridge_status = plan_(&descriptor, rows, static_cast<std::uint64_t>(count), &result);
+    int bridge_status = 0;
+    // As the engine's own report does, ask with the market's days only where they can matter.
+    const bool dated = counts_trading_dates(request);
+    const bool with_days = dated || !request.holidays.empty() || !request.corrections.empty() ||
+                           !request.trading_days.empty() ||
+                           request.symbol_type.find(';') != std::string::npos;
+    if (!with_days) {
+        bridge_status = plan_(&descriptor, rows, static_cast<std::uint64_t>(count), &result);
+    } else {
+        if (days_plan_ == nullptr)
+            unavailable("window_plan_load", "planner helper has no bound bridge");
+        std::vector<pf_session_correction_v1> corrections;
+        corrections.reserve(request.corrections.size());
+        for (const auto& [date, hours] : request.corrections)
+            corrections.push_back({date, hours.c_str()});
+        std::vector<std::int64_t> trading_days;
+        trading_days.reserve(2 * request.trading_days.size());
+        for (const auto& [open, close] : request.trading_days)
+            trading_days.insert(trading_days.end(), {open, close});
+        pf_selected_plan_days_v1 days{};
+        days.struct_size = static_cast<std::uint32_t>(sizeof(days));
+        days.version = 1;
+        days.symbol_type = request.symbol_type.c_str();
+        days.holidays = request.holidays.data();
+        days.holiday_count = request.holidays.size();
+        days.corrections = corrections.data();
+        days.correction_count = corrections.size();
+        days.trading_days = trading_days.data();
+        days.trading_day_count = request.trading_days.size();
+        if (dated) {
+            days.security_rows = request.security_rows;
+            days.security_row_count = request.security_row_count;
+        }
+        bridge_status = days_plan_(&descriptor, &days, rows, static_cast<std::uint64_t>(count),
+                                   &result);
+    }
     if (bridge_status != 0) {
-        unavailable("window_plan_load", "planner C bridge failed with return " +
-                                           std::to_string(bridge_status));
+        unavailable("window_plan_load",
+                    "planner C bridge failed with return " + std::to_string(bridge_status) +
+                        (with_days ? "; check the dates the symbol lists" : ""));
     }
     require_result(result);
     return PlanResult{result};

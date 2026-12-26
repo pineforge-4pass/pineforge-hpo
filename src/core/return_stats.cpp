@@ -2,9 +2,10 @@
 //
 // A pure reducer over a borrowed (time_ms, equity) array. It reads the engine-owned curve in
 // place, keeps no state and uses only + - * / and sqrt in a fixed sequential order: ascending
-// index, centred two-pass. The return-statistics functions here allocate nothing; the return-block
-// functions at the end of the file allocate their returned vectors and, in the reducer, one
-// temporary layout of the same size. Build this translation
+// index, centred two-pass. Only the yearly growth of an account also takes a power from the C
+// library, as the engine does. The return-statistics functions here allocate nothing; the
+// return-block functions allocate their returned vectors and, in the reducer, one temporary
+// layout of the same size. Build this translation
 // unit with floating-point contraction and fast-math disabled (-fno-fast-math -ffp-contract=off);
 // the product of a multiplication is always stored before it is added so that a conforming
 // compiler has no expression to fuse, and the flags stay required for compilers that fuse across
@@ -574,6 +575,67 @@ ReturnSeriesStats compute_monthly(const PointReader& in,
     return evaluate_series(walk, kMonthsPerYear, ReturnPeriodFailure::None);
 }
 
+// ---------------------------------------------------------------------------------------------
+// Yearly figures of an account
+// ---------------------------------------------------------------------------------------------
+
+// The engine's Sharpe and Sortino ratios of a walk's returns, in the engine's order: the spread
+// around the mean over T - 1, the shortfall below the risk-free rate over T, each ratio times the
+// annual factor. Fewer than two returns, or one that isn't finite, leave both ratios as they are.
+template <typename Walk>
+void yearly_ratios(const Walk& walk,
+                   double periods_per_year,
+                   double& sharpe,
+                   double& sortino) noexcept {
+    Tally tally;
+    if (!tally_returns(walk, tally) || tally.nonfinite > 0 || tally.valid < 2)
+        return;
+    const double count = static_cast<double>(tally.valid);
+    const double mean = tally.sum / count;
+    const double risk_free = kReturnStatsRiskFreeAnnual / periods_per_year;
+    const double annual = std::sqrt(periods_per_year);
+    double spread = 0.0;
+    double shortfall = 0.0;
+    walk([&spread, &shortfall, mean, risk_free](double prior, double current) {
+        double value = 0.0;
+        if (classify_interval(prior, current, value) != IntervalKind::Valid)
+            return;
+        const double deviation = value - mean;
+        const double square = deviation * deviation;
+        const double below = std::min(0.0, value - risk_free);
+        const double below_square = below * below;
+        spread += square;
+        shortfall += below_square;
+    });
+    const double deviation = std::sqrt(spread / static_cast<double>(tally.valid - 1));
+    const double downside = std::sqrt(shortfall / count);
+    if (deviation > 0.0)
+        sharpe = (mean - risk_free) / deviation * annual;
+    if (downside > 0.0)
+        sortino = (mean - risk_free) / downside * annual;
+}
+
+// The engine's growth per year in percent. Below one day, and where the power isn't finite, the
+// growth is in proportion to the time.
+double yearly_growth(const PointReader& in, double initial, double ending) noexcept {
+    std::int64_t span_ms = 0;
+    if (in.size() == 0 || !checked_difference(in.time_ms(in.size() - 1), in.time_ms(0), span_ms) ||
+        span_ms <= 0 || !(initial > 0.0) || !(ending > 0.0))
+        return kNaN;
+    const double span_years = static_cast<double>(span_ms) / kMillisecondsPerYear;
+    const double ratio = ending / initial;
+    if (span_ms >= kMillisecondsPerDay) {
+        const double compounded = (std::pow(ratio, 1.0 / span_years) - 1.0) * 100.0;
+        if (std::isfinite(compounded))
+            return compounded;
+    }
+    return (ratio - 1.0) * (1.0 / span_years) * 100.0;
+}
+
+double finite_or_nan(double value) noexcept {
+    return std::isfinite(value) ? value : kNaN;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------------------------
@@ -811,6 +873,35 @@ ReturnBlockMoments reduce_return_blocks(const EquityPointsView& points,
     else
         moments.status = ReturnBlocksStatus::Ok;
     return moments;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Yearly figures of an account
+// ---------------------------------------------------------------------------------------------
+
+AccountRatios compute_account_ratios(const EquityPointsView& points,
+                                     double initial_equity,
+                                     double ending_equity,
+                                     std::string_view chart_timezone,
+                                     const std::vector<ChartMonth>* months) noexcept {
+    AccountRatios ratios;
+    const PointReader reader(points);
+    if (!view_is_usable(points) || !all_equities_finite(reader))
+        return ratios;
+    double periods_per_year = kNaN;
+    if (bar_period(reader, periods_per_year) == ReturnPeriodFailure::None)
+        yearly_ratios(BarWalk(reader), periods_per_year, ratios.sharpe_bar, ratios.sortino_bar);
+    // Without the months of its timezone the monthly walk finds no month and forms no ratio.
+    const std::vector<ChartMonth> none;
+    const std::vector<ChartMonth>* const listed =
+        is_utc_chart_timezone(chart_timezone) ? nullptr : months != nullptr ? months : &none;
+    yearly_ratios(MonthlyWalk(reader, listed), kMonthsPerYear, ratios.sharpe_monthly,
+                  ratios.sortino_monthly);
+    ratios.cagr = yearly_growth(reader, initial_equity, ending_equity);
+    for (double* value : {&ratios.sharpe_monthly, &ratios.sortino_monthly, &ratios.sharpe_bar,
+                          &ratios.sortino_bar, &ratios.cagr})
+        *value = finite_or_nan(*value);
+    return ratios;
 }
 
 }  // namespace pineforge::hpo

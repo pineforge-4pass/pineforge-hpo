@@ -91,8 +91,8 @@ STATUS_REASONS = {
 }
 STATUSES = ("ok", *STATUS_REASONS)
 
-# The fixed interpretation text is compared as a constant. Agreement shows that
-# the module carries this text, not that the text is right.
+# The fixed interpretation text of docs/holdout.md is compared as a constant.
+# Agreement shows that the module carries this text, not that the text is right.
 INTERPRETATION = (
     "(a) The module splits no data and runs no trial: it reads two sets of rows that "
     "two finished studies already wrote, and joins them by the exact parameter vector. "
@@ -109,7 +109,8 @@ INTERPRETATION = (
     "(e) The selection side is the best of many trials, so its values are optimistic; "
     "every number is in-sample for the selection source and only as held-out as the "
     "caller made it for the other. "
-    "(f) v1 analyses finished studies; native in-loop walk-forward comes later. "
+    "(f) v1 analyses finished studies; pineforge-hpo walk-forward searches and tests "
+    "window by window. "
     "(g) The scoring-context check is necessary, not sufficient, and it runs on each "
     "source on its own, never between the two studies: a space hash names the "
     "parameter space and the objective, not the data, so an equal hash says nothing "

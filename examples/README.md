@@ -21,6 +21,26 @@ The first run transpiles and compiles the strategy. Later runs reuse the
 content-addressed artifact when the Pine source and toolchain identity have not
 changed.
 
+## Walk-forward
+
+[`walk_forward/`](walk_forward/) contains a moving average strategy, ten days of
+invented four-hour bars, and a StudySpec with a `walk_forward` section: four days
+of training, the two days behind them as the test, and both modes.
+
+```bash
+pineforge-hpo walk-forward examples/walk_forward/study.json \
+  --output-dir build/walk-forward-example \
+  --engine-root external/pineforge-engine \
+  --native ./build/bin/pineforge-hpo-native
+```
+
+The command cuts three windows. In each one it tries five lengths of the average on
+the training and runs the best one over the test. Where the training moves along, the
+best lengths are 4, 3 and 3; where it grows, they are 4, 4 and 3. The page
+[Native walk-forward](../docs/native-walkforward.md) says what each file in the folder
+holds. Started again, the command finds every window finished and only prints the
+result.
+
 ## Native ask/tell API
 
 [`cpp/ask_tell.cpp`](cpp/ask_tell.cpp) constructs a typed finite search space

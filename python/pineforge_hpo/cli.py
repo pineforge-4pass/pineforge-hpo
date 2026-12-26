@@ -50,9 +50,16 @@ from .study_spec import (
     StudySpec,
     StudySpecError,
     TpeSamplerConfig,
+    WalkForwardSpec,
     load_study_spec,
 )
 from .transpile import legacy_input_kind_version
+from .window_plan import (
+    WindowPlanError,
+    require_window_plan_block,
+    resolve_window_plan_path,
+    verify_window_plan,
+)
 from .error import HpoError, failure_document
 
 
@@ -1290,6 +1297,56 @@ def _symbol_options(
     return options
 
 
+_NATIVE_WALK_UNITS = {"months": "mo", "weeks": "w", "days": "d", "bars": "bars"}
+
+
+def _walk_forward_options(walk: WalkForwardSpec) -> list[str]:
+    """Return the native options that say how to cut the price file."""
+    options = ["--wf-mode", walk.mode]
+    for name in ("train", "test", "step", "gap"):
+        length = getattr(walk, name)
+        if length is not None:
+            text = f"{length.count}{_NATIVE_WALK_UNITS[length.unit]}"
+            options.extend((f"--wf-{name}", text))
+    for name in ("start_ms", "end_ms", "warmup_bars", "train_warmup_bars"):
+        value = getattr(walk, name)
+        if value is not None:
+            options.extend((f"--wf-{name.replace('_', '-')}", str(value)))
+    return options
+
+
+def _window_plan_options(
+    artifact: Mapping[str, Any], window_plan: Path | None, engine_root: Path | None
+) -> list[str]:
+    """Return the native options for the planner library that the artifact records."""
+    documents = [
+        _read_json_input(Path(artifact[name]), f"artifact {name}")
+        for name in ("manifest", "provenance")
+        if artifact[name] is not None
+    ]
+    block = require_window_plan_block(*documents)
+    path = resolve_window_plan_path(window_plan, engine_root, block)
+    verify_window_plan(block, path)
+    return ["--window-plan", str(path), "--window-plan-sha256", block["sha256"]]
+
+
+def _require_matching_command(study: StudySpec, output_dir: str | Path | None) -> None:
+    if output_dir is None and study.walk_forward is not None:
+        raise _cli_error(
+            "hpo_cli_usage",
+            {},
+            "this study has a walk_forward section: use "
+            "`pineforge-hpo walk-forward STUDY --output-dir DIR`",
+        )
+    if output_dir is not None and study.walk_forward is None:
+        raise _cli_error(
+            "hpo_cli_usage",
+            {},
+            "walk-forward needs a walk_forward section in the study, "
+            "which says how to cut the price file",
+        )
+
+
 def prepare_run(
     study_path: str | Path,
     engine_root: str | Path | None = None,
@@ -1302,6 +1359,8 @@ def prepare_run(
     symbol_feeds: str | Path | None = None,
     syminfo: str | Path | None = None,
     session_calendar: str | Path | None = None,
+    output_dir: str | Path | None = None,
+    window_plan: str | Path | None = None,
     wrapper_launched: bool = False,
     producer_values_sink: Callable[[ProducerValues], None] | None = None,
     producer_identity_sink: Callable[[bytes], None] | None = None,
@@ -1317,6 +1376,10 @@ def prepare_run(
     ``--syminfo``. ``session_calendar`` names an engine session calendar file,
     checked and forwarded as the native ``--session-calendar``; a ``syminfo`` file
     that already holds ``symbol_calendar_`` keys cannot be combined with it.
+    A study with a ``walk_forward`` section needs ``output_dir``, the folder for the
+    results, and gives the argv of the native ``walk-forward``. Its planner library
+    is the one beside the engine library of ``engine_root``, or ``window_plan``; both
+    ways it must be the library that the artifact records.
     """
     if type(wrapper_launched) is not bool:
         raise CliError("wrapper_launched must be a bool")
@@ -1369,7 +1432,10 @@ def prepare_run(
     study = load_study_spec(
         study_path, require_files=True, continuation=warm_start is not None
     )
+    _require_matching_command(study, output_dir)
     symbol_options = _symbol_options(syminfo, session_calendar)
+    planner = None if window_plan is None else Path(window_plan).expanduser().resolve()
+    planner_engine: Path | None = None
     artifact: dict[str, Any]
     if study.strategy.source is not None:
         source_path = study.strategy.source
@@ -1381,15 +1447,20 @@ def prepare_run(
                 {},
                 f"cannot read Pine source {source_path}: {error}",
             ) from error
-        built = ArtifactBuilder(
-            engine_root=_resolve_engine_root(
-                None if engine_root is None else str(engine_root)
-            ),
+        planner_engine = _resolve_engine_root(
+            None if engine_root is None else str(engine_root)
+        )
+        builder = ArtifactBuilder(
+            engine_root=planner_engine,
             cache_dir=cache_dir,
             compiler=compiler,
             eigen_include=eigen_include,
             wrapper_launched=wrapper_launched,
-        ).build(source, filename=str(source_path))
+        )
+        built = builder.build(source, filename=str(source_path))
+        if output_dir is not None:
+            # An artifact from the cache may be older than the planner library.
+            builder.enrich_window_plan(built, explicit_path=planner)
         codegen_version, input_kinds_emitted = _artifact_input_metadata(
             built.manifest_path
         )
@@ -1409,6 +1480,10 @@ def prepare_run(
         assert study.strategy.artifact is not None
         if wrapper_launched:
             raise _wrapper_bypass_error("precompiled_artifact")
+        if output_dir is not None and planner is None:
+            planner_engine = _resolve_engine_root(
+                None if engine_root is None else str(engine_root)
+            )
         artifact, inputs = _precompiled_artifact(study.strategy.artifact)
         codegen_version, input_kinds_emitted = _artifact_input_metadata(
             Path(artifact["manifest"])
@@ -1445,6 +1520,12 @@ def prepare_run(
     if warm_start is not None:
         command.extend(("--warm-start", str(Path(warm_start).expanduser().resolve())))
     command.extend(symbol_options)
+    if output_dir is not None:
+        assert study.walk_forward is not None
+        command[1] = "walk-forward"
+        command.extend(("--output-dir", str(Path(output_dir).expanduser().resolve())))
+        command.extend(_walk_forward_options(study.walk_forward))
+        command.extend(_window_plan_options(artifact, planner, planner_engine))
     if producer_values_sink is not None or producer_identity_sink is not None:
         from .native_identity import (
             prepare_producer_values,
@@ -2082,6 +2163,55 @@ def _run_spool(directory: str | None, reserved_fds: tuple[int, ...]) -> BinaryIO
     return spool
 
 
+def _forwarded_options(
+    args: argparse.Namespace, trials_file: str | None = None
+) -> list[str]:
+    """Return the options that `run` and `walk-forward` hand to the native runner."""
+    options: list[str] = []
+    if args.progress_fd is not None:
+        options.extend(("--progress-fd", str(args.progress_fd)))
+    if trials_file:
+        options.extend(("--trials-file", str(Path(trials_file).expanduser().resolve())))
+    if args.trials_out is not None:
+        options.extend(("--trials-out", args.trials_out))
+    if args.row_space is not None:
+        options.extend(("--row-space", args.row_space))
+    recorded_space_bytes = args.max_recorded_space_bytes
+    if recorded_space_bytes is not None:
+        if recorded_space_bytes != "unlimited":
+            try:
+                recorded_space_bytes = str(_uint64_argument(recorded_space_bytes))
+            except (argparse.ArgumentTypeError, ValueError) as error:
+                raise _cli_error(
+                    "hpo_cli_usage",
+                    {},
+                    "--max-recorded-space-bytes requires 0 (automatic), "
+                    "a positive uint64, or unlimited",
+                ) from error
+        options.extend(("--max-recorded-space-bytes", recorded_space_bytes))
+    if args.best_k is not None:
+        options.extend(("--best-k", args.best_k))
+    if args.no_improvement_trials:
+        options.extend(("--no-improvement-trials", str(args.no_improvement_trials)))
+    return options
+
+
+def _is_jailed() -> bool:
+    return "PF_SCRATCH_ARENA_FD" in os.environ
+
+
+def _inherited_fds(progress_fd: int | None) -> tuple[int, ...]:
+    """Return the descriptors that the native runner keeps open."""
+    if _is_jailed() and progress_fd == 5:
+        raise _cli_error(
+            "hpo_cli_usage",
+            {},
+            "--progress-fd 5 conflicts with the engine's inherited scratch arena",
+        )
+    descriptors = () if progress_fd is None else (progress_fd,)
+    return (*descriptors, 5) if _is_jailed() else descriptors
+
+
 def _run(
     args: argparse.Namespace,
     *,
@@ -2091,25 +2221,9 @@ def _run(
     chunk_bytes = _run_byte_bound(args.result_chunk_bytes, "--result-chunk-bytes", 2)
     # Every diagnostic read needs a positive size; no retention slice uses this bound.
     diagnostic_bytes = _run_byte_bound(args.diagnostic_bytes, "--diagnostic-bytes", 1)
-    recorded_space_bytes = args.max_recorded_space_bytes
-    if recorded_space_bytes is not None and recorded_space_bytes != "unlimited":
-        try:
-            bound = _uint64_argument(recorded_space_bytes)
-        except (argparse.ArgumentTypeError, ValueError) as error:
-            raise _cli_error(
-                "hpo_cli_usage",
-                {},
-                "--max-recorded-space-bytes requires 0 (automatic), "
-                "a positive uint64, or unlimited",
-            ) from error
-        recorded_space_bytes = str(bound)
-    jailed = "PF_SCRATCH_ARENA_FD" in os.environ
-    if jailed and args.progress_fd == 5:
-        raise _cli_error(
-            "hpo_cli_usage",
-            {},
-            "--progress-fd 5 conflicts with the engine's inherited scratch arena",
-        )
+    forwarded = _forwarded_options(args, args.trials_file)
+    jailed = _is_jailed()
+    inherited_fds = _inherited_fds(args.progress_fd)
     study = load_study_spec(args.study, continuation=args.warm_start is not None)
     command, artifact = prepare_run(
         study.spec_path,
@@ -2123,22 +2237,7 @@ def _run(
         syminfo=args.syminfo,
         session_calendar=args.session_calendar,
     )
-    if args.progress_fd is not None:
-        command.extend(("--progress-fd", str(args.progress_fd)))
-    if args.trials_file:
-        command.extend(
-            ("--trials-file", str(Path(args.trials_file).expanduser().resolve()))
-        )
-    if args.trials_out is not None:
-        command.extend(("--trials-out", args.trials_out))
-    if args.row_space is not None:
-        command.extend(("--row-space", args.row_space))
-    if recorded_space_bytes is not None:
-        command.extend(("--max-recorded-space-bytes", recorded_space_bytes))
-    if args.best_k is not None:
-        command.extend(("--best-k", args.best_k))
-    if args.no_improvement_trials:
-        command.extend(("--no-improvement-trials", str(args.no_improvement_trials)))
+    command.extend(forwarded)
     # None selects directory-free spools for jailed stdout-only runs.
     # Unjailed runs still honor non-empty TMPDIR without an alternate retry.
     directory = None
@@ -2150,9 +2249,6 @@ def _run(
         directory = str(output_path.parent)
     elif not jailed:
         directory = os.environ.get("TMPDIR") or "/tmp"
-    inherited_fds = (args.progress_fd,) if args.progress_fd is not None else ()
-    if jailed:
-        inherited_fds = tuple(dict.fromkeys((*inherited_fds, 5)))
     try:
         stdout = _run_spool(directory, inherited_fds)
     except OSError as error:
@@ -2269,6 +2365,47 @@ def _run(
         stdout.close()
 
 
+def _walk_forward(
+    args: argparse.Namespace,
+    *,
+    publication_state: _PublicationState | None = None,
+) -> int:
+    forwarded = _forwarded_options(args)
+    inherited_fds = _inherited_fds(args.progress_fd)
+    command, _ = prepare_run(
+        args.study,
+        args.engine_root,
+        args.cache_dir,
+        native=args.native,
+        compiler=args.compiler,
+        eigen_include=args.eigen_include,
+        symbol_feeds=args.symbol_feeds,
+        syminfo=args.syminfo,
+        session_calendar=args.session_calendar,
+        output_dir=args.output_dir,
+        window_plan=args.window_plan,
+    )
+    command.extend(forwarded)
+    # The runner prints the result or the failure itself, just as they are printed here.
+    try:
+        with _native_process(command, pass_fds=inherited_fds) as process:
+            process.wait()
+    except OSError as error:
+        raise _cli_error(
+            "hpo_toolchain_unavailable",
+            {"reason": "native_runner"},
+            f"cannot start native runner: {error}",
+        ) from error
+    if process.returncode < 0:
+        raise _cli_error(
+            "hpo_unclassified_error",
+            {},
+            f"native runner was ended by signal {-process.returncode}; "
+            "the same command goes on with the first window that is not finished",
+        )
+    return process.returncode
+
+
 def _space_info(
     args: argparse.Namespace,
     *,
@@ -2353,6 +2490,64 @@ def _best_k_argument(value: str) -> str:
     return value
 
 
+def _add_study_options(parser: argparse.ArgumentParser) -> None:
+    """Add the study and the options that `run` and `walk-forward` share."""
+    parser.add_argument("study", help="StudySpec JSON path")
+    parser.add_argument("--native", help="pineforge-hpo-native executable")
+    parser.add_argument(
+        "--symbol-feeds",
+        help="index of other symbols' bars and the chart's own bars of higher "
+        "timeframes (overrides work.json symbol_feeds)",
+    )
+    parser.add_argument(
+        "--syminfo",
+        help="chart symbol metadata JSON passed to the native run",
+    )
+    parser.add_argument(
+        "--session-calendar",
+        help="engine session calendar JSON (pineforge-symbol-calendar/v1)",
+    )
+    parser.add_argument(
+        "--progress-fd", type=int, help="terminal new trials descriptor"
+    )
+    parser.add_argument(
+        "--trials-out",
+        type=_trials_out_argument,
+        default=None,
+        metavar="{all,best-k,none}",
+        help="final trial retention (native default: all)",
+    )
+    parser.add_argument(
+        "--row-space",
+        type=_row_space_argument,
+        default=None,
+        metavar="{full,hash,none}",
+        help="row space metadata (native default: full)",
+    )
+    parser.add_argument(
+        "--max-recorded-space-bytes",
+        default=None,
+        metavar="N|unlimited",
+        help="native emitted space JSON byte limit: 0/default selects automatic "
+        "min(UINT64_MAX, 2*B), where B is the complete pre-trial descriptor's UTF-8 bytes; "
+        "positive uint64 sets a hard bound; unlimited bypasses the cap",
+    )
+    parser.add_argument(
+        "--best-k",
+        type=_best_k_argument,
+        default=None,
+        metavar="N",
+        help="retained feasible winners, 1..1000000 (native default: 10)",
+    )
+    parser.add_argument(
+        "--no-improvement-trials",
+        type=_uint64_argument,
+        default=0,
+        help="stop after N ordered trials without a strict feasible improvement (0 disables)",
+    )
+    _add_build_options(parser)
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = _FailureArgumentParser(
         prog="pineforge-hpo",
@@ -2371,8 +2566,7 @@ def _parser() -> argparse.ArgumentParser:
     compile_parser.set_defaults(handler=_compile)
 
     run_parser = commands.add_parser("run", help="execute a StudySpec v1 JSON file")
-    run_parser.add_argument("study", help="StudySpec JSON path")
-    run_parser.add_argument("--native", help="pineforge-hpo-native executable")
+    _add_study_options(run_parser)
     run_parser.add_argument("--output", help="write the final JSON result atomically")
     run_parser.add_argument(
         "--result-chunk-bytes",
@@ -2387,63 +2581,31 @@ def _parser() -> argparse.ArgumentParser:
         help="stderr, failure field and scalar byte cap (minimum 1; default 65536)",
     )
     run_parser.add_argument(
-        "--symbol-feeds",
-        help="index of other symbols' bars and the chart's own bars of higher "
-        "timeframes (overrides work.json symbol_feeds)",
-    )
-    run_parser.add_argument(
-        "--syminfo",
-        help="chart symbol metadata JSON passed to the native run",
-    )
-    run_parser.add_argument(
-        "--session-calendar",
-        help="engine session calendar JSON (pineforge-symbol-calendar/v1)",
-    )
-    run_parser.add_argument(
         "--warm-start",
         help="binary v2 blocks, parent fd-3 JSONL or complete result JSON",
     )
-    run_parser.add_argument(
-        "--progress-fd", type=int, help="terminal new trials descriptor"
-    )
     run_parser.add_argument("--trials-file", help="write only new trials as JSONL")
-    run_parser.add_argument(
-        "--trials-out",
-        type=_trials_out_argument,
-        default=None,
-        metavar="{all,best-k,none}",
-        help="final trial retention (native default: all)",
-    )
-    run_parser.add_argument(
-        "--row-space",
-        type=_row_space_argument,
-        default=None,
-        metavar="{full,hash,none}",
-        help="row space metadata (native default: full)",
-    )
-    run_parser.add_argument(
-        "--max-recorded-space-bytes",
-        default=None,
-        metavar="N|unlimited",
-        help="native emitted space JSON byte limit: 0/default selects automatic "
-        "min(UINT64_MAX, 2*B), where B is the complete pre-trial descriptor's UTF-8 bytes; "
-        "positive uint64 sets a hard bound; unlimited bypasses the cap",
-    )
-    run_parser.add_argument(
-        "--best-k",
-        type=_best_k_argument,
-        default=None,
-        metavar="N",
-        help="retained feasible winners, 1..1000000 (native default: 10)",
-    )
-    run_parser.add_argument(
-        "--no-improvement-trials",
-        type=_uint64_argument,
-        default=0,
-        help="stop after N ordered trials without a strict feasible improvement (0 disables)",
-    )
-    _add_build_options(run_parser)
     run_parser.set_defaults(handler=_run)
+
+    walk_parser = commands.add_parser(
+        "walk-forward",
+        help="search and test one window of the price file after the other",
+    )
+    _add_study_options(walk_parser)
+    walk_parser.add_argument(
+        "--output-dir",
+        required=True,
+        help="folder for the results of every window; after a break the same command "
+        "goes on where it stopped",
+    )
+    walk_parser.add_argument(
+        "--window-plan",
+        metavar="FILE",
+        help="planner library that the artifact records (default: the one beside the "
+        "engine library)",
+    )
+    walk_parser.set_defaults(handler=_walk_forward)
+
     info_parser = commands.add_parser(
         "space-info", help="inspect coverage without execution"
     )
@@ -2524,7 +2686,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
         print(f"pineforge-hpo: {_format_artifact_error(error)}", file=sys.stderr)
         print(json.dumps(failure_document(error, 1), separators=(",", ":")))
-    except (CliError, StudySpecError) as error:
+    except (CliError, StudySpecError, WindowPlanError) as error:
         if _report_late_publication_error(error, publication_state):
             return 1
         print(f"pineforge-hpo: {error}", file=sys.stderr)

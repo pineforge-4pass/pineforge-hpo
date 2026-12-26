@@ -25,6 +25,29 @@
   above 32 MiB, waits in a file without a name until the search has ended. `pineforge-hpo run` puts
   that file into `TMPDIR`, or into `/tmp` when `TMPDIR` is not set; the native runner and the jailed
   profile put it beside `--output`. Where there is no room for it, up to 256 MiB stay in memory.
+- New command `pineforge-hpo walk-forward STUDY --output-dir DIR`: it cuts the price file into
+  windows, searches the best parameters over the training of each one, runs them once over the test
+  behind it, and hands the account on from test to test. The new section `walk_forward` of a study
+  file says how to cut: `mode` (`rolling`, `anchored` or `both`); `train`, `test`, `step` and `gap`
+  in months, weeks, days or bars; `start_ms`, `end_ms`, `warmup_bars` and `train_warmup_bars`. The
+  folder gets the figures over all tests under the engine's names, the account as one curve, all
+  trades, and the search and the test of every window. After a break the same command goes on with
+  the first window that isn't finished. The native runner has the same command with `--wf-*`
+  options. Every chart can be cut but one of bars of several days, such as `3D`. For C++ callers,
+  `compute_account_ratios()` gives the yearly figures of such an account, and
+  `SelectedEvaluationResult` gains `trade_names`.
+- C++: `plan_selected_window()` takes the plan of three kinds of charts for which it threw
+  `hpo_invariant`: the first bar shows another time than its period begins or its first row has,
+  such as a month that begins on a Sunday; weeks and months from days that bear only a date; and
+  days, weeks and months from a file with rows outside the market's hours.
+- C++: `PlanRequest::symbol_type` can end with `;extended` for a symbol whose `session_kind` is
+  `extended`, as in the engine's own reports. Every bar counts then, also outside the hours.
+- The `numeric_build_identity` of return statistics and return blocks is another one than in earlier
+  versions, because the source that it stands for has grown; the figures are the same. `pbo` refuses
+  parts of a study that name different ones (`pbo_identity_mismatch`), so let one version make them
+  all.
+- The `interpretation` text in the results of `dsr`, `holdout_compare` and `walkforward` has a new
+  note (f), which names this command.
 
 ## 2.0.2 (2026-12-25)
 

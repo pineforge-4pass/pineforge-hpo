@@ -7,6 +7,7 @@
 // time-zone database (TZif, RFC 9636), or a POSIX TZ string, which such a file also ends with.
 #include <pineforge/hpo/return_stats.hpp>
 
+#include "chart_clock.hpp"
 #include "civil_calendar.hpp"
 
 #include <algorithm>
@@ -23,18 +24,13 @@
 namespace pineforge::hpo {
 namespace {
 
+using detail::ClockChange;
 using detail::first_day_of_month;
 using detail::floor_div;
 using detail::month_of_day;
 
 // Every time in this file is in Unix seconds, except where a name ends in _ms.
 constexpr std::int64_t kDay = 86400;
-
-// From `begin` on the clock shows UTC plus `offset`.
-struct ClockChange {
-    std::int64_t begin = 0;
-    std::int64_t offset = 0;
-};
 
 // The local day and time of a clock change that comes every year.
 struct YearlyChange {
@@ -383,6 +379,17 @@ std::vector<ClockChange> clock_between(const Zone& zone, std::int64_t begin, std
 }
 
 }  // namespace
+
+std::vector<ClockChange> detail::chart_clock(std::string_view timezone,
+                                             std::int64_t begin,
+                                             std::int64_t end) {
+    begin = std::max(begin, floor_div(kReturnStatsUtcMinMs, 1000));
+    end = std::min(end, floor_div(kReturnStatsUtcMaxMs, 1000) + 1);
+    const std::optional<Zone> zone = find_zone(timezone);
+    if (!zone || begin >= end)
+        return {};
+    return clock_between(*zone, begin, end);
+}
 
 std::vector<ChartMonth> chart_months(std::string_view timezone,
                                      std::int64_t first_ms,

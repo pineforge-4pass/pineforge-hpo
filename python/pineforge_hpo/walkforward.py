@@ -3,7 +3,8 @@
 ``walkforward(windows, sources, *, metric, direction, space=None, max_work=None)``
 reads the caller's ordered plan and one finished study per supplied window. It runs
 no window, evaluates nothing, writes no file, keeps no state and changes no native
-result. v1 analyses finished studies; native in-loop walk-forward comes later.
+result. v1 analyses finished studies; pineforge-hpo walk-forward searches and tests
+window by window.
 
 Contract ``pineforge-hpo-walkforward/v1``, algorithm ``exact_per_window_v1``:
 
@@ -129,7 +130,8 @@ INTERPRETATION = (
     "(e) The number of windows is small. The stability table is a summary of the "
     "selected values in window order; it is not a trajectory, not a robustness "
     "measure, and no threshold and no verdict is produced.\n"
-    "(f) v1 analyses finished studies; native in-loop walk-forward comes later."
+    "(f) v1 analyses finished studies; pineforge-hpo walk-forward searches and tests "
+    "window by window."
 )
 
 
