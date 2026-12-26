@@ -956,6 +956,18 @@ class WalkForwardTests(unittest.TestCase):
                 again = run(folder, FOUR_WINDOWS, *options)
                 self.assertEqual((again.stdout, again.stderr), (completed.stdout, tally or ""))
 
+    def test_a_warning_against_all_figures_is_read_first(self):
+        # Every figure of a run with such hours can be wrong, and each test has the warning.
+        warned = '[{"args":{"hint":"Each half counts as a day."},"code":"session_cut_at_midnight"}]'
+        options = ("--fixed-input", "Warn", warned, "--fixed-input", "WarnRun", "test:")
+        completed = run(self.folder, FOUR_WINDOWS, *options)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        document = json.loads(completed.stdout)
+        self.assertEqual(list(document)[:2], ["schema", "read_first"])
+        self.assertEqual(document["read_first"], ["Each half counts as a day."])
+        # The same command finds every window finished.
+        self.assertEqual(run(self.folder, FOUR_WINDOWS, *options).stdout, completed.stdout)
+
     def test_window_without_points_says_why(self):
         # The last training has no feasible trial, and the run that only counts the bars of its test
         # fails. This one is called like a training, but no training ends with the same row.

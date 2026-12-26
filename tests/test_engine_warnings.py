@@ -29,6 +29,12 @@ DEFAULTS = {
     "code": "symbol_facts_by_default",
     "args": {"facts": {"mintick": 0.01, "session": "24x7"}, "hint": "Give them."},
 }
+# With such hours every figure of a run can be wrong.
+CUT = {
+    "code": "session_cut_at_midnight",
+    "args": {"hint": "Each half counts as a day.", "session": "1500-0000,0000-0500",
+             "write": "1500-0500"},
+}
 UNAVAILABLE = {"code": "run_warnings_unavailable", "args": {}}
 SAID = {
     "request_bars_not_loaded":
@@ -38,6 +44,8 @@ SAID = {
         "warning: symbol_facts_by_default: Give them. "
         "(facts: {\"mintick\":0.01,\"session\":\"24x7\"})",
 }
+CUT_SAID = ("warning: session_cut_at_midnight: Each half counts as a day. "
+            "(session: 1500-0000,0000-0500, write: 1500-0500)")
 
 
 def told(*warnings) -> tuple:
@@ -110,6 +118,30 @@ class EngineWarningsTests(unittest.TestCase):
                 self.assertEqual(said, [
                     SAID["request_bars_not_loaded"],
                     words + " ran with what the engine warns of: request_bars_not_loaded"])
+
+    def test_a_warning_against_all_figures_is_read_first(self) -> None:
+        # Another symbol can have such hours, too, and the chart's are told once more.
+        other = {**CUT, "args": {**CUT["args"], "hint": "So does each half there."}}
+        result, said = self.search(*told(MISSING, CUT, other, CUT))
+        self.assertEqual(list(result)[:2], ["schema_version", "read_first"])
+        self.assertEqual(result["read_first"],
+                         ["Each half counts as a day.", "So does each half there."])
+        # For the rest it is a warning like every other one.
+        self.assertEqual(result["engine_warnings"], [
+            entry(MISSING, 4, 0, True),
+            entry(CUT, 4, 0, True, [CUT["args"], other["args"], CUT["args"]])])
+        self.assertIn(CUT_SAID, said)
+        for name in ("trials", "best_trial_id", "best_value"):
+            self.assertEqual(result[name], self.plain[name], name)
+        without, _ = self.search(*told(MISSING))
+        self.assertNotIn("read_first", without)
+        # One trial of an earlier part had it, and the study's best trial stands beside that.
+        parts = (*told(CUT), "--fixed-input", "WarnLength", LENGTHS[0],
+                 "--study-dir", self.root / "study", "--max-trials", 2)
+        self.search(*parts)
+        result, said = self.search(*parts)
+        self.assertEqual(result["read_first"], ["Each half counts as a day."])
+        self.assertNotIn(CUT_SAID, said)
 
     def test_a_long_list_keeps_the_first_ones_of_each_code(self) -> None:
         many = [{"code": "a_bar", "args": {"text": f"\"]}},{{ {number}"}} for number in range(1500)]

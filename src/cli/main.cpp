@@ -2568,10 +2568,17 @@ pfh::detail::ResultDocument render_results(
             ? "search_space_exhausted"
             : (trials_requested && trials_completed >= trials_requested
                 ? "trial_budget_reached" : "sampler_stopped");
+    const auto engine_warnings = archive.engine_warnings.json([](std::uint64_t number) {
+        return pfh::detail::Json::number(std::to_string(number));
+    });
+    auto read_first = pfh::detail::array_json();
+    add_read_first(engine_warnings, read_first);
     std::ostringstream out;
     out << "{\n"
-        << "  \"schema_version\": 1,\n"
-        << "  \"space_hash_version\": " << pfh::detail::space_hash_version << ",\n"
+        << "  \"schema_version\": 1,\n";
+    if (!read_first.items.empty())
+        out << "  \"read_first\": " << pfh::detail::dump_json(read_first) << ",\n";
+    out << "  \"space_hash_version\": " << pfh::detail::space_hash_version << ",\n"
         << "  \"space_hash\": \"" << options.space_hash << "\",\n"
         << "  \"space\": " << *options.space_json << ",\n"
         << "  \"pineforge_hpo_version\": \"" << PINEFORGE_HPO_VERSION << "\",\n"
@@ -2703,12 +2710,8 @@ pfh::detail::ResultDocument render_results(
         }
         out << "],\n";
     }
-    if (!archive.engine_warnings.empty())
-        out << "  \"engine_warnings\": "
-            << pfh::detail::dump_json(archive.engine_warnings.json([](std::uint64_t number) {
-                   return pfh::detail::Json::number(std::to_string(number));
-               }))
-            << ",\n";
+    if (!engine_warnings.items.empty())
+        out << "  \"engine_warnings\": " << pfh::detail::dump_json(engine_warnings) << ",\n";
     out << "  \"unique_candidates_attempted\": ";
     if (unique_candidates)
         out << *unique_candidates;

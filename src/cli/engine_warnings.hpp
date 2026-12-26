@@ -4,6 +4,7 @@
 #include "continuation.hpp"
 #include "say.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <exception>
 #include <functional>
@@ -145,6 +146,26 @@ private:
     std::string last_told_;
     RunWarnings last_;
 };
+
+// With this warning every figure of a run can be wrong. So a result has its sentence at the very top
+// as well, as the engine's own report has it.
+inline constexpr char kReadFirst[] = "session_cut_at_midnight";
+
+// Adds to the list `sentences` what `warnings` have to say ahead of any figure: the engine's own
+// words, and each sentence once. `warnings` is the `engine_warnings` of a study or of a test.
+inline void add_read_first(const detail::Json& warnings, detail::Json& sentences) {
+    for (const auto& warning : warnings.items) {
+        if (detail::field(warning, "code").text() != kReadFirst)
+            continue;
+        for (const auto& args : detail::field(warning, "args").items) {
+            const auto* hint = args.find("hint");
+            auto sentence = detail::Json::string(hint ? hint->value : kReadFirst);
+            if (std::none_of(sentences.items.begin(), sentences.items.end(),
+                             [&](const auto& other) { return other.value == sentence.value; }))
+                sentences.items.push_back(std::move(sentence));
+        }
+    }
+}
 
 // A warning for the screen, in the backtest's form: its code, what to do about it, and the facts.
 inline std::string warning_words(const std::string& code, const detail::Json& args) {

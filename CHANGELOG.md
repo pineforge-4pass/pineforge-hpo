@@ -80,6 +80,12 @@
   for its tests. Before, a search named a best trial and kept the warnings to itself. For C++
   callers, `StrategyPlugin` gains `run_warnings()`, and the results of a trial and of a selected
   evaluation gain `warnings`.
+- With one of these warnings a best trial can be worth nothing: if the trading hours are cut in two
+  at midnight and the market's evening belongs to the next day, a run counts that evening for the
+  wrong day (`session_cut_at_midnight`). The result of a search and that of a walk-forward have the
+  engine's sentence on it in `read_first` at the very top, ahead of every figure.
+  `pineforge-hpo run` now brings the warnings to the screen ahead of the result in any case. Before,
+  the result of a search that took less than a second came first.
 - A price file with times in seconds, microseconds or nanoseconds is refused with the way out, and
   so is one with finer bars or with those of another symbol, and a start of trading
   (`trade_start_ms`) in such a unit. Before, the script got wrong dates, and the start had no
