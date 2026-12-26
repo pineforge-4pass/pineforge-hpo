@@ -947,7 +947,7 @@ class RunStreamingTests(unittest.TestCase):
         self.assertEqual(self._run(_native_command(*runner)), 0)
         self.assertEqual(json.loads(self.output.getvalue())["strategy_id"], "strategy")
 
-    def test_no_line_of_the_native_runner_is_lost_in_the_log_of_a_strategy(self) -> None:
+    def test_no_line_of_the_native_runner_is_lost_in_the_log_of_a_script(self) -> None:
         # The log is longer than what is kept of it, has begun a line when the runner writes its
         # own, and goes on without a pause until the user has read that.
         answer = self.root / "answer"
@@ -997,7 +997,9 @@ class RunStreamingTests(unittest.TestCase):
             with self.subTest(number=number, bound=bound, said=said):
                 self.assertEqual(len(kept), 1)
                 lines = kept.pop().split("\n")
-                own = [line for line in lines if line.startswith("pineforge-hpo-native: ")]
+                own = [
+                    line for line in lines if line.startswith("pineforge-hpo-native: ")
+                ]
                 self.assertEqual(own, [note.rstrip() for note in notes])
 
     def test_exit_three_without_a_study_result_stays_an_error(self) -> None:

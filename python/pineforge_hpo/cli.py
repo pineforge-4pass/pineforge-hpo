@@ -1965,9 +1965,11 @@ class _NativeWords:
 
     def __init__(self, bound: int) -> None:
         self._bound = bound
-        self._room = {True: bound, False: bound}  # for the runner's lines and for the rest
+        # For the runner's lines and for the rest.
+        self._room = {True: bound, False: bound}
         self._line = b""  # the last one, as long as it has no end
-        self._note_time: float | None = None  # of the first note that nobody has read yet
+        # Of the first note that nobody has read yet.
+        self._note_time: float | None = None
         self.everything: list[bytes] = []
         self.untold: list[bytes] = []  # without the notes that the user has read
 
