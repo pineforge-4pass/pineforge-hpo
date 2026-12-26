@@ -51,6 +51,24 @@ such member. A warning changes no value and no choice.
 its numbers as texts. In a walk-forward `study.json` has the warnings of a window's search, and
 `test.json` those of its test, each `code` with its `args`.
 
+## What has to be read first
+
+With one warning a best trial can be worth nothing: `session_cut_at_midnight`. If the trading hours
+are cut in two at midnight and the market's evening belongs to the next day, a run counts that
+evening for the wrong day. Then no value of a day, a week or a month in it can be trusted. So the
+result of a search and that of a walk-forward have the engine's sentence on it at the very top as
+well, ahead of every figure:
+
+```json
+"read_first": ["..."]
+```
+
+Each sentence is the `hint` of its entry in `engine_warnings`, word for word, and stands there once.
+Without such a warning there is no such member. `pineforge-hpo run` brings every warning to the
+screen ahead of the result.
+
+## The codes
+
 The engine's
 [public contract](https://github.com/pineforge-4pass/pineforge-engine/blob/main/docs/pages/public-contract.md)
 explains the codes. The optimizer has no list of them: what a later engine warns of comes through as

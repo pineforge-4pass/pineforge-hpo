@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import io
+import itertools
 import json
 import os
 from pathlib import Path
@@ -163,6 +164,19 @@ class _AnsweringReader(io.StringIO):
     def write(self, value: str) -> int:
         if "memory is short" in value:
             self.answer.touch()
+        return super().write(value)
+
+
+class _Ordered(io.StringIO):
+    """One of two streams that keep one list of who was written to."""
+
+    def __init__(self, name: str, order: list[str]) -> None:
+        super().__init__()
+        self.name = name
+        self.order = order
+
+    def write(self, value: str) -> int:
+        self.order.append(self.name)
         return super().write(value)
 
 
@@ -916,6 +930,43 @@ class RunStreamingTests(unittest.TestCase):
         published = json.loads(self.output.getvalue())
         self.assertEqual({name: published[name] for name in document}, document)
         self.assertEqual(self.errors.getvalue(), line)
+        self._assert_clean()
+
+    def test_a_warning_stands_ahead_of_the_result(self) -> None:
+        # One of them can say that its figures are wrong. A short search ends before it
+        # is passed on as a note.
+        warning = "pineforge-hpo-native: warning: a_code: Read this.\n"
+        tally = "pineforge-hpo-native: the best trial ran with a_code\n"
+        said = "a line of the strategy library\n" + warning + tally
+        payload = b'{"best_value":1,"stop_reason":"trial_budget_reached"}'
+        order: list[str] = []
+        self.output, self.errors = _Ordered("result", order), _Ordered("screen", order)
+        self.assertEqual(self._run_payload(payload, stderr=said), 0)
+        self.assertEqual(self.errors.getvalue(), warning + tally)
+        self.assertEqual(
+            [name for name, _ in itertools.groupby(order)],
+            ["screen", "result", "screen"],
+        )
+        self._assert_clean()
+
+        # Where nobody reads standard error any more, the result comes all the same.
+        class Gone(io.StringIO):
+            def write(self, value: str) -> int:
+                raise BrokenPipeError
+
+        self.output, self.errors = io.StringIO(), Gone()
+        self.assertEqual(self._run_payload(payload, stderr=said), 0)
+        self.assertEqual(json.loads(self.output.getvalue())["best_value"], 1)
+
+    def test_what_has_to_be_read_first_stands_on_top(self) -> None:
+        destination = self.root / "result.json"
+        payload = b'{"best_value":1,"read_first":["a word"],"schema_version":1}'
+        self.assertEqual(self._run_payload(payload, "--output", str(destination)), 0)
+        text = self.output.getvalue()
+        self.assertEqual(destination.read_text(encoding="utf-8"), text)
+        names = list(json.loads(text))
+        self.assertEqual(names[0], "read_first")
+        self.assertEqual(names[1:], sorted(names[1:]))
         self._assert_clean()
 
     def test_a_note_of_the_native_runner_arrives_while_the_search_goes_on(self) -> None:

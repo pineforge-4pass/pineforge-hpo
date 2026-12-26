@@ -282,6 +282,7 @@ loss, is `null`.
 
 | Member | What it says |
 | --- | --- |
+| `read_first` | [What has to be read ahead of any figure](engine-warnings.md), a list of the engine's own sentences on the tests. It stands right behind `schema`; absent when there is none. |
 | `request` | How the file was to be cut: `mode`, `train`, `test`, `step`, `gap`, `start_ms`, `end_ms`, `warmup_bars` (`null` without a number), `train_warmup_bars`. |
 | `identity` | What else the results depend on: versions, strategy, price file, inputs, search space, sampler, seed and budgets. |
 | `data` | The price file, the part of it that is used, the time up to which it counts as complete (`complete_until_ms`), and what no window takes (`unused_before`, `unused_after`). |

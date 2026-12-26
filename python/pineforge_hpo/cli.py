@@ -1622,7 +1622,8 @@ class _ResultJson:
     What fits into the buffer, such as a trial, is decoded and printed at once. Only what
     is larger is taken apart: of an object the member names and file spans are indexed for
     sorting, and no index is built for array entries.
-    Rendering uses the previous json.dumps(indent=2, sort_keys=True) spelling.
+    Rendering uses the previous json.dumps(indent=2, sort_keys=True) spelling, but for
+    ``read_first``, which stands ahead of the result's other members.
     """
 
     def __init__(
@@ -1881,7 +1882,11 @@ class _ResultJson:
         if kind == b"{":
             members = self.members()
             end = self.tell()
-            names = sorted(members.keys() | (overrides or {}).keys())
+            # What has to be read ahead of any figure stands at the very top.
+            names = sorted(
+                members.keys() | (overrides or {}).keys(),
+                key=lambda name: (level > 0 or name != "read_first", name),
+            )
             output.write(b"{")
             for index, name in enumerate(names):
                 output.write(b",\n" if index else b"\n")
@@ -2106,6 +2111,13 @@ def _run_native(
     follows = process.returncode in {0, 2, _ENDED_BY_TRIAL_EXIT}
     said = _decoded(words.untold if follows else words.everything)
     return subprocess.CompletedProcess(command, process.returncode, stderr=said)
+
+
+def _say(lines: Sequence[str]) -> None:
+    """Bring lines of the runner's to the screen, if anybody still reads there."""
+    with contextlib.suppress(OSError, ValueError):
+        for line in lines:
+            print(line, file=sys.stderr, flush=True)
 
 
 def _stdout_diagnostic(source: BinaryIO, *, diagnostic_bytes: int) -> str:
@@ -2530,15 +2542,20 @@ def _run(
                 raise _cli_error("hpo_output_io_failed", {}, str(error)) from error
             if args.output:
                 _write_run_output(Path(args.output), rendered, chunk_bytes=chunk_bytes)
+            # The strategy library writes there too; these lines are the runner's own.
+            own = "pineforge-hpo-native: "
+            said = [
+                line for line in completed.stderr.splitlines() if line.startswith(own)
+            ]
+            # One of the warnings can say that the figures of the result are wrong.
+            warnings = [line for line in said if line.startswith(own + "warning: ")]
+            _say(warnings)
             _copy_run_stdout(
                 rendered,
                 chunk_bytes=chunk_bytes,
                 publication_state=publication_state,
             )
-            for line in completed.stderr.splitlines():
-                # The strategy library writes there too; these lines are the runner's own.
-                if line.startswith("pineforge-hpo-native: "):
-                    print(line, file=sys.stderr, flush=True)
+            _say([line for line in said if line not in warnings])
             return completed.returncode
         finally:
             rendered.close()
