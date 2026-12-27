@@ -329,6 +329,7 @@ candidate ordering or scoring for runs that omit them:
 | `--fail-fast` | End the study at its first failed trial, with exit 3. A study file sets it as `execution.fail_fast`. |
 | `--record-metric PATH` | Repeatable additional report-metric path. Validate before execution and preserve the path spelling in each trial's `metrics`; unavailable values are JSON `null`. |
 | `--trial-timeout-seconds T` | Positive, finite per-trial wall cap. The first timeout records one `trial_timeout`, publishes the completed/timeout trials, and exits immediately without joining workers. |
+| `--overwrite` | Replace a file that lies under the name of `--output`, `--trials-file` or `--scheduler-stats` and isn't a result of this program. Without the flag such a name is refused before the run begins (exit 1). An older output of the same kind, an empty file and a stream such as `/dev/null` don't need it. A file that the same command reads is never replaced, with the flag or without it. The Python `run` has it, too, and so do `warm-encode` and `study export`. |
 
 For example, append these controls to a native `run` command:
 

@@ -3,8 +3,13 @@
 ## Unreleased
 
 - A run refuses to write its results or trials over a price file, strategy or other input,
-  even through a link. Give each output its own name. You can still replace an older result
-  with the result of continuing it.
+  even through a link. Give each output its own name. You can still replace an older JSON or
+  JSONL result with the result of continuing it, as long as the new one keeps all of its trials.
+- A run also refuses to replace any other file that isn't an output of this program, such as
+  your notes or a report of the engine, under the name of `--output`, `--trials-file` or
+  `--scheduler-stats`. Before, that file was gone without a word. Add `--overwrite` if you mean
+  it. The same command typed twice still replaces its own older output without the flag.
+  `warm-encode` and `study export` follow the same rule.
 - A full result continued from JSON or JSONL now reports the best feasible trial across the
   earlier and new trials. Before, even a worse new trial could replace the winner. If an earlier
   trial wins, the runner prints its settings and the best new score. A study folder also returns
