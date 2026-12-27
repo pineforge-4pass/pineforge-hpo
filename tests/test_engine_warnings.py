@@ -210,6 +210,32 @@ class EngineWarningsTests(unittest.TestCase):
             opening = close
         self.bars.write_text("\n".join(rows) + "\n", encoding="utf-8")
 
+    def test_winner_counts_include_a_position_even_at_its_entry_price(self):
+        closed = "metrics.all.num_trades"
+        floating = "metrics.equity.open_pl"
+        for cycles, last in ((2, 80), (4, 64)):
+            for leave_open in (False, True):
+                with self.subTest(cycles=cycles, last=last, leave_open=leave_open):
+                    prices = (48,) + (64, 128, 96, 48) * cycles
+                    self.write_prices(prices + ((64, last) if leave_open else ()))
+                    result, said = self.search("--strategy-override", "initial_capital", 1024,
+                                               "--record-metric", closed, "--record-metric", floating,
+                                               lengths=(2, 3))
+                    best = max(result["trials"], key=lambda row: row["objective"])
+                    self.assertEqual(result["best_trial_id"], best["trial_id"])
+                    self.assertEqual(best["parameters"]["Length"], 2)
+                    self.assertEqual(best["metrics"][closed], cycles)
+                    self.assertEqual(best["total_trades"], cycles + int(leave_open))
+                    balance = 1024 * 1.5 ** cycles
+                    self.assertEqual(best["metrics"][floating],
+                                     balance * (last - 64) / 64 if leave_open else 0)
+                    if leave_open:
+                        self.assertEqual(said, [f"the best trial {best['trial_id']}: "
+                                               f"{cycles + 1} trades, {cycles} closed, "
+                                               "1 still open at the end"])
+                    else:
+                        self.assertEqual(said, [])
+
     def test_input_notice_requires_three_matching_pairs_and_no_counterexample(self):
         start = [100, 100, 100, 112, 144, 120, 100]
         for shares, extra in ((2, False), (3, False), (3, True)):

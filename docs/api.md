@@ -572,6 +572,11 @@ options and are not passed to the native command.
   the watchdog publishes the completed trials and, without `--study-dir`, unfinished timeout
   records, then exits 3.
 
+`total_trades` includes trades still open at the end, even if the last price
+equals the entry price. `metrics.all.num_trades` counts only closed trades.
+When the best trial has trades still open, the search reports the total and
+the closed and open counts together on screen.
+
 The fd progress stream is the complete billing record, not the retained final
 list. Each line still has `trial_id`, `status`, `feasible`, `objective`,
 `parameters`, `total_trades`, `net_profit`, `backtest`, `metrics`, and `error`,

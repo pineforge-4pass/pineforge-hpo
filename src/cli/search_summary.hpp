@@ -47,10 +47,21 @@ public:
             return;
         }
         const auto closed = total == 0 && best_closed == study::kMissingCount ? 0 : best_closed;
-        if (winner && closed == 0)
-            say("the best trial " + std::to_string(*winner) +
-                " closed no trades; to require a closed trade, add "
-                "\"metrics.all.num_trades >= 1\" to the constraints");
+        const bool still_open = closed >= 0 && total > closed;
+        if (winner && (closed == 0 || still_open)) {
+            std::string line = "the best trial " + std::to_string(*winner);
+            if (still_open) {
+                line += ": " + std::to_string(total) + (total == 1 ? " trade, " : " trades, ") +
+                    std::to_string(closed) + (closed ? " closed, " : " closed trades, ") +
+                    std::to_string(total - closed) + " still open at the end";
+            } else {
+                line += " closed no trades";
+            }
+            if (closed == 0)
+                line += "; to require a closed trade, add \"metrics.all.num_trades >= 1\" "
+                        "to the constraints";
+            say(line);
+        }
         if (same_score_ && distinct_ && traded_)
             say("all settings that were scored gave the same score. Check fixed_inputs: "
                 "the script may have switched off an input you searched.");
