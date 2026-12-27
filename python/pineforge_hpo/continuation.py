@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ._editor import editor_text
 from .error import HpoError
 
 from dataclasses import dataclass, field, replace
@@ -393,7 +394,8 @@ def load_warm_start(
         content = source.read_bytes()
         if len(content) > 256 * 1024 * 1024:
             raise ValueError("warm-start document exceeds 256 MiB")
-        text = content.decode("utf-8")
+        # Decode once for the whole file, keeping the original bytes for source_sha256.
+        text = editor_text(content)
         try:
             document = _loads(text)
         except json.JSONDecodeError:

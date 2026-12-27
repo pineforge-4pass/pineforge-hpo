@@ -69,6 +69,20 @@ def interrupted(native: Path, plugin: Path, csv: Path, directory: Path,
         require(all(trial["status"] != "pending" for trial in result["trials"]),
                 "unstarted candidates were reported")
         check_progress(result, lines)
+        notices = [line for line in stderr.splitlines() if "Search stopped:" in line]
+        require(len(notices) == 1, f"expected one closing notice: {stderr}")
+        notice = notices[0]
+        cause = "time limit" if signum is None else signal.Signals(signum).name
+        require(cause in notice, f"wrong stop cause: {notice}")
+        require(f"Completed {len(lines)} of 120 trials." in notice, notice)
+        winner = max((row for row in result["trials"] if row["feasible"]),
+                     key=lambda row: (row["objective"], -row["trial_id"]))
+        require(f"Best so far: trial {winner['trial_id']}, score " in notice, notice)
+        if sampler == "dlib_global":
+            require("--warm-start" not in notice, notice)
+        else:
+            require(f"--warm-start '{final}' --max-trials {120 - len(lines)} " in notice,
+                    notice)
     finally:
         if child.poll() is None:
             child.kill()

@@ -42,6 +42,7 @@ namespace fs = std::filesystem;
 namespace {
 
 fs::path scratch;
+const std::string utf8_mark = "\xef\xbb\xbf";
 // Tokens and paths that must never appear in a diagnostic.
 std::vector<std::string> forbidden;
 
@@ -200,8 +201,8 @@ pfh::SearchSpace tiny_space() {
 
 pfh::SearchSpace name_space() {
     std::vector<pfh::Dimension> dimensions;
-    dimensions.emplace_back(pfh::CategoricalDimension(
-        "Name", {std::string("caf\xc3\xa9"), std::string("\xf0\x9f\x98\x80")}));
+    dimensions.emplace_back(pfh::CategoricalDimension("Name", {
+        std::string("caf\xc3\xa9"), std::string("\xf0\x9f\x98\x80"), "a" + utf8_mark + "b"}));
     return pfh::SearchSpace(std::move(dimensions));
 }
 
@@ -445,6 +446,12 @@ void canonical_spellings() {
         parse_candidate_list("{\"Name\":\"\\ud83d\\ude00\"}\n", names);
     require(astral_raw.list_sha256() == astral_escaped.list_sha256(),
             "a surrogate-pair escape must equal the raw four-byte sequence");
+    const auto marked = parse_candidate_list(
+        utf8_mark + " {\"Name\":\"a" + utf8_mark + "b\"}\r\n", names);
+    const auto plain = parse_candidate_list("{\"Name\":\"a\\ufeffb\"}\r\n", names);
+    require(marked.list_sha256() == plain.list_sha256() &&
+                std::get<std::string>(marked.at(0).values.at("Name")) == "a" + utf8_mark + "b",
+            "a mark inside a string must remain part of the value");
 }
 
 void invalid_vectors() {
@@ -528,7 +535,11 @@ void json_and_utf8() {
     refuse("nesting deeper than 32",
            "{\"Length\":" + std::string(40, '[') + std::string(40, ']') +
                ",\"Level\":0.5,\"Fast\":true,\"Mode\":\"slow\"}\n", "not valid JSON");
-    refuse("byte order mark", "\xef\xbb\xbf" + good + "\n", "line 1");
+    refuse("repeated mark", utf8_mark + utf8_mark + good, "line 1");
+    refuse("mark after whitespace", " " + utf8_mark + good, "line 1");
+    refuse("mark on second line", good + "\n" + utf8_mark + good, "line 2");
+    refuse("partial mark", "\xef\xbb" + good, "not valid UTF-8");
+    refuse("wrong third byte", "\xef\xbb\xbe" + good, "not valid JSON");
     refuse("NUL after the value", good + std::string(1, '\0') + "\n", "not valid JSON");
     refuse("raw control character in a string", golden_line("Mode", "\"sl\x01ow\""),
            "not valid JSON");
@@ -580,6 +591,10 @@ void lengths() {
                            [&] { (void)parse_candidate_list(text, tiny); }, mention);
         };
         refuse("65,537-byte line", over, "line 1 exceeds 65536 bytes");
+        const auto marked = utf8_mark + exact.substr(0, 65536 - utf8_mark.size());
+        require(parse_candidate_list(marked, tiny).size() == 1,
+                "a marked line of exactly 65,536 bytes must be admitted");
+        refuse("mark counts toward line limit", marked + " ", "line 1 exceeds 65536 bytes");
         refuse("over-long second line", head + "\n" + over, "line 2 exceeds 65536 bytes");
         refuse("over-long line without an LF", exact + std::string(65537, ' '),
                "line 2 exceeds 65536 bytes");

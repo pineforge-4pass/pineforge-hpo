@@ -707,6 +707,13 @@ inline std::int64_t report_count(const detail::Json& value, std::int64_t limit) 
     return count;
 }
 
+inline int trade_count(const detail::Json* report, const char* name) {
+    const auto* value = report && report->kind == detail::Json::Kind::Object
+        ? report->find(name) : nullptr;
+    return value ? static_cast<int>(report_count(*value, std::numeric_limits<int>::max()))
+                 : kMissingCount;
+}
+
 // A trial of an older study from its line. What the line doesn't say stays as `trial` has it, and
 // what the study has no column for is left out. The older study can have listed the same
 // constraints in another order: that of the line's own space, otherwise that of `listed`.
@@ -756,6 +763,7 @@ Trial older_trial(const TrialLayout& layout, const std::vector<std::string>& con
     trial.feasible = flag(&line, "feasible");
     trial.objective = real(&line, "objective");
     trial.total_trades = count32(&line, "total_trades");
+    trial.closed_trades = trade_count(line.find("metrics"), "metrics.all.num_trades");
     trial.net_profit = real(&line, "net_profit").value_or(kNone);
     const auto* backtest = line.find("backtest");
     if (backtest && backtest->kind != Kind::Object) {

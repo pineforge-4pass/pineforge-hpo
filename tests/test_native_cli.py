@@ -135,6 +135,14 @@ def test_run_overwrite(native: Path, plugin: Path, prices: Path, script: Path, s
                 == len(report), "stats did not describe the new result")
 
     written(destinations)
+    failed = run({"--output": prices})
+    require(failed.returncode == 1 and json.loads(failed.stdout)["ok"] is False, failed.stderr)
+    result.write_bytes(failed.stdout.encode())
+    written(destinations)
+    for prefix in (b"\xef\xbb\xbf", b" \t\r\n", b" " * 65537):
+        for path in destinations.values():
+            path.write_bytes(prefix + (path.read_bytes() if prefix.startswith(b"\xef") else b""))
+        written(destinations)
     parent = root / "parent.json"
     parent.write_bytes(result.read_bytes())
     prior = json.loads(parent.read_bytes())["trials"]
@@ -179,6 +187,11 @@ def test_run_overwrite(native: Path, plugin: Path, prices: Path, script: Path, s
     written(destinations, "--overwrite", count=2)
     for option, name, contents in (
         ("--output", "other.csv", prices.read_bytes()),
+        ("--output", "other-marked.csv", b"\xef\xbb\xbf" + prices.read_bytes()),
+        ("--output", "long-notes", b" " * 65537 + b"keep these notes"),
+        ("--output", "failure-with-notes", failed.stdout.encode() + b"keep these notes"),
+        ("--output", "other-failure", b'{"schema_version":1,"ok":false,"failure":{}}'),
+        ("--output", "two-marks", b"\xef\xbb\xbf" * 2 + parent.read_bytes()),
         ("--output", "backtest.json", b'{"engine":"pineforge","input":{"bars":2},"trades":[]}'),
         ("--output", "different.json", b'{"schema_version":1,"notes":"do not replace"}'),
         ("--output", "other-space.json",

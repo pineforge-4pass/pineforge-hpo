@@ -5,6 +5,7 @@
 #include "json_object.hpp"
 #include "moment.hpp"
 #include "say.hpp"
+#include "stop_notice.hpp"
 #include "trial_spool.hpp"
 #include "walk_account.hpp"
 #include "walk_calendar.hpp"
@@ -317,7 +318,6 @@ struct ModeRun {
     // test did.
     std::int64_t trials_out_of_room = 0;
     std::size_t windows_out_of_room = 0;
-    std::map<std::string, std::size_t> tests_by_warning;  // how many had this one of the engine
     WalkAccount account;
     WalkStability stability;
     WalkProfit profit;
@@ -348,6 +348,7 @@ private:
     std::string document();
     std::string write_document();
     bool document_is_due() const;
+    void tell_stop() const;
     void publish();
     [[noreturn]] void leave_out_of_time(const std::string& reason);
     [[noreturn]] void leave_broken(const std::exception& error);
@@ -371,6 +372,7 @@ private:
     std::string data_;
     // What the engine has to say of the tests ahead of any figure.
     Json read_first_ = detail::array_json();
+    EngineWarnings test_warnings_;
     // When the document was last written, and how long that took.
     StudyClock::time_point written_;
     double writing_seconds_ = 0.0;
@@ -516,14 +518,38 @@ void WalkForward::take_window(ModeRun& mode, const std::string& text) {
     mode.trials_out_of_room += lacked_room;
     mode.windows_out_of_room += lacked_room != 0 || status == "out_of_room" ? 1 : 0;
     if (const Json* warnings = window.find("engine_warnings")) {
-        for (const Json& warning : warnings->items)
-            ++mode.tests_by_warning[detail::field(warning, "code").text()];
+        test_warnings_.add_test(*warnings);
         add_read_first(*warnings, read_first_);
     }
     mode.feasible = mode.feasible || best.kind != Json::Kind::Null;
     mode.stability.add(mode.finished, best);
     mode.profit.add(detail::field(window, "profit"));
     mode.account.end_window(window);
+}
+
+void WalkForward::tell_stop() const {
+    // Each mode has its own test.json, including windows kept from an earlier run.
+    std::size_t finished = 0;
+    for (const auto& mode : modes_)
+        finished += mode.finished;
+    const auto total = plan_.windows.size() * modes_.size();
+    if (finished == total)
+        return;
+
+    std::string line = "Walk-forward stopped";
+    if (open_mode_)
+        line = "Walk-forward: window " + std::to_string(open_index_ + 1) + " of " +
+               std::to_string(plan_.windows.size()) + " (" + open_mode_->name + ") broke off";
+    // For an exception the caller prints the error itself once.
+    if (stop_reason_ == "trial_failed" && failure_ != "null")
+        line += ": the test failed (--fail-fast)";
+    else if (!stop_reason_.empty())
+        line += ": " + stop_cause(stop_reason_, failed_trial_id_);
+    line += ". " + std::to_string(finished) + " of " + std::to_string(total) +
+            " window tests finished";
+    if (modes_.size() > 1)
+        line += " across both modes";
+    say(line + ". Run again with the same --output-dir to resume.");
 }
 
 int WalkForward::run() {
@@ -540,11 +566,9 @@ int WalkForward::run() {
         print_document(std::move(document));
     } catch (const std::exception& error) {
         // Where nobody takes the printed document, the one in the folder is still right.
+        tell_stop();
         if (ended)
             throw;
-        if (open_mode_)
-            say("window " + std::to_string(open_index_ + 1) + " of " +
-                std::to_string(plan_.windows.size()) + " (" + open_mode_->name + ") broke off");
         status_ = "incomplete";
         failure_ = error_json(error);
         try {
@@ -556,21 +580,19 @@ int WalkForward::run() {
     }
     std::size_t out_of_room = 0;
     std::size_t tests = 0;
-    std::map<std::string, std::size_t> tests_by_warning;
     for (const ModeRun& mode : modes_) {
         out_of_room += mode.windows_out_of_room;
         if (const auto traded = mode.by_status.find("traded"); traded != mode.by_status.end())
             tests += traded->second;
-        for (const auto& [code, count] : mode.tests_by_warning)
-            tests_by_warning[code] += count;
     }
-    for (const auto& [code, count] : tests_by_warning)
-        say(std::to_string(count) + " of " + std::to_string(tests) +
-            (tests == 1 ? " test" : " tests") + " ran with what the engine warns of: " + code);
+    for (const auto& words : test_warnings_.sentences(tests, EngineWarnings::Count::tests))
+        say(words);
     if (out_of_room != 0)
         say("memory or disk space ran out in " + std::to_string(out_of_room) +
             (out_of_room == 1 ? " window" : " windows") +
             "; trials that ended so are not ranked, and a test that ended so is not traded");
+    if (status_ == "incomplete")
+        tell_stop();
     if (out_of_room != 0 || (!stop_reason_.empty() && stop_reason_ != "cancelled"))
         return 3;
     const bool feasible = std::any_of(modes_.begin(), modes_.end(),
@@ -755,12 +777,14 @@ void WalkForward::leave_out_of_time(const std::string& reason) {
     } catch (const std::exception& error) {
         leave_broken(error);
     }
+    tell_stop();
     planner_folder_->remove();
     ::_exit(3);
 }
 
 void WalkForward::leave_broken(const std::exception& error) {
     say(error.what());
+    tell_stop();
     if (!result_publication_started.load())
         std::cout << detail::failure_document(error, 3);
     std::cout.flush();

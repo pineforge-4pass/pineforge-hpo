@@ -18,6 +18,7 @@
 //   PlaceMark    a file that gets a line with the name of every run that has a process of its own
 //   Warn         the engine's list of warnings after a run whose name begins with WarnRun, for
 //                every Length or for WarnLength only
+//   WarnOtherwise the warning list for runs outside that selection
 // A run over a selected window is called test:MS after the window's start, every other run train:MS
 // after the opening time of the last row that it was given.
 #include <pineforge/execution_observer.h>
@@ -380,6 +381,8 @@ PF_API void run_backtest_full(pf_strategy_t handle, pf_bar_t* rows, int count,
         if (run.rfind(strategy.text("WarnRun"), 0) == 0 &&
             strategy.text("WarnLength", length.c_str()) == length)
             strategy.warnings = strategy.text("Warn", "[]");
+        else
+            strategy.warnings = strategy.text("WarnOtherwise", "[]");
     } catch (const std::exception& error) {
         strategy.error = error.what();
     }

@@ -27,8 +27,13 @@ SHORT = re.compile(
     r"results stay the same, but the study takes longer; with more memory(?: or fewer workers)? "
     r"it is faster\n"
 )
-# No strategy here trades. A whole study says so behind everything else that it has to say.
+# No strategy here trades, and a study that isn't cut short says so at its end.
 NO_TRADE = "pineforge-hpo-native: no scored trial made a trade\n"
+# What a study that is cut short says: how far it came, and how many trials are left.
+STOPPED = re.compile(
+    r"pineforge-hpo-native: Search stopped: [^\n]+\. Completed (\d+) of 8 trials\. Best so far: "
+    r"trial \d+, score \d+\. Continue with --study-dir [^\n]+ --max-trials (\d+)\.\n"
+)
 SMALLEST_LIMIT = 437_664
 # The strategy of tests/test_engine_adapter.cpp refuses a run without these settings.
 OLDER_STRATEGY_OPTIONS = (
@@ -65,7 +70,7 @@ class Studies:
         **environment,
     ):
         """Eight trials, Length 1 to 8 in this order; returns the result and standard error, without
-        the closing line that no trial made a trade."""
+        the line that no trial made a trade."""
 
         def bound():
             resource.setrlimit(resource.RLIMIT_DATA, (private_memory, private_memory))
@@ -96,7 +101,7 @@ class Studies:
             f"{completed.stderr}{completed.stdout[:2000]}",
         )
         errors = completed.stderr
-        return json.loads(completed.stdout), errors and errors.removesuffix(NO_TRADE)
+        return json.loads(completed.stdout), errors and errors.replace(NO_TRADE, "", 1)
 
 
 def beside(studies):
@@ -365,9 +370,12 @@ def folder_stopped(studies):
                 exit_code=code if part == 1 else 0,
                 **({"PFH_TEST_STOP": stop} if part == 1 else {}),
             )
+            stopped = STOPPED.search(errors)
+            counts = stopped and tuple(map(int, stopped.groups()))
             require(
                 "trials_out_of_room" not in result
-                and SHORT.sub("", errors, count=1) == "",
+                and SHORT.sub("", STOPPED.sub("", errors, count=1), count=1) == ""
+                and counts == ((len(finished), 8 - len(finished)) if part == 1 else None),
                 f"{name}, part {part}: a trial that has had one run of two is counted: {errors}",
             )
             lines = part_rows.read_text().splitlines()

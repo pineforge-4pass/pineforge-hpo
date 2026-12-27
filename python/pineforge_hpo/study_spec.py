@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ._editor import editor_text
 from .error import HpoError
 
 from dataclasses import dataclass
@@ -1382,7 +1383,7 @@ def load_study_spec(
 
     spec_path = Path(path).expanduser().resolve()
     try:
-        source = spec_path.read_text(encoding="utf-8")
+        source = editor_text(spec_path.read_bytes())
     except OSError as error:
         raise StudySpecError(
             [ValidationIssue("$", f"cannot read {spec_path}: {error}")]

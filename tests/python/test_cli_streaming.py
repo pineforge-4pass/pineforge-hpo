@@ -1013,6 +1013,56 @@ class RunStreamingTests(unittest.TestCase):
         self.assertEqual(self.errors.getvalue(), line)
         self._assert_clean()
 
+    def test_resume_advice_names_the_result_written_by_python(self) -> None:
+        report = self.root / "my search.json"
+        payload = {
+            "ok": True,
+            "stop_reason": "deadline",
+            "trials_completed": 1,
+            "trials": [{"trial_id": 0, "objective": 2.5}],
+        }
+        line = (
+            "pineforge-hpo-native: Search stopped: the search reached its time limit. "
+            "Completed 1 of 3 trials. Best so far: trial 0, score 2.5. "
+            "If you saved the result, run again with --warm-start FILE "
+            "--max-trials 2 to skip settings already tried.\n"
+        )
+        self.assertEqual(
+            self._run_payload(
+                json.dumps(payload).encode(), "--output", str(report), stderr=line
+            ),
+            0,
+        )
+        self.assertEqual(json.loads(report.read_bytes())["trials"], payload["trials"])
+        self.assertEqual(
+            self.errors.getvalue(),
+            line.replace(
+                "If you saved the result, run again with --warm-start FILE",
+                f"Run again with --warm-start '{report}'",
+            ),
+        )
+        self.errors = io.StringIO()
+        short = self.root / "short.json"
+        payload["trials"] = []
+        note = (
+            "pineforge-hpo-native: Search stopped: the search reached its time limit. "
+        )
+        note += "To keep a resumable result, rerun with --trials-out all and --output FILE.\n"
+        self.assertEqual(
+            self._run_payload(
+                json.dumps(payload).encode(),
+                "--output",
+                str(short),
+                "--trials-out",
+                "none",
+                stderr=note,
+            ),
+            0,
+        )
+        self.assertEqual(json.loads(short.read_bytes())["trials"], [])
+        self.assertEqual(self.errors.getvalue(), note)
+        self._assert_clean()
+
     def test_closing_stdout_does_not_hide_the_final_warning_count(self) -> None:
         warning = "pineforge-hpo-native: warning: a_code: Read this.\n"
         tally = "pineforge-hpo-native: the best trial ran with a_code\n"

@@ -4,10 +4,12 @@
 
 #include "../engine_adapter/stamp_units.hpp"
 #include "continuation.hpp"
+#include "editor_text.hpp"
 #include "say.hpp"
 #include <pineforge/hpo/dataset.hpp>
 #include <pineforge/hpo/symbol_feeds.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cctype>
 #include <cerrno>
@@ -558,9 +560,46 @@ inline void report_syminfo_overrides(const Json* runner, const JsonMemberOrder& 
     cli::say("warning: " + message + "; the results do not apply them.");
 }
 
+// Use the setting-name table's 70% common-subsequence rule for the two index
+// fields. Symbol names, timeframes and user metadata are not index fields.
+inline void report_index_names(const Json& document) {
+    constexpr std::string_view fields[] = {"symbols", "own_feeds"};
+    for (const auto& member : document.members) {
+        const auto& name = member.first;
+        if (std::find(std::begin(fields), std::end(fields), name) != std::end(fields))
+            continue;
+        std::string_view nearest;
+        std::size_t best = 0, length = 1;
+        for (const auto field : fields) {
+            const auto total = name.size() + field.size();
+            if (20 * std::min(name.size(), field.size()) < 7 * total) continue;
+            std::vector<std::size_t> matches(field.size() + 1);
+            for (char c : name) {
+                std::size_t diagonal = 0;
+                for (std::size_t i = 0; i < field.size(); ++i) {
+                    const auto above = matches[i + 1];
+                    matches[i + 1] = c == field[i] ? diagonal + 1 : std::max(above, matches[i]);
+                    diagonal = above;
+                }
+            }
+            const auto count = matches.back();
+            if (20 * count >= 7 * total && count * length > best * total) {
+                best = count;
+                length = total;
+                nearest = field;
+            }
+        }
+        auto message = "warning: symbol_feeds: " + dump_json(Json::string(name)) +
+                       " is unknown and was ignored.";
+        if (!nearest.empty()) message += " Did you mean \"" + std::string(nearest) + "\"?";
+        cli::say(message);
+    }
+}
+
 inline SymbolFeeds load_symbol_feeds(const Json& document, const std::filesystem::path& directory,
                                      RequestFeedLimits limits = {},
                                      const JsonMemberOrder& order = {}) {
+    if (document.kind == Json::Kind::Object) report_index_names(document);
     const auto* symbols = document.kind == Json::Kind::Object ? document.find("symbols") : nullptr;
     if (!symbols || symbols->kind != Json::Kind::Object)
         symbol_feed_error("the index must be {\"symbols\": {...}}");
@@ -677,12 +716,16 @@ inline SymbolFeeds load_symbol_feeds(const std::filesystem::path& path,
     std::ifstream input(path, std::ios::binary);
     if (!input)
         symbol_feed_error(path.string() + ": " + std::strerror(errno));
-    std::ostringstream text;
-    text << input.rdbuf();
+    std::string bytes;
+    char buffer[8192];
+    while (input.read(buffer, sizeof(buffer)) || input.gcount() != 0)
+        bytes.append(buffer, static_cast<std::size_t>(input.gcount()));
+    if (input.bad())
+        symbol_feed_error(path.string() + ": cannot read symbol index");
     JsonMemberOrder order;
     Json document;
     try {
-        document = JsonParser(text.str(), std::numeric_limits<std::size_t>::max()).run(&order);
+        document = parse_editor_json(bytes, std::numeric_limits<std::size_t>::max(), &order);
     } catch (const std::exception& error) {
         symbol_feed_error(path.string() + " is not JSON: " + error.what());
     }
@@ -785,7 +828,7 @@ inline SymbolFeeds symbol_feeds_from_spec(const Json& document,
 inline SymbolFeeds load_symbol_feeds_spec(const std::filesystem::path& spec,
                                           RequestFeedLimits limits = {}) {
     JsonMemberOrder order;
-    const auto document = JsonParser(read_document(spec), 256 * 1024 * 1024).run(&order);
+    const auto document = read_study_spec(spec, &order);
     return symbol_feeds_from_spec(document, spec, limits, order);
 }
 
@@ -813,7 +856,7 @@ inline Json space_with_symbol_feeds(const std::filesystem::path& spec,
                                    const std::filesystem::path& override_index = {},
                                    RequestFeedLimits limits = {}) {
     JsonMemberOrder order;
-    const auto document = JsonParser(read_document(spec), 256 * 1024 * 1024).run(&order);
+    const auto document = read_study_spec(spec, &order);
     // warm-encode needs only the space, but must preserve the files for the next run.
     if (limits.check_input) {
         const auto protect = [&](const Json& owner, const char* key) {

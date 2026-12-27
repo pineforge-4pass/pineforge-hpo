@@ -9,6 +9,14 @@ seeded-random, adaptive dlib global, or native TPE sampling.
 All strategy, artifact, and OHLCV paths are resolved relative to the StudySpec
 file, not the caller's current working directory.
 
+Save a study, symbol index, market file, session calendar, candidate list or JSON/JSONL
+warm start as UTF-8 with or without a byte order mark (BOM). UTF-16 in either byte order
+also works with a BOM, as written by Windows PowerShell 5. The reader consumes one mark
+at the start of the file. In JSON Lines, do not put a mark before later records.
+A mark inside a quoted string remains part of the value. Source digests cover the
+original bytes. A large UTF-16 warm start may need temporary space for both the
+original and the decoded file.
+
 ## Complete executable example
 
 ```json
@@ -818,12 +826,12 @@ once each, through the ordinary trial path. It is the native `--sampler candidat
 kept: the same vector on two lines runs twice and yields two rows with two IDs; nothing is
 deduplicated, cached or fanned out.
 
-- **File** `pineforge_candidates_v1`: UTF-8 JSON Lines, one flat object per line whose keys are
+- **File** `pineforge_candidates_v1`: JSON Lines in UTF-8 or marked UTF-16, one flat object per line whose keys are
   exactly the search-dimension names and whose values are scalars. No header, comment or blank
   line; one final LF is optional and CRLF is accepted. A number is read by the warm-start
   importer's rules (an integer dimension needs an integer token, a real dimension accepts any
   JSON number, a number may match a *real* categorical choice, a finite space requires the
-  exact lattice value). Duplicate JSON keys, `NaN`/`Infinity`, invalid UTF-8 and nesting over
+  exact lattice value). Duplicate JSON keys, `NaN`/`Infinity`, invalid text encoding and nesting over
   32 are refused. A fixed input may not share a name with a search dimension.
 - **Config.** `sampler.config.candidates_file` is required and is the only config key. A
   relative path resolves against the StudySpec file's directory, like every other study path.
@@ -835,11 +843,12 @@ deduplicated, cached or fanned out.
   the other samplers. `seed` is required and recorded; it never changes a value.
 - **Admission** happens once, before any plugin, dataset or trial work: the whole file is
   validated, or nothing runs. A list has at least one line and any number of them; a line holds
-  at most 64 KiB. The file is read once, so it may change while the search runs. A list above
+  at most 64 KiB including any BOM but excluding LF. The decoded UTF-8 line must also fit
+  in 64 KiB. The file is read once, so it may change while the search runs. A list above
   32 MiB waits in a file without a name, which needs as much room as the list:
   `pineforge-hpo run` puts it into `TMPDIR` or `/tmp`, the native runner and the jailed profile
   beside `--output`. Where there is no room for it, up to 256 MiB stay in memory.
-  Failures use existing codes: `hpo_input_file_invalid` (path, file type, line length, UTF-8,
+  Failures use existing codes: `hpo_input_file_invalid` (path, file type, line length, encoding,
   JSON), `hpo_output_io_failed` (no room for a longer list; the message names the folder and the
   reason), `hpo_study_spec_invalid` with reason `sampler` (empty list, budget), `search_space` (a
   vector against the space) or `input` (fixed-input overlap), and `hpo_cli_usage`. Any other
@@ -1932,6 +1941,22 @@ steps for a program that keeps the files elsewhere.
    budget before any trial starts.
 10. Unknown dataset IDs, duplicate strategy/dataset identities, invalid numeric
    bounds, unknown fields, and missing required files are initialization errors.
+
+## What only a single backtest takes
+
+These inputs of the engine's `pineforge-run` have no place in a study:
+
+- `--magnifier-chart`: the exchange's own daily bars, say, beside a price file of minutes. A study
+  builds the days from the minutes, and the exchange's official open and close can differ from
+  those. Search without it, then run the best settings once with `pineforge-run` and that option.
+- `--aux-security-finer-feed`: a second file of finer bars for the script's requests. A study takes
+  one, `aux_security_feed`.
+- `--market-profile`: a ready market by its name. Write it into a file, which the search takes:
+
+  ```bash
+  pineforge-run --show-market-profile us-shares > market.json
+  pineforge-hpo run study.json --syminfo market.json --output result.json
+  ```
 
 ## Explicitly later
 

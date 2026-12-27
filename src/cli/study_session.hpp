@@ -11,6 +11,7 @@
 
 #include "continuation.hpp"
 #include "early_stop.hpp"
+#include "search_summary.hpp"
 #include "study_folder.hpp"
 #include "study_rows.hpp"
 #include "study_trials.hpp"
@@ -562,6 +563,7 @@ public:
         next_.out_of_room = out_of_room_;
         next_.engine_warnings = engine_warnings_;
         next_.best = shown_best();
+        notes_.members["search_summary"] = summary_.note(trials_);
         next_.state = writer_.write_state(next_.next_id, state_text(last));
         auto changes = writer_.commit(next_);
         changed_ = false;
@@ -589,6 +591,7 @@ public:
     const std::map<std::string, std::uint64_t>& by_status() const noexcept { return by_status_; }
     const OutOfRoom& out_of_room() const noexcept { return out_of_room_; }
     const cli::EngineWarnings& engine_warnings() const noexcept { return engine_warnings_; }
+    const cli::SearchSummary& summary() const noexcept { return summary_; }
     bool objective_coverage() const noexcept { return objective_coverage_; }
     const BestRows& best() const noexcept { return best_; }
     // From this trial on the points can be others than without a stop.
@@ -657,14 +660,18 @@ private:
         if (outcome.out_of_room)
             out_of_room_.add(trial.trial_id);
         engine_warnings_.add(trial.trial_id, outcome.warnings);
-        objective_coverage_ = objective_coverage_ &&
-            (trial.status == "ok" || trial.status == "constraint_violation");
+        const bool scored = trial.status == "ok" || trial.status == "constraint_violation";
+        objective_coverage_ = objective_coverage_ && scored;
+        if (scored)
+            summary_.observe(trial.candidate, outcome.objective, trial.total_trades);
         const auto objective = outcome.finite_objective();
         if (!outcome.ranked || !objective)
             return;
         best_.add({*objective, trial.trial_id}, block, row);
-        if (!best_.rows().empty() && best_.rows().begin()->first.id == trial.trial_id)
+        if (!best_.rows().empty() && best_.rows().begin()->first.id == trial.trial_id) {
+            summary_.best_closed = trial.closed_trades;
             engine_warnings_.name_best(outcome.warnings);
+        }
     }
 
     // Tells all that the next proposal has to know, and takes its cuts. False if a running trial
@@ -960,6 +967,7 @@ private:
         objective_coverage_ = field(document, "objective_coverage").value == "true";
         notes_ = field(document, "notes");
         trials_ = next_.trials;
+        summary_.restore(notes_.find("search_summary"), trials_);
         for (const auto& [status, many] : next_.trials_by_status.members)
             by_status_[status] = decimal_number(many);
         out_of_room_ = next_.out_of_room;
@@ -1001,6 +1009,7 @@ private:
     std::map<std::string, std::uint64_t> by_status_;
     OutOfRoom out_of_room_;
     cli::EngineWarnings engine_warnings_;
+    cli::SearchSummary summary_;
     bool objective_coverage_ = true;
     BestRows best_;
     std::optional<std::uint64_t> inexact_from_;
