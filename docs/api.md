@@ -5,8 +5,8 @@ configuration and artifact-build bridge. This site documents the public API,
 the executable StudySpec contract, and the design decisions behind the native
 samplers.
 
-> **Project status:** `0.x` alpha. The public interfaces are usable, but source
-> and binary compatibility are not guaranteed until a `1.0` release.
+> **Project status:** alpha. The public interfaces are usable, but source
+> and binary compatibility are not guaranteed.
 
 ## Start here
 

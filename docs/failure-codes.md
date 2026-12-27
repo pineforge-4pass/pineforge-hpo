@@ -58,11 +58,11 @@ status uses `setting_unsupported` with no arguments; other failed setter statuse
 use `engine_unclassified_error` with no arguments. Every non-OK checked factory
 status instead carries `hpo_strategy_create_failed`.
 
-An ambiguous input title is one status-only `UNSUPPORTED` case: the native runner
-reports `setting_unsupported` with `{}`, while the engine harness reports
-`setting_rejected` with `reason: ambiguous_key`. The native runner deliberately
-does not infer that reason from English text. Once the engine supplies latched
-setter metadata, the forwarding branch preserves its specific code and arguments.
+Two inputs with the same title aren't ambiguous. The first keeps its title, the
+others get a number in the order of the script: `Length`, `Length#2`, `Length#3`.
+A study names them so, in `search_space` as in `fixed_inputs`, and `Length` alone
+sets the first one only. The Python command refuses an artifact whose list of
+inputs still has a title twice: `setting_rejected` with `reason: ambiguous_key`.
 
 Python's existing manifest/override preflight also uses `setting_rejected` for
 known setting refusals. The optional `input` argument is only the codegen manifest's

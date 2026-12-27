@@ -705,9 +705,19 @@ def test_study_limits_wrapper(native: Path, plugin: Path, csv: Path) -> None:
         **study, "sampler": {**study["sampler"], "trials": 1},
         "execution": {"workers": 1, "isolation": "threads", "batch_size": 1},
     }))
+
+    def one_trial(entry: str, destination: Path) -> subprocess.CompletedProcess[str]:
+        both = ["--output", str(destination), "--trials-file", str(destination)]
+        if entry == "native":
+            return invoke(native, plugin, csv, *both)
+        return subprocess.run(
+            [sys.executable, "-m", "pineforge_hpo.cli", "run", str(spec),
+             "--native", str(runner), *both],
+            capture_output=True, text=True, env=environment, check=False,
+        )
+
     pipe = fixture / "stream"
     os.mkfifo(pipe)
-    destinations = ["--output", str(pipe), "--trials-file", str(pipe)]
     failures = []
     for entry in ("native", "python"):
         fd = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK)
@@ -715,14 +725,7 @@ def test_study_limits_wrapper(native: Path, plugin: Path, csv: Path) -> None:
         with os.fdopen(fd, "rb") as reader, ThreadPoolExecutor(1) as pool:
             with pipe.open("wb"):
                 received = pool.submit(reader.read)
-                if entry == "native":
-                    done = invoke(native, plugin, csv, *destinations)
-                else:
-                    done = subprocess.run(
-                        [sys.executable, "-m", "pineforge_hpo.cli", "run", str(spec),
-                         "--native", str(runner), *destinations],
-                        capture_output=True, text=True, env=environment, check=False,
-                    )
+                done = one_trial(entry, pipe)
             data = received.result().decode()
         if done.returncode:
             failures.append(f"{entry}: {done.stderr}")
@@ -732,6 +735,13 @@ def test_study_limits_wrapper(native: Path, plugin: Path, csv: Path) -> None:
         row = json.loads(data[:-len(done.stdout)])
         require(json.loads(done.stdout)["trials"] == [row], f"{entry} lost the trial")
     require(not failures, "\n".join(failures))
+    nowhere = Path(os.devnull)
+    # A faulty writer that may write into the device's folder would take the device away.
+    for entry in ("native",) if os.access(nowhere.parent, os.W_OK) else ("native", "python"):
+        done = one_trial(entry, nowhere)
+        require(done.returncode == 0, f"{entry} with both outputs on {nowhere}: {done.stderr}")
+        require(len(json.loads(done.stdout)["trials"]) == 1, f"{entry} lost the trial")
+        require(nowhere.is_char_device(), f"{entry} replaced {nowhere}")
 
     free = run("free", 0, 0)
     require(
