@@ -9,6 +9,7 @@
 #include <pineforge/hpo/dataset.hpp>
 #include <pineforge/hpo/symbol_feeds.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cctype>
 #include <cerrno>
@@ -559,9 +560,46 @@ inline void report_syminfo_overrides(const Json* runner, const JsonMemberOrder& 
     cli::say("warning: " + message + "; the results do not apply them.");
 }
 
+// Use the setting-name table's 70% common-subsequence rule for the two index
+// fields. Symbol names, timeframes and user metadata are not index fields.
+inline void report_index_names(const Json& document) {
+    constexpr std::string_view fields[] = {"symbols", "own_feeds"};
+    for (const auto& member : document.members) {
+        const auto& name = member.first;
+        if (std::find(std::begin(fields), std::end(fields), name) != std::end(fields))
+            continue;
+        std::string_view nearest;
+        std::size_t best = 0, length = 1;
+        for (const auto field : fields) {
+            const auto total = name.size() + field.size();
+            if (20 * std::min(name.size(), field.size()) < 7 * total) continue;
+            std::vector<std::size_t> matches(field.size() + 1);
+            for (char c : name) {
+                std::size_t diagonal = 0;
+                for (std::size_t i = 0; i < field.size(); ++i) {
+                    const auto above = matches[i + 1];
+                    matches[i + 1] = c == field[i] ? diagonal + 1 : std::max(above, matches[i]);
+                    diagonal = above;
+                }
+            }
+            const auto count = matches.back();
+            if (20 * count >= 7 * total && count * length > best * total) {
+                best = count;
+                length = total;
+                nearest = field;
+            }
+        }
+        auto message = "warning: symbol_feeds: " + dump_json(Json::string(name)) +
+                       " is unknown and was ignored.";
+        if (!nearest.empty()) message += " Did you mean \"" + std::string(nearest) + "\"?";
+        cli::say(message);
+    }
+}
+
 inline SymbolFeeds load_symbol_feeds(const Json& document, const std::filesystem::path& directory,
                                      RequestFeedLimits limits = {},
                                      const JsonMemberOrder& order = {}) {
+    if (document.kind == Json::Kind::Object) report_index_names(document);
     const auto* symbols = document.kind == Json::Kind::Object ? document.find("symbols") : nullptr;
     if (!symbols || symbols->kind != Json::Kind::Object)
         symbol_feed_error("the index must be {\"symbols\": {...}}");

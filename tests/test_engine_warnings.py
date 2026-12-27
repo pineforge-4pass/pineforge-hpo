@@ -91,6 +91,30 @@ class EngineWarningsTests(unittest.TestCase):
         self.assertTrue(all(line.startswith(own) for line in lines), done.stderr)
         return json.loads(done.stdout), [line.removeprefix(own) for line in lines]
 
+    def test_symbol_index_names_are_checked_before_scoring(self):
+        for option in ("--symbol-feeds", "--symbol-feeds-spec"):
+            for field, suggestion in (("own_feed", "own_feeds"), ("symbls", "symbols"),
+                                      ("memo", None), ("own_feeds", None)):
+                with self.subTest(option=option, field=field):
+                    # A misspelling must not turn into an attempt to open this file.
+                    index = {"symbols": {}, field: {} if field == "own_feeds" else {"D": "absent.csv"}}
+                    document = index if option == "--symbol-feeds" else {"symbol_feeds": index}
+                    path = self.root / "index.json"
+                    path.write_text(json.dumps(document), encoding="utf-8")
+                    result, said = self.search(option, path)
+                    self.assertEqual(result["trials"], self.plain["trials"])
+                    self.assertEqual(result["best_trial_id"], self.best)
+                    if field == "own_feeds":
+                        self.assertEqual(said, [])
+                        continue
+                    self.assertEqual(len(said), 1, said)
+                    self.assertIn("symbol_feeds", said[0])
+                    self.assertIn(f'"{field}"', said[0])
+                    if suggestion:
+                        self.assertIn(f'Did you mean "{suggestion}"?', said[0])
+                    else:
+                        self.assertNotIn("Did you mean", said[0])
+
     def test_every_trial_failed_with_the_same_chart_error(self) -> None:
         for mode in ("all", "none"):
             with self.subTest(mode=mode):
