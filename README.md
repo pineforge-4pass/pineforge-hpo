@@ -652,7 +652,7 @@ With a complete result, `run --warm-start` checks the prices, script and scoring
 before using the older trials. Exit 4 names what changed. Start a new study if the scores
 would no longer be comparable. Older results, trials files and binary histories lack this
 record: the runner says so and leaves that check to you. See
-[Continuation and space identity](docs/study-spec.md#continuation-and-space-identity-050).
+"Continuation and space identity" in [StudySpec](docs/study-spec.md).
 
 `pineforge-hpo run` accepts `--trials-out all|best-k|none` and `--best-k N`
 (default 10); omitted flags preserve all-trial retention.
