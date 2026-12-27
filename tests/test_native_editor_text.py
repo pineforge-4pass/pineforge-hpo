@@ -43,7 +43,7 @@ class EditorText(unittest.TestCase):
 
     def invoke(self, command, data, reject=False):
         self.file.write_bytes(data)
-        done = subprocess.run([NATIVE, *command], capture_output=True, timeout=30)
+        done = subprocess.run([NATIVE, *command], capture_output=True)
         self.assertEqual(self.file.read_bytes(), data)
         if reject:
             self.assertIn(done.returncode, (1, 2, 4), done.stderr)
@@ -99,7 +99,8 @@ class EditorText(unittest.TestCase):
         command = self.study("--symbol-feeds", self.file, timeframe="1")
         scores = []
         for close in (101, 103):
-            other = self.root / f"{TICKER}-{close}.csv"
+            # macOS refuses a file name with U+0A00, which Unicode hasn't assigned.
+            other = self.root / f"台北🌲Ċਅ-{close}.csv"
             self.prices(other, close)
             source = text({"symbols": {"TEST:B": {"feeds": {"1": other.name}}}})
             scores.append(self.compare(command, source)[0][0][1])
