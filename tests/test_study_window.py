@@ -97,7 +97,10 @@ class StudyWindowTests(unittest.TestCase):
 
     def test_a_file_without_an_earlier_bar_will_do(self) -> None:
         done = self.run_native("--window-start-ms", FIRST, "--window-end-ms", END)
-        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        # What the search says of its winner, and nothing of the bars.
+        self.assertEqual((done.returncode, done.stderr), (
+            0, "pineforge-hpo-native: the best trial 1: 5 trades, 4 closed, 1 still open at the "
+               "end\n"))
         for trial in json.loads(done.stdout)["trials"]:
             self.assertEqual(trial["backtest"]["input_bars_processed"], 30)
 

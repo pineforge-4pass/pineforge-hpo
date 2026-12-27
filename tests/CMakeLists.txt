@@ -1105,6 +1105,11 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t* bars, int bar_co
                     $<TARGET_FILE:pineforge-hpo-native>
                     $<TARGET_FILE:pineforge_hpo_memory_strategy> ${worker_process_cases})
         endif()
+        add_test(NAME pineforge_hpo_editor_marks
+            COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/test_editor_marks.py")
+        add_test(NAME pineforge_hpo_native_editor_text
+            COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/test_native_editor_text.py"
+                $<TARGET_FILE:pineforge-hpo-native> $<TARGET_FILE:pineforge_hpo_fake_strategy>)
         add_test(NAME pineforge_hpo_native_cli
             COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/test_native_cli.py"

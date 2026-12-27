@@ -329,7 +329,11 @@ candidate ordering or scoring for runs that omit them:
 | `--fail-fast` | End the study at its first failed trial, with exit 3. A study file sets it as `execution.fail_fast`. |
 | `--record-metric PATH` | Repeatable additional report-metric path. Validate before execution and preserve the path spelling in each trial's `metrics`; unavailable values are JSON `null`. |
 | `--trial-timeout-seconds T` | Positive, finite per-trial wall cap. The first timeout records one `trial_timeout`, publishes the completed/timeout trials, and exits immediately without joining workers. |
-| `--overwrite` | Replace a file that lies under the name of `--output`, `--trials-file` or `--scheduler-stats` and isn't a result of this program. Without the flag such a name is refused before the run begins (exit 1). An older output of the same kind, an empty file and a stream such as `/dev/null` don't need it. A file that the same command reads is never replaced, with the flag or without it. The Python `run` has it, too, and so do `warm-encode` and `study export`. |
+| `--overwrite` | Replace a file that lies under the name of `--output`, `--trials-file` or `--scheduler-stats` and isn't a result of this program. Without the flag such a name is refused before the run begins (exit 1). An older output of the same kind, the saved report of a search that failed, a file of nothing but blanks and a stream such as `/dev/null` don't need it. An older output goes with whatever you have written behind it. A file that the same command reads, or that a study folder keeps for itself, is never replaced, with the flag or without it. The Python `run` has it, too, and so do `warm-encode` and `study export`. |
+
+The Python `pineforge-hpo run` takes `--syminfo`, `--session-calendar`, `--progress-fd` and
+`--overwrite` of these. The limit of time and the stop at a failed trial stand in the study file.
+`--record-metric` and `--trial-timeout-seconds` belong to the native command alone.
 
 For example, append these controls to a native `run` command:
 
@@ -576,8 +580,8 @@ or use fewer workers, and run the study again.
 
 The engine warns of a run that succeeds and may still not be what you mean, such as one whose
 script asks for bars that nobody gave. A search says each warning once on standard error, with what
-to do about it, and at the end how many trials had it, beginning with the best one. The result has
-the same in `engine_warnings`. See [Warnings of the engine](docs/engine-warnings.md).
+to do about it, and at the end how many settings had it and whether the best one is among them. The
+result has the same in `engine_warnings`. See [Warnings of the engine](docs/engine-warnings.md).
 
 `--no-improvement-trials N` stops after N ordered terminal trials without a strictly
 better feasible, finite objective. Both the native `run` command and the Python
@@ -658,8 +662,8 @@ record: the runner says so and leaves that check to you. See
 `pineforge-hpo run` accepts `--trials-out all|best-k|none` and `--best-k N`
 (default 10); omitted flags preserve all-trial retention.
 
-The study's `sampler.trials` is the **additional** trial budget. `--warm-start` accepts
-concatenated binary v2 blocks, the parent's complete result JSON, its `trials` array,
+The study's `sampler.trials` is the **additional** trial budget; `--max-trials N` takes its place
+for one run. `--warm-start` accepts concatenated binary v2 blocks, the parent's complete result JSON, its `trials` array,
 or the exact terminal-trial JSONL
 written by `--progress-fd`/`--trials-file`. Input is auto-detected. Native runs accept
 the same flag. Warm trials never appear on the progress descriptor or in the new

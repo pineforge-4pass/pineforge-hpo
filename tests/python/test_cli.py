@@ -22,6 +22,7 @@ from native_run_mock import native_completion
 
 from pineforge_hpo.artifact import StrategyArtifact
 from pineforge_hpo import __version__
+from pineforge_hpo.error import failure_document
 from pineforge_hpo.cli import (
     CliError,
     _artifact_input_metadata,
@@ -1866,6 +1867,20 @@ class CliTests(unittest.TestCase):
         self.assertTrue(json.loads(refreshed)["artifact"]["cache_hit"])
         self.assertEqual(json.loads(refreshed)["trials"], json.loads(native)["trials"])
 
+        failed = json.dumps(failure_document(CliError("bad option"), 1)).encode()
+        result.write_bytes(failed)
+        self._run_argv(run, *options, result=native)
+        self.assertEqual(result.read_bytes(), refreshed)
+        for prefix in (b"\xef\xbb\xbf", b" \t\r\n", b" " * 65537):
+            with self.subTest(prefix=prefix[:4]):
+                marked = prefix.startswith(b"\xef")
+                result.write_bytes(prefix + (previous if marked else b""))
+                rows.write_bytes(
+                    prefix + ((fixtures / "rows.jsonl").read_bytes() if marked else b"")
+                )
+                self._run_argv(run, *options, result=native)
+                self.assertEqual(result.read_bytes(), refreshed)
+        rows.write_bytes((fixtures / "rows.jsonl").read_bytes())
         chart = self.data.read_bytes() + b"2,1,2,1,2,1\n"
         prices = self.root / "other.csv"
         prices.write_bytes(chart)
@@ -1873,6 +1888,11 @@ class CliTests(unittest.TestCase):
         (self.root / "hardlink.csv").hardlink_to(prices)
         for name, contents in (
             ("my notes.txt", b"Keep this note.\n"),
+            ("marked-notes", b"\xef\xbb\xbfKeep this note.\n"),
+            ("failure-with-notes", failed + b"\nkeep these notes"),
+            ("other-failure", b'{"schema_version":1,"ok":false,"failure":{}}'),
+            ("later-notes", b" " * 65537 + b"Keep this note.\n"),
+            ("two-marks", b"\xef\xbb\xbf" * 2 + previous),
             ("saved.pine", self.source.read_bytes()),
             ("saved.json", self.study_path.read_bytes()),
             ("report.json", b'{"engine":"pineforge","input":{"bars":2},"trades":[]}'),
@@ -2064,6 +2084,30 @@ class CliTests(unittest.TestCase):
                         [str(self.native.resolve()), action, *options, *output],
                     )
                     self.assertEqual(self._tree_bytes(), before)
+
+    @mock.patch("pineforge_hpo.cli._run_native")
+    def test_output_pipe_also_used_as_stdout_gets_one_document(
+        self, run: mock.Mock
+    ) -> None:
+        self._precompiled_run_artifact()
+        pipe = self.root / "destination"
+        os.mkfifo(pipe)
+        run.side_effect = native_completion(
+            subprocess.CompletedProcess(
+                [], 0, stdout='{"ok":true,"trials":[]}', stderr=""
+            )
+        )
+        descriptor = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as reader:
+            with (
+                pipe.open("w", encoding="utf-8") as writer,
+                contextlib.redirect_stdout(writer),
+            ):
+                self.assertEqual(main(self._run_arguments("--output", str(pipe))), 0)
+            document = json.loads(reader.read())
+            self.assertEqual(document["study"], str(self.study_path.resolve()))
+            self.assertTrue(document["ok"])
+        self.assertTrue(pipe.is_fifo())
 
     @mock.patch("pineforge_hpo.cli._run_native")
     def test_overwrite_run_writes_new_files_empty_files_and_pipes(
@@ -3158,6 +3202,49 @@ class CliTests(unittest.TestCase):
         self.assertEqual(command[command.index("--candidate-policy") + 1], "exhaustive")
         builder_type.return_value.build.assert_called_once()
 
+    @mock.patch("pineforge_hpo.cli._run_native")
+    @mock.patch("pineforge_hpo.cli.ArtifactBuilder")
+    def test_run_goes_on_with_the_settings_that_are_left(
+        self, builder_type: mock.Mock, run: mock.Mock
+    ) -> None:
+        from pineforge_hpo.continuation import recorded_space
+
+        # The study file still asks for all six settings, as it did the first time.
+        self._write_study(
+            sampler={
+                "kind": "grid",
+                "seed": 7,
+                "trials": 6,
+                "candidate_policy": "exhaustive",
+            }
+        )
+        builder_type.return_value.build.return_value = self._artifact()
+        parent = self.root / "parent.jsonl"
+        parent.write_text(
+            json.dumps(
+                {
+                    "trial_id": 7,
+                    "status": "ok",
+                    "feasible": True,
+                    "objective": 1.0,
+                    "parameters": {"Length": 2, "Threshold": 0.5},
+                    "space": recorded_space(load_study_spec(self.study_path)),
+                }
+            )
+        )
+        warm = ("--warm-start", str(parent))
+        command = self._run_argv(run, *warm, "--max-trials", "5")
+        self.assertEqual(command[command.index("--max-trials") + 1], "5")
+        for other in ((), ("--max-trials", "4"), ("--max-trials", "6")):
+            with self.subTest(other=other):
+                stderr = io.StringIO()
+                with (
+                    contextlib.redirect_stdout(io.StringIO()),
+                    contextlib.redirect_stderr(stderr),
+                ):
+                    self.assertEqual(main(self._run_arguments(*warm, *other)), 4)
+                self.assertIn("finite budget does not fit", stderr.getvalue())
+
     @mock.patch("pineforge_hpo.cli.ArtifactBuilder")
     def test_prepare_leaves_a_study_folder_to_the_native_run(
         self, builder_type: mock.Mock
@@ -3207,6 +3294,8 @@ class CliTests(unittest.TestCase):
         )
         todays[todays.index("--max-trials") + 1] = "3"
         self.assertEqual(command, [*todays, *folder, *commit, *flags, *switch])
+        # A stopped search without a folder goes on with the trials that are left.
+        self.assertEqual(self._run_argv(run, "--max-trials", "3"), todays)
 
     @mock.patch("pineforge_hpo.cli._run_native")
     @mock.patch("pineforge_hpo.cli.ArtifactBuilder")
@@ -3214,7 +3303,6 @@ class CliTests(unittest.TestCase):
         self, builder_type: mock.Mock, run: mock.Mock
     ) -> None:
         for options in (
-            ("--max-trials", "3"),
             ("--study-commit-seconds", "5"),
             ("--keep-replaced",),
             ("--no-join",),
@@ -3251,11 +3339,15 @@ class CliTests(unittest.TestCase):
             "folder/state-100.json",
             "folder/state-100-2.json.tmp",
             "link.json",
+            # The folder of a new study isn't there yet, nor are its files.
+            "new",
+            "new/state-1.json",
         ):
             with self.subTest(output=name):
                 stdout, stderr = io.StringIO(), io.StringIO()
+                study = self.root / "new" if name.startswith("new") else folder
                 arguments = self._run_arguments(
-                    "--study-dir", str(folder), "--output", f"{self.root}/{name}"
+                    "--study-dir", str(study), "--output", f"{self.root}/{name}"
                 )
                 with (
                     contextlib.redirect_stdout(stdout),

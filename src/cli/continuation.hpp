@@ -2,6 +2,7 @@
 
 #include <pineforge/hpo/error.hpp>
 
+#include "editor_text.hpp"
 #include "json.hpp"
 #include "sha256.hpp"
 #include "work_file.hpp"
@@ -651,6 +652,16 @@ inline std::string read_document(const std::filesystem::path& path) {
     return result;
 }
 
+inline Json read_study_spec(const std::filesystem::path& path, JsonMemberOrder* order = nullptr,
+                            std::size_t limit = 256 * 1024 * 1024) {
+    const auto bytes = read_document(path);
+    // A study named by a legacy parent has a smaller frame limit, including any mark.
+    if (bytes.size() > limit)
+        throw TypedHpoError<std::runtime_error>(
+            "hpo_input_file_invalid", {}, "JSON frame exceeds " + std::to_string(limit) + " bytes");
+    return parse_editor_json(bytes, limit, order);
+}
+
 // The states of a recorded trial; the binary form holds a state's place in this list.
 inline constexpr std::array<const char*, 9> warm_states{
     "ok", "constraint_violation", "engine_error", "objective_error", "constraint_error",
@@ -681,13 +692,15 @@ public:
 // read again from its place in the parent's text.
 class JsonWarmSource final : public WarmTrials {
 public:
-    JsonWarmSource(KeptBytes bytes, const SearchSpace& space)
-        : bytes_(std::move(bytes)), space_(space), columns_(space.dimensions().size()) {
+    JsonWarmSource(KeptBytes bytes, const SearchSpace& space, const std::filesystem::path& output)
+        : digest_(bytes.sha256()), bytes_(parent_text(std::move(bytes), output, offset_)),
+          space_(space), columns_(space.dimensions().size()) {
         for (const auto& dimension : space_.dimensions())
             kinds_.push_back(dimension_kind(dimension));
     }
 
     const KeptBytes& bytes() const noexcept { return bytes_; }
+    std::string_view text() const noexcept { return bytes_.view().substr(offset_); }
 
     // `row` is a part of bytes(), `objective` what it records, whatever its state.
     void add(std::string_view row, const Candidate& candidate, std::size_t state,
@@ -741,7 +754,7 @@ public:
         bytes_.passed(text.size());
         return parse_json(text, text.size());
     }
-    std::string digest() const override { return bytes_.sha256(); }
+    std::string digest() const override { return digest_; }
     std::uint64_t tried_count() const noexcept override { return tried_.size(); }
     bool contains(const Candidate& candidate) const override {
         const auto wanted = cells(candidate);
@@ -800,6 +813,29 @@ private:
         return 0;
     }
 
+    // Rows must keep pointing into stable text for replay. Reuse the original snapshot for
+    // UTF-8. For UTF-16, release pages as we go and keep only the converted work file and
+    // the original digest. Never inspect the converted text for another mark.
+    static KeptBytes parent_text(KeptBytes source, const std::filesystem::path& output,
+                                 std::size_t& offset) {
+        auto rest = source.view();
+        const auto encoding = take_editor_mark(rest);
+        if (encoding == EditorEncoding::Utf8) {
+            offset = source.view().size() - rest.size();
+            return source;
+        }
+        const auto read = [&](char* data, std::size_t size) {
+            const auto before = rest.size();
+            const auto count = read_utf16(rest, encoding, data, size);
+            source.passed(before - rest.size());
+            return count;
+        };
+        return KeptBytes(read, rest.size() / 2, output, ".pineforge-hpo-parent-XXXXXX",
+                         "the work file of the decoded parent result");
+    }
+
+    std::string digest_;
+    std::size_t offset_ = 0;
     KeptBytes bytes_;
     SearchSpace space_;
     std::size_t columns_;
@@ -861,11 +897,12 @@ inline KeptBytes read_json_parent(const std::filesystem::path& path,
                      "the work file of the parent result");
 }
 
-inline JsonParent parse_json_parent(KeptBytes bytes, const SearchSpace& space) {
+inline JsonParent parse_json_parent(KeptBytes bytes, const SearchSpace& space,
+                                    const std::filesystem::path& output = {}) {
     JsonParent parent;
-    parent.source = std::make_shared<JsonWarmSource>(std::move(bytes), space);
+    parent.source = std::make_shared<JsonWarmSource>(std::move(bytes), space, output);
     const auto& kept = parent.source->bytes();
-    const auto text = kept.view();
+    const auto text = parent.source->text();
     try {
         parent.document = JsonParser(text, text.size()).run_rows(
             {"trials", "warm_start_trials"},
@@ -977,7 +1014,8 @@ inline WarmHistory admit_json_parent(JsonParent parent, const std::filesystem::p
                     auto spec_path = std::filesystem::path(source->text());
                     if (spec_path.is_relative())
                         spec_path = path.parent_path() / spec_path;
-                    legacy_space = space_from_spec(parse_json(read_document(spec_path)));
+                    legacy_space = space_from_spec(
+                        read_study_spec(spec_path, nullptr, 1024 * 1024));
                 }
                 if (legacy_space)
                     parent_space = &*legacy_space;
@@ -986,7 +1024,7 @@ inline WarmHistory admit_json_parent(JsonParent parent, const std::filesystem::p
             // One trial a line. A document of another shape can only be a line of its own.
             parent.inherited.clear();
             parent.trials.clear();
-            for (auto rest = kept.view(); !rest.empty();) {
+            for (auto rest = parent.source->text(); !rest.empty();) {
                 const auto end = std::min(rest.find('\n'), rest.size());
                 const auto line = rest.substr(0, end);
                 rest.remove_prefix(std::min(end + 1, rest.size()));
@@ -1165,8 +1203,9 @@ inline WarmHistory load_json_warm_history(const std::filesystem::path& path,
         return history;
     }
     try {
-        return admit_json_parent(parse_json_parent(read_json_parent(path, output), space), path,
-                                 space, current_space, data_context, feed_difference);
+        auto parent = parse_json_parent(read_json_parent(path, output), space, output);
+        return admit_json_parent(std::move(parent), path, space, current_space, data_context,
+                                 feed_difference);
     } catch (const WarmStartError&) {
         throw;
     } catch (const WorkFileError&) {

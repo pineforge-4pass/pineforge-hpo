@@ -18,6 +18,7 @@ import math
 import os
 from typing import Any, Iterable
 
+from ._editor import editor_text
 from .continuation import (
     _dump,
     _scalar,
@@ -474,7 +475,7 @@ def _source_from_text(text: str, index: int) -> Source:
     return _from_value(_parse(text), index, None)
 
 
-def _file_source(path: Any, index: int) -> Source:
+def _source_text(path: Any) -> str:
     try:
         with open(path, "rb") as stream:
             content = stream.read()
@@ -484,10 +485,16 @@ def _file_source(path: Any, index: int) -> Source:
             "input_invalid", f"cannot read {_clip(os.fspath(path), 120)}: {reason}"
         ) from None
     try:
-        text = content.decode("utf-8")
-    except UnicodeDecodeError:
-        raise RowsError("input_invalid", "the source file is not valid UTF-8") from None
-    return _source_from_text(text, index)
+        return editor_text(content)
+    except UnicodeDecodeError as error:
+        encoding = "UTF-16" if error.encoding.startswith("utf-16") else "UTF-8"
+        raise RowsError(
+            "input_invalid", f"the source file is not valid {encoding}"
+        ) from None
+
+
+def _file_source(path: Any, index: int) -> Source:
+    return _source_from_text(_source_text(path), index)
 
 
 def read_source(source: Any, index: int = 0) -> Source:

@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import selectors
+import shlex
 import shutil
 import signal
 import stat
@@ -28,6 +29,7 @@ if TYPE_CHECKING:
     from .native_identity import ProducerValues
 
 from . import __version__
+from ._editor import editor_text
 from .artifact import (
     ArtifactBuildError,
     ArtifactBuilder,
@@ -1222,7 +1224,7 @@ _SESSION_CALENDAR_KEY_PREFIX = "symbol_calendar_"
 _EXACT_INTEGER_BOUND = 1 << 53
 
 
-def _read_json_input(path: Path, label: str) -> Any:
+def _read_json_input(path: Path, label: str, *, allow_bom: bool = True) -> Any:
     def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         document: dict[str, Any] = {}
         for key, value in pairs:
@@ -1235,7 +1237,8 @@ def _read_json_input(path: Path, label: str) -> Any:
         raise ValueError(f"non-finite number {name}")
 
     try:
-        text = path.read_text(encoding="utf-8")
+        content = path.read_bytes()
+        text = editor_text(content) if allow_bom else content.decode("utf-8")
     except (OSError, UnicodeDecodeError) as error:
         raise _cli_error(
             "hpo_input_file_invalid", {}, f"cannot read {label} {path}: {error}"
@@ -1366,7 +1369,7 @@ def _window_plan_options(
 ) -> list[str]:
     """Return the native options for the planner library that the artifact records."""
     documents = [
-        _read_json_input(Path(artifact[name]), f"artifact {name}")
+        _read_json_input(Path(artifact[name]), f"artifact {name}", allow_bom=False)
         for name in ("manifest", "provenance")
         if artifact[name] is not None
     ]
@@ -1421,8 +1424,48 @@ def _trial_prefix(source: BinaryIO) -> bool:
     )
 
 
+def _failure_output(source: BinaryIO) -> bool:
+    # A failure has no artifact key. Accept only a complete failure report,
+    # within the same small read used for other output signatures.
+    raw = source.read(65537)
+    if len(raw) > 65536:
+        return False
+
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("duplicate failure field")
+        return fields
+
+    report = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+    if not isinstance(report, dict) or set(report) != {
+        "schema_version",
+        "ok",
+        "failure",
+    }:
+        return False
+    detail = report["failure"]
+    if not isinstance(detail, dict) or set(detail) != {
+        "origin",
+        "code",
+        "args",
+        "exit_code",
+    }:
+        return False
+    code = detail["code"]
+    return (
+        report["ok"] is False
+        and detail["origin"] in ("hpo", "engine")
+        and (code is None or (isinstance(code, str) and bool(code)))
+        and (detail["args"] is None or isinstance(detail["args"], dict))
+        and type(detail["exit_code"]) is int
+        and detail["exit_code"] > 0
+    )
+
+
 def _result_prefix(source: BinaryIO) -> bool:
     """Recognize the native header or the Python writer's sorted artifact fields."""
+    beginning = source.tell()
     reader = _ResultJson(source, chunk_bytes=65536, diagnostic_bytes=65536)
 
     def key() -> str:
@@ -1450,6 +1493,9 @@ def _result_prefix(source: BinaryIO) -> bool:
             reader.take(b",")
             start = reader.tell()
             name = key()
+            if name == "ok":
+                source.seek(beginning)
+                return _failure_output(source)
         for field, kind in (("read_first", b"["), ("applied_runtime", b"{")):
             if name == field and not (native and field == "applied_runtime"):
                 if reader.peek() != kind:
@@ -1486,16 +1532,27 @@ def _check_output(
     path: Path, matches: Callable[[BinaryIO], bool], overwrite: bool
 ) -> None:
     try:
-        resolved = path.resolve()
         try:
-            status = resolved.stat()
+            status = path.stat()
         except FileNotFoundError:
             return
         if stat.S_ISDIR(status.st_mode):
             raise _cli_error("hpo_output_io_failed", {}, f"{path} is a directory")
         if _is_stream(status) or not status.st_size or overwrite:
             return
-        with resolved.open("rb") as source:
+        with path.open("rb") as source:
+            # Editors can leave a signature or several lines of whitespace.
+            # Check through EOF before treating the file as empty.
+            text = matches in (_result_prefix, _trial_prefix)
+            while chunk := source.read(65536):
+                if text and source.tell() == len(chunk):
+                    chunk = chunk.removeprefix(codecs.BOM_UTF8)
+                body = chunk.lstrip(b" \t\r\n")
+                if body:
+                    source.seek(source.tell() - len(body) if text else 0)
+                    break
+            else:
+                return
             if matches(source):
                 return
     except OSError as error:
@@ -1591,10 +1648,9 @@ class _OutputPaths:
     def study_files(self, folder: Path, *, export: bool = False) -> None:
         directory = folder.resolve()
         for path, output in self.names.items():
-            if (
-                isinstance(path, Path)
-                and path.parent == directory
-                and _STUDY_FILE.fullmatch(path.name)
+            if isinstance(path, Path) and (
+                path == directory
+                or (path.parent == directory and _STUDY_FILE.fullmatch(path.name))
             ):
                 option = output.split(" ", 1)[0]
                 raise CliError(
@@ -1742,6 +1798,7 @@ def prepare_run(
     producer_values_sink: Callable[[ProducerValues], None] | None = None,
     producer_identity_sink: Callable[[bytes], None] | None = None,
     _outputs: _OutputPaths | None = None,
+    _max_trials: int | None = None,
 ) -> tuple[list[str], dict[str, Any]]:
     """Validate/build once and return native argv and artifact JSON without launching.
 
@@ -1803,17 +1860,18 @@ def prepare_run(
                 raise SpaceExhaustedError(
                     "space exhausted: every parameter vector was tried"
                 )
+            trials = preflight.sampler.trials if _max_trials is None else _max_trials
             if preflight.sampler.candidate_policy != "sampler_default" and (
-                preflight.sampler.trials > remaining
+                trials > remaining
                 or (
                     preflight.sampler.candidate_policy == "exhaustive"
-                    and preflight.sampler.trials != remaining
+                    and trials != remaining
                 )
             ):
                 raise WarmStartError(
                     "warm-start incompatible: finite budget does not fit remaining space"
                 )
-            if preflight.sampler.trials > _UINT64_MAX - history["next_id"]:
+            if trials > _UINT64_MAX - history["next_id"]:
                 raise WarmStartError(
                     "warm-start incompatible: new trial budget would overflow trial IDs"
                 )
@@ -2364,6 +2422,7 @@ def _native_process(
 
 # How the runner's own lines begin. The strategy library writes to the same stream.
 _RUNNER_LINE = b"pineforge-hpo-native: "
+_STOP_LINE = _RUNNER_LINE + b"Search stopped: "
 # When the runner goes on for so long behind a line of its own, the line is a note, and the
 # user may want to act on it. What it says at its end comes with the result or the failure.
 _NOTE_SECONDS = 1.0
@@ -2408,7 +2467,12 @@ class _NativeWords:
         return max(self._note_time + _NOTE_SECONDS - time.monotonic(), 0)
 
     def pass_notes_on(self) -> None:
-        notes = [text for text in self.untold if text.startswith(_RUNNER_LINE)]
+        # The wrapper can name its output only after it has saved the result.
+        notes = [
+            text
+            for text in self.untold
+            if text.startswith(_RUNNER_LINE) and not text.startswith(_STOP_LINE)
+        ]
         self.untold = [text for text in self.untold if text not in notes]
         self._note_time = None
         # Where nobody reads standard error any more, the search goes on all the same.
@@ -2541,13 +2605,20 @@ def _copy_run_stdout(
 
 def _write_run_output(path: Path, source: BinaryIO, *, chunk_bytes: int) -> None:
     try:
-        path = path.expanduser().resolve()
-        # A rename would replace the pipe or device instead of writing to it.
+        path = path.expanduser()
+        # A process substitution names an open descriptor. Resolving that
+        # link returns a description of the pipe, not a path we can open.
         if path.exists() and _is_stream(path.stat()):
+            # The caller publishes the report to stdout next. If both names
+            # refer to that stream, a second copy would make invalid JSON.
+            with contextlib.suppress(AttributeError, OSError, ValueError):
+                if os.path.samestat(path.stat(), os.fstat(sys.stdout.fileno())):
+                    return
             with path.open("wb") as output:
                 source.seek(0)
                 shutil.copyfileobj(source, output, chunk_bytes)
             return
+        path = path.resolve()
         path.parent.mkdir(parents=True, exist_ok=True)
         descriptor, temporary = tempfile.mkstemp(
             prefix=f".{path.name}.", dir=path.parent
@@ -2763,10 +2834,32 @@ def _part_options(args: argparse.Namespace) -> list[str]:
             options.append("--" + name.replace("_", "-"))
     if args.tpe_history_switch is not None:
         options.extend(("--tpe-history-switch", args.tpe_history_switch))
-    if args.study_dir is None and (options or args.max_trials is not None):
-        name = options[0] if options else "--max-trials"
-        raise _cli_error("hpo_cli_usage", {}, f"{name} requires --study-dir")
+    if args.study_dir is None and options:
+        raise _cli_error("hpo_cli_usage", {}, f"{options[0]} requires --study-dir")
     return options
+
+
+def _resume_advice(lines: list[str], output: Path) -> list[str]:
+    """Name the published result, never a pipe or a file that wasn't saved."""
+    conditional = "If you saved the result, run again with --warm-start FILE"
+    if not any(conditional in line for line in lines):
+        return lines
+    try:
+        path = output.expanduser()
+        if not path.is_file() or not path.stat().st_size:
+            return lines
+        name = str(path.absolute())
+    except OSError:
+        return lines
+    if not name.isprintable():
+        return lines
+    advice = "Run again with --warm-start " + shlex.quote(name)
+    return [
+        line.replace(conditional, advice, 1)
+        if line.startswith(_STOP_LINE.decode("ascii"))
+        else line
+        for line in lines
+    ]
 
 
 def _run(
@@ -2807,6 +2900,7 @@ def _run(
         session_calendar=args.session_calendar,
         study_dir=args.study_dir,
         _outputs=outputs,
+        _max_trials=args.max_trials,
     )
     _note_other_engine(artifact, args.engine_root)
     if args.max_trials is not None:
@@ -2932,6 +3026,8 @@ def _run(
             said = [
                 line for line in completed.stderr.splitlines() if line.startswith(own)
             ]
+            if args.output and args.trials_out in (None, "all"):
+                said = _resume_advice(said, Path(args.output))
             # One of the warnings can say that the figures of the result are wrong.
             warnings = [line for line in said if line.startswith(own + "warning: ")]
             _say(warnings)
@@ -3284,7 +3380,7 @@ def _parser() -> argparse.ArgumentParser:
         "--max-trials",
         type=_uint64_argument,
         metavar="N",
-        help="new trials of this part (default: sampler.trials)",
+        help="new trials of this run, in place of the study's sampler.trials",
     )
     run_parser.add_argument(
         "--study-commit-seconds",

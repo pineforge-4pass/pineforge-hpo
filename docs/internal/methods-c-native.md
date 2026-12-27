@@ -69,17 +69,19 @@ void require_candidate_list_budget(std::uint64_t explicit_budget /* 0 = not give
   expansion, no credential. The bytes are kept until the search has ended, in memory up to 32 MiB,
   otherwise in a work file (`src/cli/work_file.hpp`), so the list's own file may change after that.
   Where a work file can't be made or filled, up to 256 MiB stay in memory.
-* UTF-8 JSON Lines. Each line is one flat object whose keys are exactly the search-dimension names
-  and whose values are scalars. No header, comment or blank line; one final LF is optional. A BOM is
-  not JSON and is refused. A trailing CR is JSON whitespace, so CRLF files are accepted (their
-  `source_sha256` differs, their `list_sha256` does not). Strict UTF-8 is checked per line (no
+* UTF-8 or marked UTF-16 JSON Lines. Each line is one flat object whose keys are exactly the search-dimension names
+  and whose values are scalars. No header, comment or blank line; one final LF is optional. One
+  BOM at byte zero counts toward the first line's byte limit and the source digest, but
+  not the list digest. A trailing CR is JSON whitespace, so CRLF files are accepted (their
+  `source_sha256` differs, their `list_sha256` does not). UTF-16 is split at LF code units
+  and decoded one line at a time, rejecting unpaired surrogates. Strict UTF-8 is checked per line (no
   overlong forms, no surrogates, nothing above U+10FFFF) before the JSON parser runs; the parser
   adds depth 32, duplicate-key refusal and the RFC number grammar (no NaN, Infinity, `+1`, `.5`,
   `1.`, `01`).
 * Limits, both checked before the plugin or dataset loads: 64 KiB per line (excluding the LF,
-  inclusive) and at least one occurrence. There is no upper limit on the list.
+  before and after decoding) and at least one occurrence. There is no upper limit on the list.
 * Order of checks, so the first failure is deterministic: fixed-input overlap, path and file type,
-  then each line in file order (line length, UTF-8, JSON, vector against the space), then an empty
+  then each line in file order (line length, encoding, JSON, vector against the space), then an empty
   list. The whole file is validated before anything is returned.
 * Vector rules are the importer's (`load_json_warm_history`), applied in the same order: a real
   dimension takes any JSON number as binary64 (`5` and `5.0` alike); any other dimension takes the
@@ -213,7 +215,7 @@ locale-sensitive in the importer and here alike.
 `tests/test_candidate_list.cpp`, run in the proof phase: golden digests (order, duplicates, spelling, CRLF,
 no final LF); positional ids and cursor; canonical spellings (`5`/`5.0`/`5e0`, zero spellings,
 int-to-real choice fallback, UTF-8 versus `\u` escapes); an invalid-vector table (about 30 cases);
-JSON, UTF-8, BOM, NUL, surrogate, duplicate-key and depth refusals; 65,536 and 65,537-byte lines,
+JSON, UTF-8, misplaced BOM, NUL, surrogate, duplicate-key and depth refusals; 65,536 and 65,537-byte lines,
 200,000 lines, and lines of all lengths in 40 MB; a list's file that changes after the admission;
 a missing directory and a full disk for the work file; paths and file types (empty, missing, directory, FIFO, `/dev/null`, `/dev/zero`,
 symlink, dangling symlink, NUL path, unreadable); fixed-input conflict ordering; importer parity on
@@ -232,6 +234,6 @@ Suggested command after the integration lane registers the target:
    an unbounded space accepts it within the `RealDimension::contains` tolerance. Snapping to the
    lattice would be friendlier but goes beyond the importer's rule.
 3. Resolved in the wire lane: no signed-zero normalization; accepted values equal the importer's bit for bit.
-4. Symlinks are followed and CRLF is accepted; a BOM is refused.
+4. Symlinks are followed and CRLF is accepted; one leading UTF-8 BOM is accepted.
 5. `stop_reason` precedence for a list that covers a whole finite space (hook 5).
 6. The settings helper throws `hpo_cli_usage` itself; main.cpp may prefer its own `usage_error`.

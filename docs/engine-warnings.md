@@ -22,14 +22,40 @@ names:
 | bars of another symbol | `symbol_feeds` |
 | facts of the chart's symbol, such as its price step, session and time zone | the file of `--syminfo` |
 
-At the end the runner says how many trials had which warnings, beginning with those of the best
-trial:
+When the engine gives advice about an unnamed market, the runner shows it in full as soon as
+it arrives, after any settings the engine could not use. At the end the market comes first.
+Each warning gets the first sentence of the engine's advice and a count:
 
 ```text
-pineforge-hpo-native: the best trial and 15 others of 16 ran with what the engine warns of: request_bars_not_loaded
+This holds for every set of the search.
+This holds for 3 of 16 sets, the best one among them.
+This holds for 3 of 16 sets, but not for the best one.
 ```
 
-A walk-forward counts its tests in the same way.
+A set counts once per warning, even if many bars triggered it. A continued search includes
+earlier sets when their warnings are available. A walk-forward counts tests instead, for
+example, “This holds for 2 of 4 tests.” For a single test it says “This holds for the test.”
+If the engine supplies no advice, the warning code identifies it. With no warnings there is
+no closing warning line.
+
+If the engine reports that the strategy came from a different or older converter, the
+search shows that notice once, with the closing count. The same advice appears near the
+top of the saved result in `read_first`.
+
+## What the winning score means
+
+The smallest drawdown can come from a setting that never traded. If the best setting closed
+no trades, the runner says so. To compare only settings with a closed trade, add
+`metrics.all.num_trades >= 1` to the constraints. If no scored setting traded at all, the
+runner says that once.
+
+When different settings give the same score throughout the search, check `fixed_inputs`.
+For example, the script may have switched off the stop whose distance you are searching.
+When scores vary, the runner can also name an input that made no difference in the settings
+tried. It needs at least three distinct pairs that differ only in that input, and the score
+and trade count must match in every such pair. It skips this comparison when earlier
+settings are unavailable or the search exceeds the comparison budget. Neither notice changes
+the ranking.
 
 ## In the result
 
@@ -55,11 +81,12 @@ its numbers as texts. In a walk-forward `study.json` has the warnings of a windo
 
 ## What has to be read first
 
-With one warning a best trial can be worth nothing: `session_cut_at_midnight`. If the trading hours
-are cut in two at midnight and the market's evening belongs to the next day, a run counts that
-evening for the wrong day. Then no value of a day, a week or a month in it can be trusted. So the
-result of a search and that of a walk-forward have the engine's sentence on it at the very top as
-well, ahead of every figure:
+Some warnings can change every figure. For example, `session_cut_at_midnight` means that trading
+hours are cut in two at midnight. If the market's evening belongs to the next day, the run counts
+that evening for the wrong day. `market_not_named` explains which market facts the engine needs
+to place bars on the right day. Search and walk-forward results put these warnings, rejected
+settings, skipped rates, recovered prices, changes to market terms and bars outside the named
+hours ahead of every figure:
 
 ```json
 "read_first": ["..."]

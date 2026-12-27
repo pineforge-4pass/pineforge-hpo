@@ -735,24 +735,25 @@ inline void make_folder(const std::filesystem::path& folder) {
     }
 }
 
+inline bool reserved_name(std::string name) {
+    const std::string_view ending(kTemporary);
+    if (name.size() > ending.size() &&
+        name.compare(name.size() - ending.size(), ending.size(), ending) == 0)
+        name.resize(name.size() - ending.size());
+    return name == kStudyFile || own_name(name).has_value();
+}
+
 // Whether writing to `path` would take one of the study's own files: by its name, which the study
 // can also give later, or by a link.
 inline bool is_own_file(const std::filesystem::path& folder, const std::filesystem::path& path) {
-    const auto own = [](std::string name) {
-        const std::string_view ending(kTemporary);
-        if (name.size() > ending.size() &&
-            name.compare(name.size() - ending.size(), ending.size(), ending) == 0)
-            name.resize(name.size() - ending.size());
-        return name == kStudyFile || own_name(name).has_value();
-    };
     std::error_code error;
     const auto parent = path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
-    if (std::filesystem::equivalent(parent, folder, error) && own(path.filename().string()))
+    if (std::filesystem::equivalent(parent, folder, error) && reserved_name(path.filename().string()))
         return true;
     std::filesystem::directory_iterator item(folder, error);
     for (; !error && item != std::filesystem::directory_iterator(); item.increment(error)) {
         std::error_code no_such_file;
-        if (own(item->path().filename().string()) &&
+        if (reserved_name(item->path().filename().string()) &&
             std::filesystem::equivalent(item->path(), path, no_such_file))
             return true;
     }

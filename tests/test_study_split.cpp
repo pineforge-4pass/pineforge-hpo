@@ -933,6 +933,9 @@ void suite(const Path& self, const Path& native, const Path& plugin, const Path&
     // (-1,0,-1) or (1,0,1): old selection chooses error id=1, correct selection chooses id=0.
     // The constraint case makes Length=3 score best but infeasible, with error id=1 next.
     // False pass: clearing feasibility, dropping error rows, or testing a synthetic TrialRecord.
+    const std::string same_score =
+        "pineforge-hpo-native: all settings that were scored gave the same score. Check "
+        "fixed_inputs: the script may have switched off an input you searched.\n";
     for (const std::string direction : {"maximize", "minimize"}) {
         for (const bool constrained : {false, true}) {
             for (const std::string retention : {"all", "best-k", "none"}) {
@@ -957,8 +960,9 @@ void suite(const Path& self, const Path& native, const Path& plugin, const Path&
                 const auto row = run_child(root, label, command,
                     {plugin, manifest, csv, result, stream, proof});
                 require(row.code == 0 && read_file(row.errors) ==
-                            "pineforge-hpo-native: the trial limit covered only 3 of 9 points "
-                            "on the grid\n",
+                            (constrained ? std::string() : same_score) +
+                                "pineforge-hpo-native: the trial limit covered only 3 of 9 points "
+                                "on the grid\n",
                         "selection CLI changed exit/stderr");
                 std::vector<detail::Json> terminal;
                 std::istringstream lines(read_file(stream));
@@ -1026,7 +1030,8 @@ void suite(const Path& self, const Path& native, const Path& plugin, const Path&
          "--fixed-input", "BatchPrefixJitter", "0", "--fixed-input", "ChartBarsTest", "1",
          "--fixed-input", "DelayAtLength", "1", "--fixed-input", "DelayAtLengthMs", "2000"},
         {plugin, manifest, csv, tie_result});
-    require(tie.code == 0 && read_file(tie.errors).empty(), "out-of-order tie changed exit/stderr");
+    require(tie.code == 0 && read_file(tie.errors) == same_score,
+            "out-of-order tie changed exit/stderr");
     const auto tie_document = detail::parse_json(read_file(tie.output));
     const auto& tie_order = detail::field(tie_document, "completion_order").items;
     const auto& tied_trials = detail::field(tie_document, "trials").items;
