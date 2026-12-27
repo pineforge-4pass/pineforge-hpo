@@ -26,6 +26,7 @@
 #include "say.hpp"
 #include "search_summary.hpp"
 #include "sobol_continuation.hpp"
+#include "stop_notice.hpp"
 #include "symbol_feeds.hpp"
 #include "trial_spool.hpp"
 #include "trial_turns.hpp"
@@ -232,11 +233,13 @@ struct TrialRecord {
 };
 
 static_assert(std::atomic<bool>::is_always_lock_free);
-std::atomic<bool> signal_cancelled{false};
+static_assert(std::atomic<int>::is_always_lock_free);
+std::atomic<int> signal_cancelled{0};
 std::atomic<bool> result_publication_started{false};
 
-extern "C" void pfh_request_stop(int) {
-    signal_cancelled.store(true, std::memory_order_relaxed);
+extern "C" void pfh_request_stop(int number) {
+    int none = 0;
+    signal_cancelled.compare_exchange_strong(none, number, std::memory_order_relaxed);
 }
 
 [[noreturn]] void usage_error(const std::string& message) {
@@ -1790,17 +1793,18 @@ public:
         return found == best_.end() ? nullptr : &*found;
     }
 
-    void tell_earlier_winner(const pfh::detail::Json& row) {
+    void remember_earlier_winner(const pfh::detail::Json& row) {
         if (summary_.best_closed == study::kMissingCount)
             summary_.best_closed =
                 study::trade_count(row.find("metrics"), "metrics.all.num_trades");
         const auto* here = best_here();
-        say("best trial " + std::to_string(*best_trial_id) + " from an earlier part: score " +
+        earlier_winner_ =
+            "trial " + std::to_string(*best_trial_id) + " from an earlier part: score " +
             json_number(*best_value) + ", settings " +
             pfh::detail::dump_json(pfh::detail::field(row, "parameters")) +
             (here ? "; best new trial " + std::to_string(here->trial_id) + ": score " +
                         json_number(*here->objective)
-                  : "; no new trial qualified"));
+                  : "; no new trial qualified");
     }
 
     std::optional<std::uint64_t> unique() const {
@@ -1830,6 +1834,55 @@ public:
     }
 
     pfh::detail::TrialSpool* spool() { return spool_ ? &*spool_ : nullptr; }
+
+    // A stop may arrive while the last batch drains. Only call the search short if
+    // there was still work to do. Progress errors have their own diagnostic.
+    void tell_stop(std::optional<std::uint64_t> cardinality, std::string_view reason,
+                   std::optional<std::uint64_t> failed, std::exception_ptr failure) const {
+        const auto requested = requested_trials(options_, cardinality);
+        const auto tried = unique();
+        const bool space_used = cardinality && tried == cardinality;
+        const bool finite_limit = options_.sampler == "grid" ||
+            options_.candidate_policy != pfh::CandidatePolicy::SamplerDefault;
+        if (reason.empty() || failure || (options_.max_trials && completed >= requested) ||
+            (finite_limit && space_used)) {
+            if (!earlier_winner_.empty())
+                say("best " + earlier_winner_);
+            return;
+        }
+
+        std::string line = "Search stopped: " +
+            stop_cause(reason, failed, options_.no_improvement_trials) + ". ";
+        // A grid without an explicit budget asks for every setting. Older trials
+        // can include repeats, and a warm start reports only this part's trials.
+        const bool whole_grid = options_.sampler == "grid" && !options_.max_trials &&
+                                (options_.warm_history || of_study_);
+        auto remaining = requested > completed ? requested - completed : 0;
+        line += "Completed " + std::to_string(completed);
+        if (requested && !whole_grid)
+            line += " of " + std::to_string(requested);
+        line += (requested && !whole_grid ? requested : completed) == 1 ? " trial" : " trials";
+        if (options_.warm_history)
+            line += " in this part";
+        if (whole_grid && tried && cardinality) {
+            remaining = *cardinality - *tried;
+            line += "; " + std::to_string(*tried) + " of " + std::to_string(*cardinality) +
+                    " grid settings tried";
+        } else if (!requested) {
+            line += " (no trial limit)";
+        }
+        line += ". ";
+        if (!earlier_winner_.empty())
+            line += "Best so far: " + earlier_winner_;
+        else if (best_trial_id)
+            line += "Best so far: trial " + std::to_string(*best_trial_id) +
+                    ", score " + json_number(*best_value);
+        else
+            line += "No feasible trial so far";
+        if (options_.warm_history && !ranks_history(options_))
+            line += " in this part";
+        say(line + ". " + continue_search(options_, completed, remaining, space_used));
+    }
 
     void tell_outcome(std::optional<std::uint64_t> cardinality, int best_total) const {
         summary_.tell(best_trial_id, best_total);
@@ -1919,6 +1972,7 @@ private:
     std::vector<TrialRecord> best_;
     static constexpr std::size_t max_error_reasons = 64;
     SearchSummary summary_;
+    std::string earlier_winner_;
     bool many_errors_ = false;
     std::map<std::string, std::uint64_t> errors_;
     std::optional<pfh::detail::TrialSpool> spool_;
@@ -2719,9 +2773,7 @@ pfh::detail::ResultDocument render_results(
     }();
 
     const auto unique_candidates = archive.unique();
-    const std::uint64_t trials_requested =
-        options.max_trials != 0 ? options.max_trials :
-            (options.sampler == "grid" ? finite_cardinality.value_or(0) : 0);
+    const auto trials_requested = requested_trials(options, finite_cardinality);
     const std::uint64_t trials_completed = archive.completed;
     const bool search_space_exhausted =
         finite_cardinality.has_value() && unique_candidates == finite_cardinality;
@@ -4339,12 +4391,14 @@ StudyResult run_study_contexts(
         verify_bound_inputs();
         if (tell_outcome && archive.warm_winner) {
             const auto& parent = *options.warm_history;
-            archive.tell_earlier_winner(parent.trials->record(*archive.warm_winner));
+            archive.remember_earlier_winner(parent.trials->record(*archive.warm_winner));
         }
         callbacks.timeout_publish(document);
         if (auto* spool = archive.spool())
             spool->close();
         runs.end_all();
+        if (tell_outcome)
+            archive.tell_stop(finite_cardinality, stop_reason, std::nullopt, failure);
         callbacks.timeout_exit(failure);
     }, [&](const std::exception& error) {
         runs.end_all();
@@ -4691,7 +4745,7 @@ StudyResult run_study_contexts(
                                              listed, row, make_trial_record(candidate, options),
                                              invalid_report));
         if (tell_outcome)
-            archive.tell_earlier_winner(row);
+            archive.remember_earlier_winner(row);
     } else if (const auto* best = archive.best_here()) {
         set_winner(result, *best);
     }
@@ -4723,6 +4777,8 @@ StudyResult run_study_contexts(
         callbacks.publish(json, statistics);
     if (auto* spool = archive.spool())
         spool->close();
+    if (tell_outcome)
+        archive.tell_stop(finite_cardinality, stop_reason, stop.failed_trial_id, progress_failure);
     if (tell_outcome && stop_reason.empty() && !progress_failure && !archive.out_of_room &&
         !callbacks.cancelled())
         archive.tell_outcome(finite_cardinality, result.best_total_trades);
@@ -5115,7 +5171,7 @@ StudyResult run_in_folder(PreparedStudy& prepared, pfh::study::StudyWriter& fold
                                        rolling ? &log : nullptr);
         if (archive.best_trial_id && archive.best_trial_id != part_winner) {
             const auto& row = folder.study()->best.items.at(0);
-            archive.tell_earlier_winner(row);
+            archive.remember_earlier_winner(row);
             if (options.trials_out == "all")
                 document.end.insert(document.end.rfind("\n}"),
                                     ",\n  \"best_trial\": " + pfh::detail::dump_json(row));
@@ -5138,6 +5194,8 @@ StudyResult run_in_folder(PreparedStudy& prepared, pfh::study::StudyWriter& fold
             if (auto* spool = archive.spool())
                 spool->close();
             runs.end_all();
+            archive.tell_stop(prepared.finite_cardinality, stop_reason, stop.failed_trial_id,
+                              failure);
             callbacks.timeout_exit(failure);
         }
         callbacks.publish(document, {capacity, workers.busy_seconds(), proposal_seconds,
@@ -5155,6 +5213,7 @@ StudyResult run_in_folder(PreparedStudy& prepared, pfh::study::StudyWriter& fold
                            : stop.failed_trial_id || lacked_room  ? 3
                            : archive.best_trial_id                ? 0
                                                                   : 2;
+        archive.tell_stop(prepared.finite_cardinality, stop_reason, stop.failed_trial_id, failure);
         if (stop_reason.empty() && !failure && !lacked_room && !callbacks.cancelled())
             archive.tell_outcome(prepared.finite_cardinality, result.best_total_trades);
         return result;

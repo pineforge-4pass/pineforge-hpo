@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import selectors
+import shlex
 import shutil
 import signal
 import stat
@@ -1437,10 +1438,19 @@ def _failure_output(source: BinaryIO) -> bool:
         return fields
 
     report = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
-    if not isinstance(report, dict) or set(report) != {"schema_version", "ok", "failure"}:
+    if not isinstance(report, dict) or set(report) != {
+        "schema_version",
+        "ok",
+        "failure",
+    }:
         return False
     detail = report["failure"]
-    if not isinstance(detail, dict) or set(detail) != {"origin", "code", "args", "exit_code"}:
+    if not isinstance(detail, dict) or set(detail) != {
+        "origin",
+        "code",
+        "args",
+        "exit_code",
+    }:
         return False
     code = detail["code"]
     return (
@@ -1448,7 +1458,8 @@ def _failure_output(source: BinaryIO) -> bool:
         and detail["origin"] in ("hpo", "engine")
         and (code is None or (isinstance(code, str) and bool(code)))
         and (detail["args"] is None or isinstance(detail["args"], dict))
-        and type(detail["exit_code"]) is int and detail["exit_code"] > 0
+        and type(detail["exit_code"]) is int
+        and detail["exit_code"] > 0
     )
 
 
@@ -2410,6 +2421,7 @@ def _native_process(
 
 # How the runner's own lines begin. The strategy library writes to the same stream.
 _RUNNER_LINE = b"pineforge-hpo-native: "
+_STOP_LINE = _RUNNER_LINE + b"Search stopped: "
 # When the runner goes on for so long behind a line of its own, the line is a note, and the
 # user may want to act on it. What it says at its end comes with the result or the failure.
 _NOTE_SECONDS = 1.0
@@ -2454,7 +2466,12 @@ class _NativeWords:
         return max(self._note_time + _NOTE_SECONDS - time.monotonic(), 0)
 
     def pass_notes_on(self) -> None:
-        notes = [text for text in self.untold if text.startswith(_RUNNER_LINE)]
+        # The wrapper can name its output only after it has saved the result.
+        notes = [
+            text
+            for text in self.untold
+            if text.startswith(_RUNNER_LINE) and not text.startswith(_STOP_LINE)
+        ]
         self.untold = [text for text in self.untold if text not in notes]
         self._note_time = None
         # Where nobody reads standard error any more, the search goes on all the same.
@@ -2822,6 +2839,29 @@ def _part_options(args: argparse.Namespace) -> list[str]:
     return options
 
 
+def _resume_advice(lines: list[str], output: Path) -> list[str]:
+    """Name the published result, never a pipe or a file that wasn't saved."""
+    conditional = "If you saved the result, run again with --warm-start FILE"
+    if not any(conditional in line for line in lines):
+        return lines
+    try:
+        path = output.expanduser()
+        if not path.is_file() or not path.stat().st_size:
+            return lines
+        name = str(path.absolute())
+    except OSError:
+        return lines
+    if not name.isprintable():
+        return lines
+    advice = "Run again with --warm-start " + shlex.quote(name)
+    return [
+        line.replace(conditional, advice, 1)
+        if line.startswith(_STOP_LINE.decode("ascii"))
+        else line
+        for line in lines
+    ]
+
+
 def _run(
     args: argparse.Namespace,
     *,
@@ -2985,6 +3025,8 @@ def _run(
             said = [
                 line for line in completed.stderr.splitlines() if line.startswith(own)
             ]
+            if args.output and args.trials_out in (None, "all"):
+                said = _resume_advice(said, Path(args.output))
             # One of the warnings can say that the figures of the result are wrong.
             warnings = [line for line in said if line.startswith(own + "warning: ")]
             _say(warnings)

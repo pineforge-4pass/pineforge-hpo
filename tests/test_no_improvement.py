@@ -1011,9 +1011,15 @@ class NoImprovementTests(unittest.TestCase):
                         parent["best_value"])
         self.assertEqual(actual[0]["best_trial_id"], parent["best_trial_id"])
         self.assertEqual(actual[0]["best_value"], parent["best_value"])
-        self.assertEqual((actual[1] / "stderr").read_text().splitlines(), [
-            'pineforge-hpo-native: best trial 0 from an earlier part: score 1000, '
-            'settings {"Length":0}; best new trial 12: score 20'])
+        lines = (actual[1] / "stderr").read_text().splitlines()
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("Search stopped: 3 trials without an improvement.", lines[0])
+        count = len(actual[0]["trials"])
+        self.assertIn(f"Completed {count} of 16 trials in this part.", lines[0])
+        self.assertIn('Best so far: trial 0 from an earlier part: score 1000, '
+                      'settings {"Length":0}; best new trial 12: score 20.', lines[0])
+        self.assertIn(f"--warm-start '{actual[1] / 'final.json'}' --max-trials {16 - count} "
+                      "to skip settings already tried.", lines[0])
         self.assertEqual(actual[0]["trials"][:2], reference[0]["trials"][:2])
         for sampler in ("random", "tpe"):
             parent, parent_path = self.run_cli(sampler=sampler, budget=16)

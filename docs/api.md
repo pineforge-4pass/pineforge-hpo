@@ -236,6 +236,13 @@ are `trial_budget_reached`, `search_space_exhausted`, `sampler_stopped`,
 `no_improvement` (enabled patience), `trial_failed` (`--fail-fast`), `cancelled`
 (SIGTERM/SIGINT), `deadline` (study cap), and `trial_timeout`.
 
+When a search stops early, the runner says why, how many trials finished and which trial
+is best so far, if any. To continue a study in a folder, use the same `--study-dir`.
+For a result saved with `--trials-out all`, the runner can suggest `--warm-start` and
+the remaining trial budget. A grid skips settings already tried. Random search makes
+fresh draws, and TPE learns from the saved trials. A result containing only the best
+trials does not preserve the full search history.
+
 Exit codes remain 0 (a feasible best trial), 1 (initialization/I/O failure), and
 2 (no feasible trial); 3 denotes a trial timeout, study wall grace expiry, a failed trial with
 `--fail-fast`, or trials that ended because memory or disk space ran out, regardless of other

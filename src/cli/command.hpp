@@ -10,8 +10,8 @@
 // What main.cpp shares with the native runner's other commands.
 namespace pineforge::hpo::cli {
 
-// SIGTERM and SIGINT set it: start nothing new, keep what is finished.
-extern std::atomic<bool> signal_cancelled;
+// Zero until the first SIGTERM or SIGINT: start nothing new, keep what is finished.
+extern std::atomic<int> signal_cancelled;
 // Set before the first byte of a result goes to standard output.
 extern std::atomic<bool> result_publication_started;
 

@@ -218,7 +218,9 @@ a study has as many trials in a batch as it has workers, and another batch size 
 
 Ctrl-C and SIGTERM end the command after the trials that are running; `--max-wall-seconds`, or
 `execution.timeout_seconds` in the study file, does the same when the time is over. Both keep what
-is finished. For a trial that never returns, another Ctrl-C or SIGTERM, at least one second after
+is finished. If the run stops early, the runner counts completed window tests across the
+requested modes. Run again with the same `--output-dir` to resume.
+For a trial that never returns, another Ctrl-C or SIGTERM, at least one second after
 the first, makes the Python command kill its runner. A command that was killed loses only the window
 it was in. A signal that was ignored when the command started stays ignored, as Ctrl-C is for the
 background jobs of a script.

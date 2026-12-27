@@ -5,6 +5,7 @@
 #include "json_object.hpp"
 #include "moment.hpp"
 #include "say.hpp"
+#include "stop_notice.hpp"
 #include "trial_spool.hpp"
 #include "walk_account.hpp"
 #include "walk_calendar.hpp"
@@ -347,6 +348,7 @@ private:
     std::string document();
     std::string write_document();
     bool document_is_due() const;
+    void tell_stop() const;
     void publish();
     [[noreturn]] void leave_out_of_time(const std::string& reason);
     [[noreturn]] void leave_broken(const std::exception& error);
@@ -525,6 +527,31 @@ void WalkForward::take_window(ModeRun& mode, const std::string& text) {
     mode.account.end_window(window);
 }
 
+void WalkForward::tell_stop() const {
+    // Each mode has its own test.json, including windows kept from an earlier run.
+    std::size_t finished = 0;
+    for (const auto& mode : modes_)
+        finished += mode.finished;
+    const auto total = plan_.windows.size() * modes_.size();
+    if (finished == total)
+        return;
+
+    std::string line = "Walk-forward stopped";
+    if (open_mode_)
+        line = "Walk-forward: window " + std::to_string(open_index_ + 1) + " of " +
+               std::to_string(plan_.windows.size()) + " (" + open_mode_->name + ") broke off";
+    // For an exception the caller prints the error itself once.
+    if (stop_reason_ == "trial_failed" && failure_ != "null")
+        line += ": the test failed (--fail-fast)";
+    else if (!stop_reason_.empty())
+        line += ": " + stop_cause(stop_reason_, failed_trial_id_);
+    line += ". " + std::to_string(finished) + " of " + std::to_string(total) +
+            " window tests finished";
+    if (modes_.size() > 1)
+        line += " across both modes";
+    say(line + ". Run again with the same --output-dir to resume.");
+}
+
 int WalkForward::run() {
     bool ended = false;
     try {
@@ -539,11 +566,9 @@ int WalkForward::run() {
         print_document(std::move(document));
     } catch (const std::exception& error) {
         // Where nobody takes the printed document, the one in the folder is still right.
+        tell_stop();
         if (ended)
             throw;
-        if (open_mode_)
-            say("window " + std::to_string(open_index_ + 1) + " of " +
-                std::to_string(plan_.windows.size()) + " (" + open_mode_->name + ") broke off");
         status_ = "incomplete";
         failure_ = error_json(error);
         try {
@@ -566,6 +591,8 @@ int WalkForward::run() {
         say("memory or disk space ran out in " + std::to_string(out_of_room) +
             (out_of_room == 1 ? " window" : " windows") +
             "; trials that ended so are not ranked, and a test that ended so is not traded");
+    if (status_ == "incomplete")
+        tell_stop();
     if (out_of_room != 0 || (!stop_reason_.empty() && stop_reason_ != "cancelled"))
         return 3;
     const bool feasible = std::any_of(modes_.begin(), modes_.end(),
@@ -750,12 +777,14 @@ void WalkForward::leave_out_of_time(const std::string& reason) {
     } catch (const std::exception& error) {
         leave_broken(error);
     }
+    tell_stop();
     planner_folder_->remove();
     ::_exit(3);
 }
 
 void WalkForward::leave_broken(const std::exception& error) {
     say(error.what());
+    tell_stop();
     if (!result_publication_started.load())
         std::cout << detail::failure_document(error, 3);
     std::cout.flush();
