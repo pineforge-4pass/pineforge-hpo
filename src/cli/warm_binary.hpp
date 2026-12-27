@@ -606,9 +606,9 @@ inline WarmHistory load_warm_history(const std::filesystem::path& path,
                                      const SearchSpace& space, const Json& recorded,
                                      const ContinuationDataContext* data_context = nullptr,
                                      const std::filesystem::path& output = {},
-                                     bool overwritten = false) {
+                                     bool overwritten = false, bool* feed_difference = nullptr) {
     if (path.empty() || !binary_warm_file(path))
-        return load_json_warm_history(path, space, recorded, data_context, output);
+        return load_json_warm_history(path, space, recorded, data_context, output, feed_difference);
     try {
         WarmHistory history;
         auto source = std::make_shared<BinaryWarmSource>(path, space, recorded, data_context,

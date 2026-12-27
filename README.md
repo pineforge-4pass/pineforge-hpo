@@ -3,14 +3,18 @@
 Native hyperparameter optimization for PineForge strategies.
 
 `pineforge-hpo` compiles a PineScript strategy once, then runs parameter trials in a
-parallel C++ hot loop. It supports exhaustive search, reproducible random search, dlib
-global optimization, and a native Tree-structured Parzen Estimator (TPE). Objective
-functions can combine PineForge backtest metrics with arithmetic expressions and
-constraints.
+parallel C++ hot loop. It supports exhaustive search, reproducible random search, Sobol
+sequences, lists of candidates, dlib global optimization, and a native Tree-structured
+Parzen Estimator (TPE). Objective functions can combine PineForge backtest metrics with
+arithmetic expressions and constraints.
 
 > **Project status: alpha.** The single-strategy path supports Linux and macOS. The public
 > C++ model includes portfolio observations and custom-objective
 > contracts, but multiple-strategy shared-account execution is not implemented yet.
+
+**What can go wrong in a search today, and what helps until it is fixed:**
+[the public list](https://github.com/pineforge-4pass/pineforge-hpo/issues/199). Its first row can
+cost you a file.
 
 ## Why pineforge-hpo?
 
@@ -46,6 +50,139 @@ subclass, and it does not move transpiler or optimizer behavior into
 `pineforge-engine`.
 
 ## Quick start
+
+### From the image, nothing to build
+
+The public image of PineForge has the optimizer in it, with everything that it needs. You only
+need [Docker](https://docs.docker.com/get-docker/). The blocks are for the terminal of Linux, of a
+Mac, or of WSL on Windows. This one makes a folder, fetches a small strategy and a made-up week of
+prices, and writes a study that tries 27 settings. You need it once; files of these names that are
+there already stay as they are.
+
+```bash
+mkdir -p pineforge-search/out && cd pineforge-search
+[ -e strategy.pine ] || curl -fsSL -o strategy.pine https://raw.githubusercontent.com/pineforge-4pass/pineforge-engine/main/tutorial/macd/strategy.pine
+[ -e ohlcv.csv ] || curl -fsSL -o ohlcv.csv https://raw.githubusercontent.com/pineforge-4pass/pineforge-engine/main/tutorial/data/made_up_15m_7d.csv
+[ -e study.json ] || cat > study.json <<'JSON'
+{
+  "schema_version": 1,
+  "mode": "single_strategy",
+  "strategies": [{
+    "id": "macd", "source": "strategy.pine", "datasets": ["prices"],
+    "fixed_inputs": {}, "strategy_overrides": {},
+    "search_space": {
+      "Fast Length": {"kind": "integer", "low": 8, "high": 16, "step": 4},
+      "Slow Length": {"kind": "integer", "low": 20, "high": 32, "step": 6},
+      "Signal Length": {"kind": "integer", "low": 5, "high": 13, "step": 4}
+    }
+  }],
+  "datasets": [{
+    "id": "prices", "ohlcv": "ohlcv.csv", "input_tf": "15", "chart_timezone": "UTC"
+  }],
+  "objective": {
+    "kind": "expression", "direction": "maximize",
+    "expression": "metrics.all.net_profit", "constraints": ["metrics.all.num_trades >= 5"],
+    "nan_policy": "fail_trial", "division_by_zero": "fail_trial"
+  },
+  "sampler": {"kind": "grid", "seed": 1, "trials": 100000},
+  "execution": {"workers": 4, "isolation": "threads"}
+}
+JSON
+```
+
+This is the search. It writes `out/result.json`. Type it again whenever you have changed something:
+
+```bash
+docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+  -v "$PWD:/work:ro" -v "$PWD/out:/out" -w /work \
+  ghcr.io/pineforge-4pass/pineforge-release hpo run study.json \
+  --output /out/result.json --trials-file /out/trials.jsonl > /dev/null
+```
+
+The folder is handed in read-only, all but `out`, so no slip can write over your files. A long
+search says nothing until it ends. From about ten seconds on, when the script is compiled,
+`out/trials.jsonl` has a line for every finished trial, and `wc -l out/trials.jsonl` says how far it
+is. Ctrl-C ends the search and keeps what is done.
+
+For a strategy of your own put your two files into this folder under the same names, and change
+these lines of `study.json`:
+
+- `search_space`: the names are the titles of the script's inputs, word for word. An input that
+  should have another value than in the script, and always the same, goes into `fixed_inputs`.
+- `input_tf`: the timeframe of your price file, `"5"`, `"60"` for hours, `"D"` for days. The file
+  has the columns `timestamp` (milliseconds since 1970), `open`, `high`, `low`, `close` and
+  `volume`.
+- `trials` is a limit. A grid ends by itself when all its points are tried.
+
+[StudySpec](docs/study-spec.md) has everything else.
+
+The next block prints the best settings. It writes all trials as a table, `out/trials.csv`, and
+into `out/best.env` what a backtest needs to be the run of these settings:
+
+```bash
+docker run --rm -i --user "$(id -u):$(id -g)" \
+  -v "$PWD:/work:ro" -v "$PWD/out:/out" -w /work --entrypoint python3 \
+  ghcr.io/pineforge-4pass/pineforge-release - <<'PY'
+import csv, json, os
+
+if os.path.exists("/out/best.env"):
+    os.remove("/out/best.env")
+study = json.load(open("study.json", encoding="utf-8"))
+strategy, prices = study["strategies"][0], study["datasets"][0]
+for name in ("study.json", strategy["source"], prices["ohlcv"]):
+    if os.path.getmtime(name) > os.path.getmtime("/out/result.json"):
+        raise SystemExit(name + " is newer than out/result.json: type the search again, and look at what it says")
+result = json.load(open("/out/result.json", encoding="utf-8"))
+trials = result.get("warm_start_trials", []) + result["trials"]
+names = list(trials[0]["parameters"])
+with open("/out/trials.csv", "w", newline="", encoding="utf-8") as out:
+    table = csv.writer(out)
+    table.writerow(["trial", "score", *names])
+    for trial in trials:
+        table.writerow([trial["trial_id"], trial["objective"],
+                        *(trial["parameters"][name] for name in names)])
+good = [trial for trial in trials if trial["status"] == "ok" and trial["feasible"]]
+if not good:
+    raise SystemExit(next((trial["error"] for trial in trials if trial["error"]), "no setting met the constraints"))
+better = max if study["objective"]["direction"] == "maximize" else min
+best = better(good, key=lambda trial: trial["objective"])
+print("score", best["objective"], "with", json.dumps(best["parameters"]))
+
+text = lambda values: json.dumps({name: value if isinstance(value, str) else json.dumps(value)
+                                  for name, value in values.items()})
+with open("/out/best.env", "w", encoding="utf-8") as out:
+    print("PINEFORGE_INPUTS=" + text({**strategy.get("fixed_inputs", {}), **best["parameters"]}), file=out)
+    print("PINEFORGE_OVERRIDES=" + text(strategy.get("strategy_overrides", {})), file=out)
+    print("PINEFORGE_INPUT_TF=" + prices["input_tf"], file=out)
+    print("PINEFORGE_SCRIPT_TF=" + prices.get("script_tf", prices["input_tf"]), file=out)
+    print("PINEFORGE_CHART_TZ=" + prices.get("chart_timezone", "UTC"), file=out)
+    if "trade_start_ms" in prices:
+        print("PINEFORGE_TRADE_START_MS=" + str(prices["trade_start_ms"]), file=out)
+PY
+```
+
+And this one plays them in a backtest, for the curve and the list of trades. The search here looks
+for the largest net profit, so the backtest's net profit is its score:
+
+```bash
+docker run --rm --env-file out/best.env \
+  -v "$PWD/strategy.pine:/in/strategy.pine:ro" -v "$PWD/ohlcv.csv:/in/ohlcv.csv:ro" \
+  ghcr.io/pineforge-4pass/pineforge-release > out/report.json
+```
+
+[The image's guide](https://github.com/pineforge-4pass/pineforge-release#readme) shows
+`report.json` as a page. It also says how to name the market that your prices come from, in a file
+`market.json`. Give that file to both: to the search as `--syminfo market.json`, to the backtest
+with `-v "$PWD/market.json:/in/market.json:ro" -e PINEFORGE_SYMINFO=/in/market.json`.
+
+- The best settings have seen every bar of the file. How a search does on bars that it hasn't seen,
+  a [walk-forward](docs/native-walkforward.md) shows. It is newer than 2.0.2;
+  `docker run --rm ghcr.io/pineforge-4pass/pineforge-release hpo --help` says whether your image
+  has it.
+- This page and `docs/` describe the source as it stands here. The image has the
+  [last release](https://github.com/pineforge-4pass/pineforge-hpo/releases/latest).
+
+The rest of this section builds the optimizer from its source.
 
 ### Prerequisites
 
@@ -511,6 +648,12 @@ engine 2.0.0 gives some strategies other trades than 1.16.0: TPE would learn fro
 the new engine does not give, and grid and random would skip the combinations that the old one
 tried. The result's `strategies` names the versions.
 
+With a complete result, `run --warm-start` checks the prices, script and scoring settings
+before using the older trials. Exit 4 names what changed. Start a new study if the scores
+would no longer be comparable. Older results, trials files and binary histories lack this
+record: the runner says so and leaves that check to you. See
+[Continuation and space identity](docs/study-spec.md#continuation-and-space-identity-050).
+
 `pineforge-hpo run` accepts `--trials-out all|best-k|none` and `--best-k N`
 (default 10); omitted flags preserve all-trial retention.
 
@@ -522,6 +665,13 @@ the same flag. Warm trials never appear on the progress descriptor or in the new
 trials file; trial IDs start after the parent's highest ID. Results record the source
 file SHA-256, warm counts, and a versioned `space_hash` independent of HPO versions,
 compiler identity, and dependency pins.
+
+With a JSON or JSONL parent and `--trials-out all` (the default), `best_trial_id` and
+`best_value` cover `warm_start_trials` and `trials` together. Equal scores go to the
+lower trial ID. If an earlier trial wins, the runner prints its score and settings
+and names the best new trial, if any. With a binary parent, `best-k` or `none`, a run
+without a study folder reports the best of the new trials only. Patience still starts
+anew on each `--warm-start`.
 
 Grid skips tried combinations in its original order. Random derives a deterministic
 stream from `(seed, warm trial count)` and rejects parent points. TPE restores finite
@@ -807,9 +957,12 @@ Implemented today:
 
 - one Pine strategy and one OHLCV dataset per executable study;
 - integer, real, Boolean, categorical, stepped, and supported log dimensions;
-- grid, seeded random, dlib global, and native TPE samplers;
-- parallel thread execution over independent strategy handles;
+- grid, seeded random, Sobol, dlib global, and native TPE samplers, and ordered lists of candidates;
+- trials side by side over independent strategy handles, on Linux each run in a process of its own;
 - worker-independent logical batches, optional fixed-lag pipelining, and prefix pruning;
+- a study in a folder of its own, made in as many parts as you like, and going on from an earlier
+  result;
+- a study over chosen days, with the bars before them as a warm-up;
 - expression objectives, comparison constraints, runtime inputs, and runtime strategy
   overrides;
 - walk-forward over one price file, with a training window that moves along or one that grows;

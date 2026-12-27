@@ -387,14 +387,20 @@ inline bool symbol_feeds_deferred(const Json& current) {
     return deferred && deferred->kind == Json::Kind::Bool && deferred->value == "true";
 }
 
-inline void validate_symbol_feeds_identity(const Json* parent, const Json& current) {
+inline void validate_symbol_feeds_identity(const Json* parent, const Json& current,
+                                           bool* difference = nullptr) {
     if (symbol_feeds_deferred(current))
         return;
     if (symbol_feeds_identity(parent, true) !=
-        symbol_feeds_identity(current.find("symbol_feeds"), true))
+        symbol_feeds_identity(current.find("symbol_feeds"), true)) {
+        if (difference) {
+            *difference = true;
+            return;
+        }
         throw TypedHpoError<std::runtime_error>(
             "hpo_study_spec_invalid", {{"reason", "study"}},
             "symbol feeds differ from parent (facts or feed values)");
+    }
 }
 
 inline Json space_from_spec(const Json& spec) {
@@ -887,8 +893,11 @@ struct WarmHistory {
     std::uint64_t feasible = 0;
     std::uint64_t next_id = 0;
     std::optional<ContinuationDataContext> data_context;
+    Json engine_warnings;
+    std::string warning_best_id;
     // The builds of the strategy that a complete result names, as it has them (strategy_builds.hpp).
     std::optional<Json> strategies;
+    std::optional<Json> scoring_identity;
     // Whether the parent says which window its trials had: a complete result does, rows alone and
     // the binary form don't. And the window's start and end, if they had one.
     bool tells_window = false;
@@ -905,7 +914,8 @@ struct WarmHistory {
 // `path` is the parent's own, for a study file that it names; its text is not read from there.
 inline WarmHistory admit_json_parent(JsonParent parent, const std::filesystem::path& path,
                                      const SearchSpace& space, const Json& current_space,
-                                     const ContinuationDataContext* data_context = nullptr) {
+                                     const ContinuationDataContext* data_context = nullptr,
+                                     bool* feed_difference = nullptr) {
     WarmHistory history;
     if (data_context)
         history.data_context = *data_context;
@@ -923,6 +933,14 @@ inline WarmHistory admit_json_parent(JsonParent parent, const std::filesystem::p
             }
             if (const auto* builds = document->find("strategies"))
                 history.strategies = *builds;
+            if (const auto* warnings = document->find("engine_warnings")) {
+                history.engine_warnings = *warnings;
+                if (const auto* best = document->find("best_trial_id");
+                    best && best->kind == Json::Kind::Number)
+                    history.warning_best_id = best->value;
+            }
+            if (const auto* scoring = document->find("scoring_identity"))
+                history.scoring_identity = *scoring;
             history.tells_window = true;
             const auto* applied = document->find("applied_runtime");
             if (const auto* window = applied ? applied->find("window") : nullptr)
@@ -1000,19 +1018,26 @@ inline WarmHistory admit_json_parent(JsonParent parent, const std::filesystem::p
         if (parent_space)
             for (const auto& item : field(field(*parent_space, "objective"), "constraints").items)
                 history.constraints.push_back(item.text());
+        if (!history.scoring_identity)
+            feed_difference = nullptr;
         if (parent_space && (!data_context || parent_space->find("symbol_feeds")))
-            validate_symbol_feeds_identity(parent_space->find("symbol_feeds"), current_space);
+            validate_symbol_feeds_identity(parent_space->find("symbol_feeds"), current_space,
+                                           feed_difference);
         if (document && document->kind == Json::Kind::Object) {
             if (const auto* runtime = document->find("applied_runtime")) {
                 if (!data_context || runtime->find("symbol_feeds"))
-                    validate_symbol_feeds_identity(runtime->find("symbol_feeds"), current_space);
+                    validate_symbol_feeds_identity(runtime->find("symbol_feeds"), current_space,
+                                                   feed_difference);
             }
             if (const auto* digest = document->find("runtime_sha256");
                 digest && !symbol_feeds_deferred(current_space)) {
-                if (digest->text() != symbol_feeds_identity(current_space.find("symbol_feeds")))
-                    throw TypedHpoError<std::runtime_error>(
-                        "hpo_study_spec_invalid", {{"reason", "study"}},
-                        "symbol feeds differ from parent (runtime_sha256)");
+                if (digest->text() != symbol_feeds_identity(current_space.find("symbol_feeds"))) {
+                    if (!feed_difference)
+                        throw TypedHpoError<std::runtime_error>(
+                            "hpo_study_spec_invalid", {{"reason", "study"}},
+                            "symbol feeds differ from parent (runtime_sha256)");
+                    *feed_difference = true;
+                }
             }
         }
         if (parent_space && document)
@@ -1036,7 +1061,8 @@ inline WarmHistory admit_json_parent(JsonParent parent, const std::filesystem::p
                     "hpo_study_spec_invalid", {{"reason", "study"}},
                     "search space or objective differs (space_hash)");
             if (recorded && (!data_context || recorded->find("symbol_feeds")))
-                validate_symbol_feeds_identity(recorded->find("symbol_feeds"), current_space);
+                validate_symbol_feeds_identity(recorded->find("symbol_feeds"), current_space,
+                                               feed_difference);
             verify_hash(record);
             const auto status = field(record, "status").text();
             const auto state = std::find(warm_states.begin(), warm_states.end(), status);
@@ -1130,7 +1156,8 @@ inline WarmHistory admit_json_parent(JsonParent parent, const std::filesystem::p
 inline WarmHistory load_json_warm_history(const std::filesystem::path& path,
                                           const SearchSpace& space, const Json& current_space,
                                           const ContinuationDataContext* data_context = nullptr,
-                                          const std::filesystem::path& output = {}) {
+                                         const std::filesystem::path& output = {},
+                                         bool* feed_difference = nullptr) {
     if (path.empty()) {
         WarmHistory history;
         if (data_context)
@@ -1139,7 +1166,7 @@ inline WarmHistory load_json_warm_history(const std::filesystem::path& path,
     }
     try {
         return admit_json_parent(parse_json_parent(read_json_parent(path, output), space), path,
-                                 space, current_space, data_context);
+                                 space, current_space, data_context, feed_difference);
     } catch (const WarmStartError&) {
         throw;
     } catch (const WorkFileError&) {

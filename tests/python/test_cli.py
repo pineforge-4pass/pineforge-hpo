@@ -1791,6 +1791,264 @@ class CliTests(unittest.TestCase):
             if path.is_file()
         }
 
+    def _assert_output_refused(
+        self, arguments: list[str], option: str, other: Path | None = None
+    ) -> None:
+        before = self._tree_bytes()
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+            mock.patch("pineforge_hpo.cli.ArtifactBuilder") as builder,
+            mock.patch("pineforge_hpo.cli._run_native") as run,
+            mock.patch("pineforge_hpo.cli._native_process") as process,
+            mock.patch("pineforge_hpo.cli.subprocess.run") as forward,
+        ):
+            builder.return_value.build.return_value = self._artifact()
+            run.side_effect = native_completion(
+                subprocess.CompletedProcess([], 0, stdout='{"ok":true,"trials":[]}')
+            )
+            forward.return_value = subprocess.CompletedProcess([], 0)
+            status = main(arguments)
+        self.assertEqual(self._tree_bytes(), before)
+        self.assertEqual(status, 1, stderr.getvalue())
+        failure = json.loads(stdout.getvalue())["failure"]
+        self.assertEqual(failure["code"], "hpo_cli_usage", stderr.getvalue())
+        self.assertEqual(failure["exit_code"], 1)
+        self.assertIn(option, stderr.getvalue())
+        self.assertIn(arguments[arguments.index(option) + 1], stderr.getvalue())
+        if other is not None:
+            self.assertIn(str(other), stderr.getvalue())
+        builder.assert_not_called()
+        run.assert_not_called()
+        process.assert_not_called()
+        forward.assert_not_called()
+
+    def test_output_alias_run_inputs(self) -> None:
+        link = self.root / "latest.csv"
+        link.symlink_to(self.data.name)
+        hardlink = self.root / "copy.pine"
+        hardlink.hardlink_to(self.source)
+        market = self.root / "market.json"
+        market.write_text("{}", encoding="utf-8")
+        calendar = self._session_calendar()
+        for option, path in (
+            ("--output", self.data),
+            ("--trials-file", link),
+            ("--output", hardlink),
+            ("--trials-file", self.study_path),
+            ("--output", market),
+            ("--trials-file", calendar),
+        ):
+            with self.subTest(option=option, path=path):
+                arguments = self._run_arguments(
+                    "--syminfo",
+                    str(market),
+                    "--session-calendar",
+                    str(calendar),
+                    option,
+                    str(path),
+                )
+                original = self.source if path == hardlink else path.resolve()
+                self._assert_output_refused(arguments, option, original)
+
+    def test_output_alias_binary_finer_bars_and_candidates(self) -> None:
+        chart = self.root / "bars.bin"
+        sidecar = self.root / "bars.bin.json"
+        candidates = self.root / "list.json"
+        chart.write_bytes(b"binary bars")
+        sidecar.write_text("{}", encoding="utf-8")
+        candidates.write_text('[{"Length":2,"Threshold":0.5}]', encoding="utf-8")
+        self._write_study(
+            datasets=[
+                {
+                    "id": "bars",
+                    "ohlcv_bin": chart.name,
+                    "input_tf": "5",
+                    "aux_security_feed": self.data.name,
+                    "aux_security_input_tf": "1",
+                }
+            ],
+            sampler={
+                "kind": "candidates",
+                "seed": 7,
+                "trials": 1,
+                "config": {"candidates_file": candidates.name},
+            },
+        )
+        for path in (chart, sidecar, self.data, candidates):
+            with self.subTest(path=path):
+                self._assert_output_refused(
+                    self._run_arguments("--output", str(path)), "--output"
+                )
+
+    def test_output_alias_precompiled_strategy(self) -> None:
+        artifact = self._precompiled_run_artifact()
+        for field in ("plugin", "manifest"):
+            with self.subTest(field=field):
+                self._assert_output_refused(
+                    self._run_arguments("--trials-file", str(artifact[field])),
+                    "--trials-file",
+                )
+
+    def test_output_alias_other_output_before_either_exists(self) -> None:
+        result = self.root / "new" / "result"
+        alias = self.root / "linked"
+        alias.symlink_to(result.parent, target_is_directory=True)
+        self._assert_output_refused(
+            self._run_arguments(
+                "--output", str(result), "--trials-file", str(alias / "result")
+            ),
+            "--trials-file",
+        )
+        self.assertFalse(result.parent.exists())
+
+    def test_output_alias_existing_outputs_with_different_names(self) -> None:
+        result = self.root / "result.json"
+        result.write_bytes(b"older result")
+        rows = self.root / "trials.jsonl"
+        rows.hardlink_to(result)
+        self._assert_output_refused(
+            self._run_arguments("--output", str(result), "--trials-file", str(rows)),
+            "--trials-file",
+        )
+
+    def test_output_alias_selected_feed_index_and_its_bars(self) -> None:
+        folder = self.root / "feeds"
+        folder.mkdir()
+        index = folder / "index.json"
+        other = folder / "other.csv"
+        daily = self.root / "daily.csv"
+        for path in (other, daily):
+            path.write_bytes(self.data.read_bytes())
+        document = {
+            "symbols": {"TEST:OTHER": {"feeds": {"1": other.name}}},
+            "own_feeds": {"1D": "../daily.csv"},
+        }
+        index.write_text(json.dumps(document), encoding="utf-8")
+        self._write_study(symbol_feeds="feeds/index.json")
+        for path in (index, other, daily):
+            with self.subTest(path=path):
+                self._assert_output_refused(
+                    self._run_arguments("--trials-file", str(path)), "--trials-file"
+                )
+
+        self._write_study(symbol_feeds={"symbols": {}, "own_feeds": {"1D": daily.name}})
+        self._assert_output_refused(
+            self._run_arguments("--output", str(daily)), "--output"
+        )
+        self._assert_output_refused(
+            self._run_arguments("--symbol-feeds", str(index), "--output", str(other)),
+            "--output",
+        )
+
+    def test_output_alias_warm_encode(self) -> None:
+        history = self.root / "rows.jsonl"
+        history.write_text('{"trial_id":1}\n', encoding="utf-8")
+        feed = self.root / "daily.csv"
+        feed.write_bytes(self.data.read_bytes())
+        self._write_study(symbol_feeds={"symbols": {}, "own_feeds": {"1D": feed.name}})
+        for path in (history, self.study_path, feed):
+            with self.subTest(path=path):
+                self._assert_output_refused(
+                    [
+                        "warm-encode",
+                        "--native",
+                        str(self.native),
+                        "--spec",
+                        str(self.study_path),
+                        "--input",
+                        str(history),
+                        "--output",
+                        str(path),
+                    ],
+                    "--output",
+                )
+
+    def test_output_alias_study_folder_and_export(self) -> None:
+        folder = self.root / "parts"
+        folder.mkdir()
+        rows = folder / "rows-0-2.pfr"
+        rows.write_bytes(b"saved trials")
+        alias = self.root / "export.jsonl"
+        alias.hardlink_to(rows)
+        self._assert_output_refused(
+            self._run_arguments(
+                "--study-dir", str(folder), "--trials-file", str(alias)
+            ),
+            "--trials-file",
+        )
+        self._assert_output_refused(
+            [
+                "study",
+                "--native",
+                str(self.native),
+                "export",
+                str(folder),
+                "--from",
+                "1",
+                "--output",
+                str(alias),
+            ],
+            "--output",
+        )
+
+    def test_output_alias_implicit_study_and_walk_forward_files(self) -> None:
+        from pineforge_hpo import prepare_run
+
+        self._assert_output_refused(
+            self._run_arguments("--study-dir", str(self.root)), "--study-dir"
+        )
+        self._write_study(walk_forward={"train": {"days": 10}, "test": {"days": 5}})
+        folder = self.root / "walk"
+        folder.mkdir()
+        (folder / "walk-forward.json").hardlink_to(self.data)
+        self._assert_output_refused(self._walk_arguments(), "--output-dir")
+        with (
+            mock.patch("pineforge_hpo.cli.ArtifactBuilder") as builder,
+            self.assertRaisesRegex(CliError, "--output-dir"),
+        ):
+            prepare_run(
+                self.study_path, self.root, native=self.native, output_dir=folder
+            )
+        builder.assert_not_called()
+
+    @mock.patch("pineforge_hpo.cli._run_native")
+    def test_output_alias_can_replace_warm_start(self, run: mock.Mock) -> None:
+        from pineforge_hpo.continuation import recorded_space
+
+        self._write_study(symbol_feeds="unused.json")
+        self._precompiled_run_artifact()
+        selected = self.root / "selected.json"
+        selected.write_text('{"symbols":{}}', encoding="utf-8")
+        parent = self.root / "parent.jsonl"
+        row = {
+            "trial_id": 7,
+            "status": "ok",
+            "feasible": True,
+            "objective": 1.0,
+            "parameters": {"Length": 2, "Threshold": 0.5},
+            "space": recorded_space(load_study_spec(self.study_path)),
+        }
+        parent.write_text(json.dumps(row) + "\n", encoding="utf-8")
+        command = self._run_argv(
+            run,
+            "--symbol-feeds",
+            str(selected),
+            "--warm-start",
+            str(parent),
+            "--output",
+            str(parent),
+            "--trials-file",
+            str(self.root / "new.jsonl"),
+        )
+        self.assertEqual(
+            command[command.index("--warm-start") + 1], str(parent.resolve())
+        )
+        self.assertEqual(
+            json.loads(parent.read_bytes())["study"], str(self.study_path.resolve())
+        )
+
     @mock.patch("pineforge_hpo.cli._run_native")
     @mock.patch("pineforge_hpo.cli.ArtifactBuilder")
     def test_run_forwards_chart_symbol_metadata_to_native(

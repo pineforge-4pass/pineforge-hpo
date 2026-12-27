@@ -275,6 +275,13 @@ class StudyWindowTests(unittest.TestCase):
         plain = self.kept("plain.json", "--max-trials", 2)
         sobol = self.kept("sobol.json", *SOBOL, *WINDOW)
         self.study(*SOBOL, *WINDOW, "--warm-start", sobol)
+        changed = self.run_native(*SOBOL, *LATER, "--chart-timezone", "Asia/Taipei",
+                                  "--warm-start", sobol)
+        self.assertEqual(changed.returncode, 4, changed.stderr)
+        self.assertIn("window", changed.stderr)
+        self.assertIn("chart_timezone", changed.stderr)
+        self.assertIn("new study", changed.stderr)
+        self.assertNotIn("trials file", changed.stderr)
 
         def words(options) -> str:
             return f"the window from {options[1]} to {options[3]}" if options else "no window"

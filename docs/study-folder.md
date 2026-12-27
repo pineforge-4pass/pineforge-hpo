@@ -75,7 +75,10 @@ The result keeps its form. The best trial, the best value, `trials_completed`, t
 points are those of the whole study, and `trials_requested` counts from its beginning. These members
 say something else than without a folder:
 
-- `trials` holds only the rows of this part with `--trials-out all`. With `best-k` and `none` the
+- `trials` holds only the rows of this part with `--trials-out all`. If the winner is from an
+  earlier part, `best_trial` then gives its whole row as shown by `study info`. The runner prints
+  its number, score and settings and names the best new trial if there is one.
+  With `best-k` and `none` the
   best rows are those of the whole study. It keeps 100 of them, or as many as the part asks for with
   a larger `--best-k`. If a later part asks for more than the study has kept, it gets only those
   that are certainly the best ones, and these can be fewer than `best_k` says.

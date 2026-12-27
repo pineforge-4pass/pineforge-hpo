@@ -54,14 +54,20 @@ inline constexpr const char* kOptimizer = "pineforge_hpo_version";
 // The converter that has made the C++ of a library. The manifest beside the library names it, if
 // it is the manifest of just this build: the one with this key, or else with this sum.
 inline std::string converter_version(const std::filesystem::path& library, const std::string& key,
-                                     const std::string& library_sum) {
+                                     const std::string& library_sum, detail::Json* script) {
     using detail::field;
     try {
-        const auto manifest =
-            detail::parse_json(detail::read_document(library.parent_path() / "manifest.json"));
-        if (key.empty() ? field(manifest, "plugin_sha256").text() == library_sum
-                        : field(manifest, "artifact_key").text() == key)
-            return field(field(field(manifest, "request_identity"), "codegen"), "version").text();
+        const auto text = detail::read_document(library.parent_path() / "manifest.json");
+        const auto manifest = detail::parse_json(text, text.size());
+        if (key.empty() ? field(manifest, "plugin_sha256").text() != library_sum
+                        : field(manifest, "artifact_key").text() != key)
+            return kUnknownVersion;
+        const auto& request = field(manifest, "request_identity");
+        const auto* source = request.find("source_sha256");
+        if (script && source && source->kind == detail::Json::Kind::String &&
+            detail::sobol_is_sha256_hex(source->value))
+            script->members["source_sha256"] = *source;
+        return field(field(request, "codegen"), "version").text();
     } catch (const std::exception&) {
         // A library without such a manifest can run all the same.
     }
@@ -71,7 +77,8 @@ inline std::string converter_version(const std::filesystem::path& library, const
 // The strategy that counts the trials of this run, and the version of the optimizer that runs it.
 // The sum of a library takes some hundredths of a second, so a short search has it only where no
 // key names the build.
-inline detail::Json strategy_json(const cli::PreparedStudy& prepared, bool with_sum = true) {
+inline detail::Json strategy_json(const cli::PreparedStudy& prepared, bool with_sum = true,
+                                  detail::Json* script = nullptr) {
     using detail::Json;
     const auto& library = prepared.options.strategy;
     const auto& key = prepared.options.artifact_key;
@@ -86,7 +93,9 @@ inline detail::Json strategy_json(const cli::PreparedStudy& prepared, bool with_
     out.members["artifact_key"] = key.empty() ? Json{} : Json::string(key);
     out.members["library_sha256"] = sum.empty() ? Json{} : Json::string(sum);
     out.members["engine"] = Json::string(engine);
-    out.members["codegen"] = Json::string(converter_version(library, key, sum));
+    out.members["codegen"] = Json::string(converter_version(library, key, sum, script));
+    if (script && script->members.empty())
+        script->members["library_sha256"] = Json::string(sum.empty() ? file_sum(library) : sum);
     out.members[kOptimizer] = Json::string(PINEFORGE_HPO_VERSION);
     return out;
 }
@@ -146,14 +155,17 @@ inline void add_build(detail::Json& builds, detail::Json build, std::uint64_t fr
 
 // What a user has to know about the older trials in front of a run: that they come from another
 // engine or converter, or that they don't say from which. Empty if there is nothing to say.
-inline std::string note_on_older_trials(const detail::Json& builds, const detail::Json& now) {
+inline std::string note_on_older_trials(const detail::Json& builds, const detail::Json& now,
+                                        bool missing_settings) {
     const auto versions = [](const detail::Json& build) {
         return "engine " + detail::field(build, "engine").text() + " and codegen " +
             detail::field(build, "codegen").text();
     };
+    const std::string inputs = "which prices, timeframe and inputs were used";
+    const std::string missing = missing_settings ? "the older trials don't say " + inputs : "";
     if (detail::field(now, "engine").text() == kUnknownVersion &&
         detail::field(now, "codegen").text() == kUnknownVersion)
-        return {};
+        return missing;
     const auto mine = versions(now);
     std::vector<std::string> others;
     for (const auto& build : builds.items) {
@@ -164,7 +176,7 @@ inline std::string note_on_older_trials(const detail::Json& builds, const detail
     const bool some_unnamed = builds.items.empty() ||
         decimal_number(detail::field(builds.items.front(), "from_id")) != 0;
     if (others.empty() && !some_unnamed)
-        return {};
+        return missing;
     std::string text;
     for (const auto& one : others)
         text += (text.empty() ? "older trials were made with " : ", others with ") + one;
@@ -173,6 +185,8 @@ inline std::string note_on_older_trials(const detail::Json& builds, const detail
             " older trials don't say which engine and codegen made them";
     else if (some_unnamed)
         text += ", and some don't say with which";
+    if (missing_settings)
+        text += others.empty() ? ", nor " + inputs : "; " + missing;
     return text + "; the new ones are made with " + mine +
         ". Where a version has changed what the strategy does, their numbers don't belong together";
 }

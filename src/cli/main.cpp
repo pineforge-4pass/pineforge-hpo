@@ -56,6 +56,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <regex>
 #include <sstream>
 #include <stdexcept>
@@ -1611,6 +1612,18 @@ std::string render_trial(const TrialRecord& trial) {
 
 enum class StopReason : std::uint8_t { kNone, kCancelled, kDeadline, kTrialTimeout };
 
+bool ranks_history(const Options& options) {
+    return options.warm_history && !options.warm_history->binary && options.trials_out == "all";
+}
+
+void set_winner(StudyResult& result, const TrialRecord& best) {
+    result.best_candidate = best.candidate;
+    result.best_trial_id = best.trial_id;
+    result.best_net_profit = best.net_profit;
+    result.best_total_trades = best.total_trades;
+    result.best_metrics = best.metrics;
+}
+
 class TrialArchive final {
 public:
     TrialArchive(const Options& options, const pfh::SearchSpace& space, bool finite)
@@ -1624,12 +1637,22 @@ public:
         if (options.sobol_descriptor)
             sobol_part_.emplace();
         if (options.warm_history) {
-            objective_coverage = options.warm_history->completed ==
-                options.warm_history->size();
-            if (finite_) {
-                for (std::uint64_t row = 0; row < options.warm_history->size(); ++row)
-                    ordinals_.insert(options.warm_history->trials->ordinal(space, row));
+            const auto& parent = *options.warm_history;
+            objective_coverage = parent.completed == parent.size();
+            const bool rank = ranks_history(options);
+            if (finite_ || rank) {
+                for (std::uint64_t row = 0; row < parent.size(); ++row) {
+                    if (finite_)
+                        ordinals_.insert(parent.trials->ordinal(space, row));
+                    if (rank) {
+                        const auto score = parent.trials->objective(row);
+                        if (score && consider(parent.trials->id(row), *score))
+                            warm_winner = row;
+                    }
+                }
             }
+            if (rank)
+                engine_warnings = EngineWarnings::from_parent(parent, best_trial_id);
         }
     }
 
@@ -1708,19 +1731,12 @@ public:
         if (record.status != "ok" || !record.feasible || !record.objective ||
             !std::isfinite(*record.objective))
             return;
-        if (!best_value ||
-            (options_.direction == Direction::kMaximize ? *record.objective > *best_value
-                                                       : *record.objective < *best_value) ||
-            (*record.objective == *best_value && record.trial_id < *best_trial_id)) {
-            best_trial_id = record.trial_id;
-            best_value = record.objective;
+        if (consider(record.trial_id, *record.objective)) {
+            warm_winner.reset();
             engine_warnings.name_best(record.warnings);
         }
         const auto compare = [&](const TrialRecord& left, const TrialRecord& right) {
-            if (*left.objective != *right.objective)
-                return options_.direction == Direction::kMaximize
-                    ? *left.objective > *right.objective : *left.objective < *right.objective;
-            return left.trial_id < right.trial_id;
+            return better(left, right);
         };
         if (best_.size() == options_.best_k) {
             if (!compare(record, best_.front()))
@@ -1742,16 +1758,24 @@ public:
         return records;
     }
 
-    // The best feasible trial, owned by the archive; nullptr without one.
-    const TrialRecord* selected() const {
-        if (!best_trial_id)
-            return nullptr;
-        for (const auto& record : best_) {
-            if (record.trial_id == *best_trial_id)
-                return &record;
-        }
-        throw pfh::TypedHpoError<std::logic_error>(
-            "hpo_invariant", {}, "selected trial is absent from the retained winners");
+    const TrialRecord* best_here() const {
+        const auto found = std::min_element(best_.begin(), best_.end(),
+            [&](const auto& left, const auto& right) { return better(left, right); });
+        if (!of_study_ && !warm_winner && best_trial_id &&
+            (found == best_.end() || found->trial_id != *best_trial_id))
+            throw pfh::TypedHpoError<std::logic_error>(
+                "hpo_invariant", {}, "selected trial is absent from the retained winners");
+        return found == best_.end() ? nullptr : &*found;
+    }
+
+    void tell_earlier_winner(const pfh::detail::Json& row) const {
+        const auto* here = best_here();
+        say("best trial " + std::to_string(*best_trial_id) + " from an earlier part: score " +
+            json_number(*best_value) + ", settings " +
+            pfh::detail::dump_json(pfh::detail::field(row, "parameters")) +
+            (here ? "; best new trial " + std::to_string(here->trial_id) + ": score " +
+                        json_number(*here->objective)
+                  : "; no new trial qualified"));
     }
 
     std::optional<std::uint64_t> unique() const {
@@ -1821,8 +1845,23 @@ public:
     bool objective_coverage = true;
     std::optional<std::uint64_t> best_trial_id;
     std::optional<double> best_value;
+    std::optional<std::uint64_t> warm_winner;
 
 private:
+    bool consider(std::uint64_t id, double score) {
+        const study::BestRows::Better before{options_.direction == Direction::kMinimize};
+        if (best_value && !before({score, id}, {*best_value, *best_trial_id}))
+            return false;
+        best_trial_id = id;
+        best_value = score;
+        return true;
+    }
+
+    bool better(const TrialRecord& left, const TrialRecord& right) const {
+        const study::BestRows::Better before{options_.direction == Direction::kMinimize};
+        return before({*left.objective, left.trial_id}, {*right.objective, right.trial_id});
+    }
+
     void observe_return_blocks(const TrialRecord& record) {
         if (!record.return_blocks)
             throw pfh::TypedHpoError<std::runtime_error>(
@@ -2719,6 +2758,9 @@ pfh::detail::ResultDocument render_results(
         << "  \"artifact_key\": \"" << json_escape(options.artifact_key) << "\",\n";
     if (options.strategies.kind == pfh::detail::Json::Kind::Array)
         out << "  \"strategies\": " << pfh::detail::dump_json(options.strategies) << ",\n";
+    if (options.scoring_identity.kind == pfh::detail::Json::Kind::Object)
+        out << "  \"scoring_identity\": " << pfh::detail::dump_json(options.scoring_identity)
+            << ",\n";
     out
         << "  \"sampler\": \"" << json_escape(options.sampler) << "\",\n"
         << "  \"candidate_policy\": \"" << pfh::candidate_policy_name(options.candidate_policy)
@@ -3234,6 +3276,20 @@ std::string require_sobol_numeric_identity() {
     return identity;
 }
 
+// Two outputs can name the same file before it exists, even via a dangling link.
+std::filesystem::path destination_name(std::filesystem::path path) {
+    std::error_code error;
+    for (unsigned link = 0; link < 40 && std::filesystem::is_symlink(path, error); ++link) {
+        const auto target = std::filesystem::read_symlink(path, error);
+        if (error)
+            break;
+        path = path.parent_path() / target;
+    }
+    const auto absolute = std::filesystem::absolute(path);
+    const auto resolved = std::filesystem::weakly_canonical(absolute, error);
+    return error ? absolute.lexically_normal() : resolved;
+}
+
 bool same_dataset_file(const std::filesystem::path& input,
                        const std::filesystem::path& output) {
     struct stat input_status {};
@@ -3244,8 +3300,121 @@ bool same_dataset_file(const std::filesystem::path& input,
         return input_status.st_dev == output_status.st_dev &&
                input_status.st_ino == output_status.st_ino;
     }
-    return std::filesystem::absolute(input).lexically_normal() ==
-           std::filesystem::absolute(output).lexically_normal();
+    return destination_name(input) == destination_name(output);
+}
+
+class OutputFiles {
+public:
+    void add(const std::string& option, const std::filesystem::path& path) {
+        if (path.empty())
+            return;
+        const auto key = identity(path);
+        if (!key)
+            return;
+        const auto [entry, added] = files_.emplace(*key, option + " " + path.string());
+        if (!added)
+            usage_error(option + " " + path.string() + " and " + entry->second +
+                        " name the same file; give different names");
+    }
+
+    void reserve_folder(const std::filesystem::path& path) { study_ = path; }
+
+    void protect(const std::filesystem::path& input, const char* role) const {
+        if (input.empty() || files_.empty())
+            return;
+        const auto key = identity(input);
+        if (!key)
+            return;
+        if (!study_.empty() && pfh::study::is_own_file(study_, input))
+            usage_error("--study-dir " + study_.string() + " would replace this study's " +
+                        role + " " + input.string() + "; give another name");
+        const auto found = files_.find(*key);
+        if (found != files_.end())
+            usage_error(found->second + " is this study's " + role + " (" + input.string() +
+                        "); give another name");
+    }
+
+    pfh::detail::RequestFeedLimits feed_limits() const {
+        pfh::detail::RequestFeedLimits limits;
+        limits.check_input = [this](const auto& path) { protect(path, "input file"); };
+        return limits;
+    }
+
+private:
+    static std::optional<std::string> identity(const std::filesystem::path& path) {
+        struct stat status {};
+        if (::stat(path.c_str(), &status) != 0) {
+            const auto resolved = destination_name(path);
+            if (::stat(resolved.c_str(), &status) != 0)
+                return resolved.string();
+        }
+        if (!S_ISREG(status.st_mode) && !S_ISDIR(status.st_mode))
+            return std::nullopt;
+        return std::to_string(status.st_dev) + ":" + std::to_string(status.st_ino);
+    }
+
+    std::filesystem::path study_;
+    std::map<std::string, std::string> files_;
+};
+
+OutputFiles run_outputs(const Options& options) {
+    OutputFiles files;
+    files.add("--output", options.output);
+    files.add("--trials-file", options.trials_file);
+    files.add("--scheduler-stats", options.scheduler_stats);
+    if (!options.study_dir.empty()) {
+        const std::pair<const char*, const std::filesystem::path*> outputs[] = {
+            {"--output", &options.output}, {"--trials-file", &options.trials_file},
+            {"--scheduler-stats", &options.scheduler_stats},
+        };
+        for (const auto& [option, path] : outputs)
+            if (!path->empty() && pfh::study::is_own_file(options.study_dir, *path))
+                usage_error(std::string(option) + " must not name a file of the study itself: " +
+                            path->string());
+        files.add("--study-dir", options.study_dir / "study.json");
+        files.add("--study-dir", options.study_dir / "study.json.tmp");
+        files.reserve_folder(options.study_dir);
+    }
+    if (!options.walk_directory.empty()) {
+        files.add("--output-dir", options.walk_directory / "walk-forward.json");
+        files.add("--output-dir", options.walk_directory / ".walk-forward.json.new");
+        for (const auto& mode : options.walk_modes) {
+            const auto directory = options.walk_directory / mode;
+            files.add("--output-dir", directory / "curve.jsonl");
+            files.add("--output-dir", directory / "trades.jsonl");
+            std::error_code error;
+            std::filesystem::directory_iterator window(directory, error);
+            for (; !error && window != std::filesystem::directory_iterator(); window.increment(error)) {
+                const auto name = window->path().filename().string();
+                if (name.size() < 11 || name.compare(0, 7, "window-") != 0 ||
+                    name.find_first_not_of("0123456789", 7) != std::string::npos)
+                    continue;
+                for (const auto* item : {"study.json", "trials.jsonl", "test.json", ".test.json.new"})
+                    files.add("--output-dir", window->path() / item);
+            }
+        }
+        files.protect(options.walk_planner, "window planner");
+    }
+#ifdef PINEFORGE_HPO_PROOF_CURVES
+    files.add("--proof-curves", options.proof_curves);
+#endif
+    files.protect(options.ohlcv, "price file");
+    files.protect(options.ohlcv_bin, "binary price file");
+    if (!options.ohlcv_bin.empty())
+        files.protect(options.ohlcv_bin.string() + ".json", "price file sidecar");
+    files.protect(options.strategy, "compiled strategy");
+    if (!options.strategy.empty()) {
+        files.protect(options.strategy.parent_path() / "manifest.json", "strategy manifest");
+        files.protect(options.strategy.parent_path() / "provenance.json", "strategy provenance");
+    }
+    files.protect(options.aux_security_path, "finer price file");
+    files.protect(options.syminfo, "market file");
+    files.protect(options.session_calendar, "session calendar");
+    files.protect(options.candidates, "candidate list");
+    files.protect(options.symbol_feeds_path, "market index");
+    files.protect(options.symbol_feeds_spec, "study file");
+    // The older result may be replaced by the continued one after reading.
+    return files;
 }
 
 // Whether the run writes one of its own files over this one.
@@ -3258,8 +3427,8 @@ bool overwrites(const Options& options, const std::filesystem::path& path) {
 
 // The figures of a trial are those of its window. So a search can't learn from older trials with
 // another one, and a grid can't leave their points out.
-void require_same_window(const pfh::detail::WarmHistory& history,
-                         const std::optional<pfh::TimeWindow>& window) {
+std::string window_difference(const pfh::detail::WarmHistory& history,
+                              const std::optional<pfh::TimeWindow>& window) {
     const auto from_to = [](std::int64_t start_ms, std::int64_t end_ms) {
         return "the window from " + std::to_string(start_ms) + " to " + std::to_string(end_ms);
     };
@@ -3267,10 +3436,57 @@ void require_same_window(const pfh::detail::WarmHistory& history,
     const auto theirs =
         history.window ? from_to(history.window->first, history.window->second) : none;
     const auto ours = window ? from_to(window->start_ms, window->end_ms) : none;
-    if (history.tells_window && theirs != ours)
-        throw pfh::detail::WarmStartError(
-            "the older trials had " + theirs + " and this run has " + ours +
-            "; go on with the same window, or begin a new study");
+    if (!history.tells_window || theirs == ours)
+        return {};
+    return "the older trials had " + theirs + " and this run has " + ours;
+}
+
+void require_same_scoring(const Options& options) {
+    if (!options.warm_history)
+        return;
+    const auto& history = *options.warm_history;
+    const auto window = window_difference(history, options.window);
+    std::set<std::string> differences;
+    if (!window.empty())
+        differences.insert("window");
+    if (history.scoring_identity) {
+        const auto& previous = *history.scoring_identity;
+        const auto& current = options.scoring_identity;
+        if (previous.kind != pfh::detail::Json::Kind::Object || current.members.empty())
+            throw pfh::detail::WarmStartError("invalid scoring_identity in the older result");
+        for (const auto& [name, value] : current.members) {
+            const auto* older = previous.find(name);
+            if (!older || pfh::detail::dump_json(*older) != pfh::detail::dump_json(value))
+                differences.insert(name);
+        }
+        for (const auto& member : previous.members)
+            if (!current.find(member.first))
+                differences.insert("scoring_identity");
+    }
+    if (options.warm_feeds_differ && !differences.count("finer_bars"))
+        differences.insert("symbol_feeds");
+    if (differences.empty())
+        return;
+    std::string message = "the older trials differ in ";
+    for (const auto& name : differences)
+        message += (name == *differences.begin() ? "" : ", ") + name;
+    if (!window.empty())
+        message += "; " + window;
+    if (options.warm_feeds_differ)
+        message += "; symbol feeds differ from parent";
+    message += "; begin a new study";
+    if (options.sampler != "sobol") {
+        message += ", or give --warm-start the older rows alone (a trials file) only if "
+                   "you know the scores belong together";
+        if (options.warm_feeds_differ)
+            message += " and the recorded feeds match";
+    }
+    throw pfh::detail::WarmStartError(message);
+}
+
+void record_scoring(Options& options, const pfh::detail::Json& settings) {
+    options.scoring_identity = pfh::study::scoring_identity(settings, options.script_identity);
+    require_same_scoring(options);
 }
 
 void refuse_mapped_output_aliases(
@@ -3425,8 +3641,11 @@ const pfh::BacktestConfiguration& ContextSelector::configuration(
     return configurations_.at(static_cast<std::size_t>(id.value));
 }
 
-PreparedStudy prepare(Options options) {
-    refuse_mapped_output_aliases(options);
+std::unique_ptr<pfh::study::StudyWriter> open_study_folder(Options& options);
+
+static PreparedStudy prepare_study_inputs(
+    Options options, std::unique_ptr<pfh::study::StudyWriter>* folder) {
+    const auto files = run_outputs(options);
     validate_search_input_kinds(options);
     pfh::Pruner pruner(options.pruner, options.pruner_rungs, options.pruner_eta,
                        options.direction == Direction::kMinimize);
@@ -3487,14 +3706,18 @@ PreparedStudy prepare(Options options) {
     if (symbol_sources) {
         auto feeds = std::make_shared<const pfh::SymbolFeeds>(
             !options.symbol_feeds_spec.empty() ?
-                pfh::detail::load_symbol_feeds_spec(options.symbol_feeds_spec) :
-                pfh::detail::load_symbol_feeds(options.symbol_feeds_path));
+                pfh::detail::load_symbol_feeds_spec(options.symbol_feeds_spec, files.feed_limits()) :
+                pfh::detail::load_symbol_feeds(options.symbol_feeds_path, files.feed_limits()));
         if (!feeds->empty())
             options.symbol_feeds = std::move(feeds);
     }
     if (!options.aux_security_path.empty())
         options.aux_security_feed.bars = std::make_shared<const pfh::Dataset>(
             pfh::Dataset::load_csv(options.aux_security_path, options.aux_security_feed.input_tf));
+    // The index may name another input indirectly. Open the folder only once
+    // these checks have finished, but before admitting the folder's history.
+    if (folder)
+        *folder = open_study_folder(options);
     if (options.symbol_feeds || options.aux_security_feed.bars) {
         const pfh::SymbolFeeds none;
         options.symbol_feeds_record = pfh::detail::symbol_feeds_record(
@@ -3546,7 +3769,7 @@ PreparedStudy prepare(Options options) {
             // exhaustion test applies, and admission already checked the trial-ID budget.
             auto admission = pfh::detail::admit_sobol_parent(
                 options.warm_start, space, recorded, *options.sobol_descriptor, options.max_trials,
-                options.output);
+                options.output, &options.warm_feeds_differ);
             options.sobol_first_index = admission.next_id;
             options.sobol_parent_exact = admission.parent_exact;
             options.sobol_builds = std::move(admission.builds);
@@ -3555,7 +3778,7 @@ PreparedStudy prepare(Options options) {
         } else {
             warm = std::make_shared<pfh::detail::WarmHistory>(pfh::detail::load_warm_history(
                 options.warm_start, space, recorded, nullptr, options.output,
-                overwrites(options, options.warm_start)));
+                overwrites(options, options.warm_start), &options.warm_feeds_differ));
         }
         if (warm->binary && options.pruner != pfh::PrunerKind::None)
             throw pfh::detail::WarmStartError("binary history has no pruning rungs");
@@ -3637,7 +3860,7 @@ PreparedStudy prepare(Options options) {
         pfh::require_return_stats_identity();
 
 #ifdef PINEFORGE_HPO_PROOF_CURVES
-    if (!options.proof_curves.empty())
+    if (!options.proof_curves.empty() && !options.warm_history)
         options.proof_curve_writer = std::make_shared<ProofCurveWriter>(options.proof_curves);
 #endif
 
@@ -3654,8 +3877,6 @@ PreparedStudy prepare(Options options) {
             normalize_moment_ms("trade_start_ms", *options.trade_start_ms, *dataset, false,
                                 {}, options.trade_start_iso);
     normalize_window(options, *dataset);
-    if (options.warm_history)
-        require_same_window(*options.warm_history, options.window);
     pfh::BacktestConfiguration configuration;
     configuration.input_timeframe = options.input_timeframe;
     configuration.script_timeframe = options.script_timeframe;
@@ -3665,7 +3886,7 @@ PreparedStudy prepare(Options options) {
     configuration.magnifier_distribution = options.magnifier_distribution;
     configuration.capture_equity_curve = false;
 #ifdef PINEFORGE_HPO_PROOF_CURVES
-    if (options.proof_curve_writer)
+    if (!options.proof_curves.empty())
         configuration.capture_equity_curve = true;
 #endif
     configuration.return_stats_bar = options.return_stats_bar;
@@ -3689,6 +3910,10 @@ PreparedStudy prepare(Options options) {
     return {std::move(options), std::move(space), finite_cardinality, std::move(pruner),
             std::move(objective), std::move(constraints), std::move(recorded_metrics),
             std::move(plugin), std::move(dataset), std::move(configuration), context_selector};
+}
+
+PreparedStudy prepare(Options options) {
+    return prepare_study_inputs(std::move(options), nullptr);
 }
 
 // How many bars each run of a trial gets. The parts of a pruner are parts of the study's window,
@@ -3923,7 +4148,6 @@ void admit_context_continuation(Options& options, const pfh::SearchSpace& space,
             pfh::detail::load_warm_history(options.warm_start, space, recorded, &context,
                                            options.output,
                                            overwrites(options, options.warm_start)));
-        require_same_window(*history, options.window);
         for (const auto& scores : history->rung_scores)
             pruner.observe(scores);
         options.warm_history = std::move(history);
@@ -3980,6 +4204,15 @@ StudyResult run_study_contexts(
     const auto& finite_cardinality = prepared.finite_cardinality;
     auto pruner = prepared.pruner;
     admit_context_continuation(options, space, pruner);
+    if (single_view && (options.trials_out == "all" || options.warm_history)) {
+        if (options.script_identity.kind == pfh::detail::Json::Kind::Null) {
+            options.script_identity = pfh::detail::object_json();
+            pfh::study::strategy_json(prepared, false, &options.script_identity);
+        }
+        record_scoring(options, pfh::study::scoring_settings(prepared, *single_view));
+    } else {
+        require_same_scoring(options);
+    }
     const bool rolling = options.schedule == "rolling";
     if ((options.trial_timeout_seconds > 0.0 || options.max_wall_seconds > 0.0) &&
         (!callbacks.timeout_publish || !callbacks.timeout_exit || !callbacks.timeout_failure))
@@ -4018,6 +4251,8 @@ StudyResult run_study_contexts(
 #ifdef PINEFORGE_HPO_PROOF_CURVES
     if (outputs && !options.proof_curves.empty())
         options.proof_curve_writer = std::make_shared<ProofCurveWriter>(options.proof_curves, true);
+    else if (options.warm_history && !options.proof_curves.empty())
+        options.proof_curve_writer = std::make_shared<ProofCurveWriter>(options.proof_curves);
 #endif
     StudyRuns runs(prepared, options, executors, pruner, worker_count);
     const auto verify_bound_inputs = [&] {
@@ -4059,6 +4294,10 @@ StudyResult run_study_contexts(
                            stop_reason, early_stop.snapshot(),
                            rolling_log_ptr()), failure, 3);
         verify_bound_inputs();
+        if (tell_outcome && archive.warm_winner) {
+            const auto& parent = *options.warm_history;
+            archive.tell_earlier_winner(parent.trials->record(*archive.warm_winner));
+        }
         callbacks.timeout_publish(document);
         if (auto* spool = archive.spool())
             spool->close();
@@ -4399,12 +4638,19 @@ StudyResult run_study_contexts(
     else if (stop_reason.empty() && stop.trigger_trial_id)
         stop_reason = "no_improvement";
     StudyResult result;
-    if (const auto* best = archive.selected()) {
-        result.best_candidate = best->candidate;
-        result.best_trial_id = best->trial_id;
-        result.best_net_profit = best->net_profit;
-        result.best_total_trades = best->total_trades;
-        result.best_metrics = best->metrics;
+    if (archive.warm_winner) {
+        const auto& parent = *options.warm_history;
+        const auto row = parent.trials->record(*archive.warm_winner);
+        const auto candidate = parent.trials->observation(space, *archive.warm_winner).candidate;
+        const auto& listed = parent.constraints.empty() ? options.constraints : parent.constraints;
+        bool invalid_report = false;
+        set_winner(result, study::older_trial(study::study_layout(prepared), options.constraints,
+                                             listed, row, make_trial_record(candidate, options),
+                                             invalid_report));
+        if (tell_outcome)
+            archive.tell_earlier_winner(row);
+    } else if (const auto* best = archive.best_here()) {
+        set_winner(result, *best);
     }
     result.best_value = archive.best_value;
     result.trials_completed = archive.completed;
@@ -4489,22 +4735,11 @@ void publish(const Options& options, const pfh::detail::ResultDocument& json,
     publish_result(json);
 }
 
-// Opens the folder of the study before anything else is loaded. So a run is refused early if
-// another one is at work there, or if a file is missing that it needs. Rows it only joins, and
-// without them it leaves that to a later part.
+// Open only after checking the inputs and before loading the study's history.
 std::unique_ptr<pfh::study::StudyWriter> open_study_folder(Options& options) {
     if (options.study_dir.empty())
         return nullptr;
     pfh::study::make_folder(options.study_dir);
-    const std::pair<const char*, const std::filesystem::path*> outputs[] = {
-        {"--output", &options.output},
-        {"--trials-file", &options.trials_file},
-        {"--scheduler-stats", &options.scheduler_stats},
-    };
-    for (const auto& [option, path] : outputs)
-        if (!path->empty() && pfh::study::is_own_file(options.study_dir, *path))
-            usage_error(std::string(option) + " must not name a file of the study itself: " +
-                        path->string());
     auto folder =
         std::make_unique<pfh::study::StudyWriter>(options.study_dir, options.keep_replaced);
     const auto& study = folder->study();
@@ -4585,6 +4820,13 @@ StudyResult run_in_folder(PreparedStudy& prepared, pfh::study::StudyWriter& fold
     };
     auto options = prepared.options;
     auto pruner = prepared.pruner;
+    auto settings = study::scoring_settings(prepared, pfh::DatasetView(prepared.dataset));
+    if (options.trials_out == "all" || options.warm_history)
+        record_scoring(options, settings);
+#ifdef PINEFORGE_HPO_PROOF_CURVES
+    if (options.warm_history && !options.proof_curves.empty())
+        options.proof_curve_writer = std::make_shared<ProofCurveWriter>(options.proof_curves);
+#endif
     const auto& space = prepared.space;
     const bool rolling = options.schedule == "rolling";
     const auto worker_count = workers_of(prepared);
@@ -4606,7 +4848,7 @@ StudyResult run_in_folder(PreparedStudy& prepared, pfh::study::StudyWriter& fold
     };
 
     const auto before = folder.study();
-    const auto strategy = study::begin_part(prepared, folder, tell);
+    const auto strategy = study::begin_part(prepared, folder, tell, std::move(settings));
     const auto layout = folder.study()->layout;
     study::Points points(prepared, *folder.study());
     options.numeric_build_identity = points.numeric_build();
@@ -4799,7 +5041,7 @@ StudyResult run_in_folder(PreparedStudy& prepared, pfh::study::StudyWriter& fold
         }
         StudyResult result;
         if (!best.empty())
-            result.best_candidate = best.front().candidate;
+            set_winner(result, best.front());
         std::sort(best.begin(), best.end(), [](const auto& left, const auto& right) {
             return left.trial_id < right.trial_id;
         });
@@ -4820,6 +5062,7 @@ StudyResult run_in_folder(PreparedStudy& prepared, pfh::study::StudyWriter& fold
             stop_reason = "no_improvement";
         const auto different = points.different(session, *folder.study());
         const bool lacked_room = archive.out_of_room != 0;  // in this part
+        const auto part_winner = archive.best_trial_id;
         archive.speak_for_study(session, different);
 
         options.strategies = folder.study()->strategies;
@@ -4827,6 +5070,13 @@ StudyResult run_in_folder(PreparedStudy& prepared, pfh::study::StudyWriter& fold
         auto document = render_results(options, space, prepared.finite_cardinality, best, archive,
                                        points.duplicates_skipped(), stop_reason, stop,
                                        rolling ? &log : nullptr);
+        if (archive.best_trial_id && archive.best_trial_id != part_winner) {
+            const auto& row = folder.study()->best.items.at(0);
+            archive.tell_earlier_winner(row);
+            if (options.trials_out == "all")
+                document.end.insert(document.end.rfind("\n}"),
+                                    ",\n  \"best_trial\": " + pfh::detail::dump_json(row));
+        }
         const auto missing = study::missing_rows(folder.folder(), *folder.study());
         if (!missing.empty())
             say(std::to_string(missing.size()) + " of " +
@@ -4884,10 +5134,15 @@ StudyResult run_in_folder(PreparedStudy& prepared, pfh::study::StudyWriter& fold
 void name_strategies(PreparedStudy& prepared) {
     auto& options = prepared.options;
     const auto* older = options.warm_history.get();
-    auto build = pfh::study::strategy_json(prepared, false);
+    const bool check = options.trials_out == "all" || older;
+    if (check)
+        options.script_identity = pfh::detail::object_json();
+    auto build = pfh::study::strategy_json(prepared, false,
+                                           check ? &options.script_identity : nullptr);
     options.strategies = older ? pfh::study::builds_of(*older) : pfh::detail::array_json();
     if (older) {
-        const auto note = pfh::study::note_on_older_trials(options.strategies, build);
+        const auto note = pfh::study::note_on_older_trials(options.strategies, build,
+                                                         !older->scoring_identity);
         if (!note.empty())
             say(note);
     }
@@ -4901,8 +5156,8 @@ int run(Options options) {
 #else
     const auto started = StudyClock::now();
 #endif
-    const auto folder = open_study_folder(options);
-    auto prepared = prepare(std::move(options));
+    std::unique_ptr<pfh::study::StudyWriter> folder;
+    auto prepared = prepare_study_inputs(std::move(options), &folder);
     name_strategies(prepared);
     StudyCallbacks callbacks;
     callbacks.cancelled = [] { return signal_cancelled.load(std::memory_order_relaxed); };
@@ -4935,7 +5190,9 @@ int run(Options options) {
         say(std::to_string(result.trials_out_of_room) + " of " +
             std::to_string(result.trials_completed) +
             " trials ended because memory or disk space ran out; they are not ranked");
-    for (const auto& words : result.engine_warnings.sentences(result.trials_completed))
+    const auto earlier = !folder && ranks_history(prepared.options)
+        ? prepared.options.warm_history->size() : 0;
+    for (const auto& words : result.engine_warnings.sentences(result.trials_completed + earlier))
         say(words);
     return result.exit_code;
 }
@@ -4980,7 +5237,13 @@ int main(int argc, char** argv) {
             }
             if (spec.empty() || input.empty() || output.empty())
                 usage_error("warm-encode requires --spec, --input and --output");
-            const auto recorded = pfh::detail::space_with_symbol_feeds(spec, symbol_feeds);
+            OutputFiles files;
+            files.add("--output", output);
+            files.protect(spec, "study file");
+            files.protect(input, "history input");
+            files.protect(symbol_feeds, "market index");
+            const auto recorded =
+                pfh::detail::space_with_symbol_feeds(spec, symbol_feeds, files.feed_limits());
             const auto space = pfh::detail::search_space_from_recorded(recorded);
             const auto history =
                 pfh::detail::load_warm_history(input, space, recorded, nullptr, output);

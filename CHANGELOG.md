@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- A run refuses to write its results or trials over a price file, strategy or other input,
+  even through a link. Give each output its own name. You can still replace an older result
+  with the result of continuing it.
+- A full result continued from JSON or JSONL now reports the best feasible trial across the
+  earlier and new trials. Before, even a worse new trial could replace the winner. If an earlier
+  trial wins, the runner prints its settings and the best new score. A study folder also returns
+  the winning row as `best_trial` when it is missing from this part's `trials` with `--trials-out all`.
+- `--warm-start` now rejects a complete result from a different chart, script or scoring
+  setup with exit 4 and names the differences. Previously, a search could skip points
+  tried only on other prices. Results without `scoring_identity`, trials files and binary
+  histories still work, with a warning about the checks they cannot support.
 - A study can be about chosen days: the dataset's `window_start_ms` and `window_end_ms` say from when
   to when, for the native runner `--window-start-ms` and `--window-end-ms`. The end is the first
   moment that no longer belongs to the window. For June 2024 in UTC use `20240601` to `20240701`;

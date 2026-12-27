@@ -26,6 +26,8 @@ PLUGIN = Path(sys.argv.pop(1)).resolve()
 OLD, NEW = "a" * 64, "b" * 64
 RANDOM = ("--sampler", "random", "--seed", 7)
 TOGETHER = "their numbers don't belong together"
+SOURCE = hashlib.sha256(b"first strategy").hexdigest()
+UNRECORDED = "which prices, timeframe and inputs were used"
 VERSION = (Path(__file__).resolve().parents[1] / "VERSION").read_text(encoding="utf-8").strip()
 
 
@@ -47,7 +49,8 @@ class StrategyBuildsTests(unittest.TestCase):
             "1700000060000,101,103,100,102,11\n",
             encoding="utf-8")
 
-    def build(self, name: str, *, key=None, codegen=None, plugin=VERSIONED, own_sum=True) -> Path:
+    def build(self, name: str, *, key=None, codegen=None, plugin=VERSIONED, own_sum=True,
+              source=SOURCE) -> Path:
         """A library in a folder of its own, with the manifest that the builder writes beside it."""
         place = Path(tempfile.mkdtemp(prefix=f"{name}-", dir=self.root))
         library = place / plugin.name
@@ -57,12 +60,12 @@ class StrategyBuildsTests(unittest.TestCase):
             (place / "manifest.json").write_text(json.dumps({
                 "input_kind_schema": 1, "inputs": [], "plugin_sha256": total,
                 **({"artifact_key": key} if key else {}),
-                "request_identity": {"codegen": {"version": codegen}},
+                "request_identity": {"codegen": {"version": codegen}, "source_sha256": source},
             }), encoding="utf-8")
         return library
 
     def run_study(self, library: Path, *options, engine=None, key=None, trials=4,
-                  expected=0) -> tuple[dict, list[str]]:
+                  expected=0, pass_fds=()) -> tuple[dict, list[str]]:
         """A result and what the runner itself has said on standard error."""
         env = {name: value for name, value in os.environ.items()
                if name != "PFH_TEST_ENGINE_VERSION"}
@@ -75,11 +78,31 @@ class StrategyBuildsTests(unittest.TestCase):
                 "--input-tf", 1, "--script-tf", 5, "--bar-magnifier", "true",
                 "--magnifier-samples", 6, "--magnifier-distribution", "triangle",
                 "--max-trials", trials, *(("--artifact-key", key) if key else ()), *options)],
-            capture_output=True, text=True, check=False, env=env)
+            capture_output=True, text=True, check=False, env=env, pass_fds=pass_fds)
         self.assertEqual(done.returncode, expected, done.stderr)
         own = [line.removeprefix("pineforge-hpo-native: ") for line in done.stderr.splitlines()
                if line.startswith("pineforge-hpo-native: ")]
-        return json.loads(done.stdout), own
+        result = json.loads(done.stdout)
+        if expected == 4:
+            self.assertEqual(result["failure"]["code"], "hpo_warm_start_rejected")
+            self.assertNotIn("trials", result)
+            self.assertNotIn("best_trial_id", result)
+            return result, own
+        if result["trials_out"] == "all":
+            new = max(result["trials"], key=lambda row: row["objective"])
+            earlier = result.get("warm_start_trials", [])
+            if "best_trial" in result:
+                earlier = [result["best_trial"]]
+            winner = max([*earlier, new], key=lambda row: row["objective"])
+            self.assertEqual(result["best_trial_id"], winner["trial_id"])
+            if winner != new:
+                settings = json.dumps(winner["parameters"], separators=(",", ":"))
+                self.assertEqual(own[-1:], [
+                    f"best trial {winner['trial_id']} from an earlier part: "
+                    f"score {winner['objective']:.17g}, settings {settings}; "
+                    f"best new trial {new['trial_id']}: score {new['objective']:.17g}"])
+                own = own[:-1]
+        return result, own
 
     def saved(self, name: str, document: dict) -> Path:
         path = self.root / name
@@ -118,6 +141,8 @@ class StrategyBuildsTests(unittest.TestCase):
                 result, _ = self.run_study(library, *RANDOM, engine="2.0.3",
                                            key=NEW if name == "key" else None)
                 self.assertEqual(result["strategies"][0]["codegen"], "unknown")
+                self.assertEqual(result["scoring_identity"]["script"], {
+                    "library_sha256": hashlib.sha256(library.read_bytes()).hexdigest()})
 
     def test_a_library_without_versions_runs_and_nothing_is_said(self) -> None:
         library = self.build("silent", plugin=PLUGIN)
@@ -131,7 +156,114 @@ class StrategyBuildsTests(unittest.TestCase):
         self.assertEqual(said, [])
         rows = self.root / "silent.jsonl"
         rows.write_text("".join(json.dumps(row) + "\n" for row in first["trials"]))
-        self.assertEqual(self.run_study(library, *RANDOM, "--warm-start", rows)[1], [])
+        _, said = self.run_study(library, *RANDOM, "--warm-start", rows)
+        self.assertEqual(said, [f"the older trials don't say {UNRECORDED}"])
+
+    def test_warm_start_checks_every_scoring_input_before_writing(self) -> None:
+        _, parent = self.older()
+        library = self.build("moved", key=OLD, codegen="2.0.2")
+        changed = self.build("changed", key=NEW, codegen="2.0.2",
+                             source=hashlib.sha256(b"second strategy").hexdigest())
+        market = self.root / "market.csv"
+        market.write_text(self.bars.read_text().replace("102,11", "101,11"))
+        days = self.saved("days.json", {"schema": "pineforge-symbol-calendar/v1",
+                          "symbol": "X:A", "source": "test",
+                          "sessions": [[1893594600000, 1893618000000]]})
+        feed = self.saved("feeds.json", {"symbols": {"X:B": {
+            "syminfo": {"tickerid": "X:B", "type": "crypto"}, "feeds": {"1": str(market)}}}})
+        changes = {
+            "chart_bars": ("--ohlcv", market),
+            "script": ("--strategy", changed, "--artifact-key", NEW),
+            "input_timeframe": ("--input-tf", 5),
+            "script_timeframe": ("--script-tf", 15),
+            "chart_timezone": ("--chart-timezone", "Asia/Taipei"),
+            "symbol_facts": ("--syminfo", self.saved("facts.json", {"mintick": 0.25})),
+            "session_calendar": ("--session-calendar", days),
+            "trade_start": ("--trade-start-ms", 1700000060000),
+            "fixed_inputs": ("--fixed-input", "ChartBarsTest", 1),
+            "strategy_overrides": ("--strategy-override", "initial_capital", 250000),
+            "bar_magnifier": ("--magnifier-samples", 7),
+            "evaluation_policy": ("--division-by-zero", "ieee"),
+            "finer_bars": ("--aux-security-feed", market, "--aux-security-input-tf", "15S"),
+            "symbol_feeds": ("--symbol-feeds", feed),
+        }
+        together = ("chart_bars", "script", "symbol_facts", "fixed_inputs", "strategy_overrides",
+                    "script_timeframe", "finer_bars", "symbol_feeds")
+        outputs = [self.root / name for name in ("result.json", "rows.jsonl", "stats.json")]
+        for path in outputs:
+            path.write_bytes(b"keep this file")
+        for names in [*((name,) for name in changes), together]:
+            with self.subTest(names=names), (self.root / "progress").open("wb") as progress:
+                options = [item for name in names for item in changes[name]]
+                result, said = self.run_study(
+                    library, *RANDOM, "--warm-start", parent, *options, "--output", outputs[0],
+                    "--trials-file", outputs[1], "--scheduler-stats", outputs[2],
+                    "--progress-fd", progress.fileno(), pass_fds=(progress.fileno(),),
+                    key=OLD, engine="2.0.2", expected=4)
+                self.assertEqual(result["failure"]["code"], "hpo_warm_start_rejected")
+                message = " ".join(said)
+                for name in names:
+                    self.assertRegex(message, rf"\b{name}\b")
+                self.assertIn("new study", message)
+                self.assertIn("trials file", message)
+                self.assertEqual(progress.tell(), 0)
+                for path in outputs:
+                    self.assertEqual(path.read_bytes(), b"keep this file")
+
+    def test_result_uses_the_folder_values_without_copying_inputs(self) -> None:
+        folder = self.root / "study"
+        library = self.build("initial", key=OLD, codegen="2.0.2")
+        settings = ("--fixed-input", "Note", "invented private note", "--syminfo",
+                    self.saved("market.json", {"sector": "invented sector", "mintick": 0.25}))
+        first, _ = self.run_study(library, *RANDOM, *settings, key=OLD, engine="2.0.2")
+        self.run_study(library, *RANDOM, *settings, "--study-dir", folder, key=OLD, engine="2.0.2")
+        identity = json.loads((folder / "study.json").read_text())["identity"]
+        fields = ("chart_bars", "input_timeframe", "script_timeframe", "chart_timezone",
+                  "symbol_facts", "session_calendar", "trade_start", "window", "finer_bars",
+                  "symbol_feeds", "fixed_inputs", "strategy_overrides", "bar_magnifier",
+                  "evaluation_policy")
+        expected = {"script": {"source_sha256": SOURCE}}
+        for field in fields:
+            value = json.dumps(identity.get(field), sort_keys=True, separators=(",", ":"))
+            expected[field] = hashlib.sha256(value.encode()).hexdigest()
+        self.assertEqual(first["scoring_identity"], expected)
+        self.assertNotIn("scoring_identity", first["space"])
+        self.assertTrue(all("scoring_identity" not in row for row in first["trials"]))
+        moved = self.root / "moved.csv"
+        moved.write_text(self.bars.read_text().replace(",100,", ",100.0,"))
+        same = self.build("moved", key=NEW, codegen="2.0.3")
+        second, said = self.run_study(
+            same, "--sampler", "random", "--seed", 19, "--workers", 2, "--batch-size", 3,
+            "--ohlcv", moved, *settings, "--warm-start", self.saved("parent.json", first),
+            key=NEW, engine="2.0.3", trials=3)
+        self.assertEqual(second["scoring_identity"], expected)
+        self.assertEqual(second["warm_start_trials"], first["trials"])
+        self.assertEqual(len(second["trials"]), 3)
+        self.assertEqual(len(said), 1)
+        self.assertIn("engine 2.0.2 and codegen 2.0.2", said[0])
+
+    def test_only_absent_identity_is_legacy_and_rows_are_explicitly_unchecked(self) -> None:
+        rows = self.root / "older.jsonl"
+        first, _ = self.older(*RANDOM, "--trials-file", rows)
+        library = self.build("same", key=OLD, codegen="2.0.2")
+        for invalid in (None, {}, {"chart_bars": "not a digest"}):
+            with self.subTest(invalid=invalid):
+                malformed = self.saved("broken.json", {**first, "scoring_identity": invalid})
+                result, _ = self.run_study(library, *RANDOM, "--warm-start", malformed,
+                                           key=OLD, engine="2.0.2", expected=4)
+                self.assertEqual(result["failure"]["code"], "hpo_warm_start_rejected")
+        legacy = self.saved("legacy.json", {name: value for name, value in first.items()
+                                            if name != "scoring_identity"})
+        for path in (legacy, rows):
+            with self.subTest(path=path):
+                result, said = self.run_study(library, *RANDOM, "--warm-start", path,
+                                              "--fixed-input", "ChartBarsTest", 1,
+                                              key=OLD, engine="2.0.2")
+                self.assertEqual(result["warm_start_trials"], first["trials"])
+                self.assertEqual(len(said), 1)
+                self.assertIn(UNRECORDED, said[0])
+                if path == rows:
+                    self.assertIn("nor which prices", said[0])
 
     def test_the_same_build_goes_on_without_a_word(self) -> None:
         first, path = self.older()
@@ -140,6 +272,15 @@ class StrategyBuildsTests(unittest.TestCase):
                                       key=OLD)
         self.assertEqual(second["strategies"], first["strategies"])
         self.assertEqual(said, [])
+
+    def test_a_folder_cannot_take_over_a_different_bare_library(self) -> None:
+        first, _ = self.run_study(self.build("plain", plugin=PLUGIN), *RANDOM)
+        folder = self.root / "new"
+        result, said = self.run_study(self.build("other"), *RANDOM, "--study-dir", folder,
+                                      "--warm-start", self.saved("older.json", first), expected=4)
+        self.assertEqual(result["failure"]["code"], "hpo_warm_start_rejected")
+        self.assertRegex(" ".join(said), r"\bscript\b")
+        self.assertFalse((folder / "study.json").exists())
 
     def test_another_version_is_named_and_the_user_hears_it(self) -> None:
         for sampler in (RANDOM, ("--sampler", "tpe", "--seed", 7), ("--sampler", "grid"),
@@ -212,8 +353,9 @@ class StrategyBuildsTests(unittest.TestCase):
                                               engine=new["engine"], key=new["key"])
                 self.assertEqual(result["strategies"], [entry(NEW, "2.0.3", "2.0.3", 4)])
                 self.assertEqual(len(said), 1, said)
-                self.assertIn("don't say which engine and codegen made them; the new ones are "
-                              "made with engine 2.0.3 and codegen 2.0.3", said[0])
+                missing = f", nor {UNRECORDED}" if path == rows else ""
+                self.assertIn(f"don't say which engine and codegen made them{missing}; the new "
+                              "ones are made with engine 2.0.3 and codegen 2.0.3", said[0])
         # The next part has some that say it and some that don't.
         _, said = self.run_study(new["library"], *RANDOM, "--warm-start",
                                  self.saved("second.json", result),

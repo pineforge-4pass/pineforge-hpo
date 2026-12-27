@@ -772,7 +772,12 @@ class CandidateListCliTests(unittest.TestCase):
         reference = None
         for workers in (1, 2, 4, 8):
             with self.subTest(workers=workers):
-                child = self.tpe_child(parent, "--workers", workers, expected=None)
+                refused = self.tpe_child(parent, "--workers", workers, expected=4)
+                self.assertIn("fixed_inputs", refused.stderr)
+                self.assertEqual(json.loads(refused.stdout)["failure"]["code"],
+                                 "hpo_warm_start_rejected")
+                child = self.tpe_child(parent, "--workers", workers, "--fixed-input",
+                                       "SequenceScore", SEQUENCE, expected=None)
                 self.assertIn(child.returncode, (0, 2), child.stderr)
                 result = json.loads(child.stdout)
                 self.assertEqual(result["warm_start"]["trials"], 12)
@@ -788,7 +793,9 @@ class CandidateListCliTests(unittest.TestCase):
                     reference = encoded
                 self.assertEqual(encoded, reference)
         with self.subTest("trials-file parent"):
-            child = self.tpe_child(stream, "--workers", 2, expected=None)
+            child = self.tpe_child(stream, "--workers", 2, "--fixed-input",
+                                   "SequenceScore", SEQUENCE, expected=None)
+            self.assertIn("which prices, timeframe and inputs were used", child.stderr)
             self.assertEqual((child.returncode, self.rows_of(child)), reference)
 
     def test_partial_candidate_result_is_a_valid_history_and_summary_is_not(self) -> None:
@@ -799,7 +806,12 @@ class CandidateListCliTests(unittest.TestCase):
                      "DelayMs", "150", "--constraint", CONSTRAINT, "--output", partial)
         rows = json.loads(partial.read_text())["trials"]
         self.assertTrue(0 < len(rows) < 14)
-        child = self.tpe_child(partial, "--workers", 2, expected=None)
+        refused = self.tpe_child(partial, "--workers", 2, expected=4)
+        self.assertIn("fixed_inputs", refused.stderr)
+        self.assertEqual(json.loads(refused.stdout)["failure"]["code"],
+                         "hpo_warm_start_rejected")
+        child = self.tpe_child(partial, "--workers", 2, "--fixed-input",
+                               "DelayMs", "150", expected=None)
         self.assertIn(child.returncode, (0, 2), child.stderr)
         self.assertEqual(json.loads(child.stdout)["warm_start"]["trials"], len(rows))
         summary = self.directory / "summary.json"

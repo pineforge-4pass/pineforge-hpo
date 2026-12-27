@@ -16,6 +16,9 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from scoring_wire import scoring_line
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "python"))
 
@@ -25,7 +28,7 @@ def require(condition, message):
         raise AssertionError(message)
 
 
-def legacy_result_bytes(result):
+def legacy_result_bytes(result, scoring):
     trials = json.loads(result)["trials"]
     for trial in trials:
         require(
@@ -44,7 +47,8 @@ def legacy_result_bytes(result):
     # The line that names the builds of the strategy came later, too.
     builds = [line for line in result.splitlines(True) if line.startswith(b'  "strategies": [')]
     require(len(builds) == 1, "result metadata shape changed")
-    return result.replace(additions, b"").replace(builds[0], b"")
+    require(result.count(scoring) == 1, "wrong no-feed scoring identity")
+    return result.replace(additions, b"").replace(builds[0], b"").replace(scoring, b"")
 
 
 def main():
@@ -140,7 +144,8 @@ def main():
                 expected_exit = (
                     4
                     if refused.startswith(
-                        ("symbol feeds differ", "invalid symbol feeds header record")
+                        ("symbol feeds differ", "invalid symbol feeds header record",
+                         "the older trials differ in trade_start")
                     )
                     else 1
                 )
@@ -162,6 +167,7 @@ def main():
             plain.stdout == empty.stdout, "empty index changed no-feed result bytes"
         )
         if args.baseline:
+            scoring = scoring_line(args.plugin, chart)
             current_version = (ROOT / "VERSION").read_text().strip().encode()
             old, _ = run(feeds=False, native=args.baseline)
             require(
@@ -169,7 +175,7 @@ def main():
                     b'"pineforge_hpo_version": "0.8.0"',
                     b'"pineforge_hpo_version": "' + current_version + b'"',
                 )
-                == legacy_result_bytes(plain.stdout),
+                == legacy_result_bytes(plain.stdout, scoring),
                 "no-feed result differs from v0.8 beyond version and additive fields",
             )
             random_now, _ = run("--sampler", "random", "--seed", "170905", feeds=False)
@@ -180,7 +186,7 @@ def main():
                 random_old.stdout.replace(
                     b'"pineforge_hpo_version": "0.8.0"',
                     b'"pineforge_hpo_version": "' + current_version + b'"',
-                ) == legacy_result_bytes(random_now.stdout),
+                ) == legacy_result_bytes(random_now.stdout, scoring),
                 "random result differs from v0.8 beyond version and additive fields",
             )
         index.write_text(json.dumps(document))
@@ -756,7 +762,18 @@ def main():
             require(finer_encoded.returncode == 0, finer_encoded.stderr.decode())
             for warm in (finer_parent, trials, finer_python, finer_native):
                 start = ("--warm-start", str(warm))
-                run(*finer_bars, *start, feeds=with_index)
+                if with_index and warm == finer_parent:
+                    # The complete result also remembers the trade start. Check
+                    # that omission is refused, and the original settings work.
+                    rejected, _ = run(*finer_bars, *start, feeds=with_index,
+                                      refused="the older trials differ in trade_start")
+                    require(json.loads(rejected.stdout)["failure"]["code"] ==
+                            "hpo_warm_start_rejected", "wrong trade-start diagnostic")
+                    resumed, _ = run(*settings, *start, feeds=with_index)
+                    require(json.loads(resumed.stdout)["warm_start_trials"] ==
+                            finer_result["trials"], "finer bars changed the earlier trials")
+                else:
+                    run(*finer_bars, *start, feeds=with_index)
                 run(*start, feeds=with_index, refused="symbol feeds differ from parent")
                 finer.write_text(finer_csv.replace(",3,nan", ",3.5,nan"))
                 run(

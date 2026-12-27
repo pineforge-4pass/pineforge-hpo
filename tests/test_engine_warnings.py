@@ -170,11 +170,37 @@ class EngineWarningsTests(unittest.TestCase):
         self.assertTrue(any(row["total_trades"] for row in earlier["trials"]))
         parent = self.root / "earlier.json"
         parent.write_text(json.dumps(earlier), encoding="utf-8")
+        refused, notice = self.search("--warm-start", parent, "--max-trials", 2,
+                                      "--trade-start-ms", 1706745600000, expected=4)
+        self.assertEqual(refused["failure"]["code"], "hpo_warm_start_rejected")
+        self.assertIn("trade_start", " ".join(notice))
+        # A legacy result carries the trials, but not the date used to score them.
+        self.assertIn("trade_start", earlier.pop("scoring_identity"))
+        parent.write_text(json.dumps(earlier), encoding="utf-8")
         result, said = self.search("--warm-start", parent, "--max-trials", 2,
                                    "--trade-start-ms", 1706745600000)
         self.assertTrue(result["full_parameter_coverage"])
         self.assertEqual([row["total_trades"] for row in result["trials"]], [0, 0])
-        self.assertEqual(said, [])
+        self.assertEqual(result["best_trial_id"], earlier["best_trial_id"])
+        self.assertEqual(len(said), 2, said)
+        self.assertEqual(said[0], "the older trials don't say which prices, timeframe and inputs were used")
+        self.assertIn(f"best trial {earlier['best_trial_id']} from an earlier part", said[1])
+        self.assertIn("best new trial 2: score 0", said[1])
+
+    def test_warm_start_names_warnings_of_the_winning_trial_on_a_tie(self) -> None:
+        parent = self.root / "parent.json"
+        for trial in (0, 2):
+            with self.subTest(warning_on=trial):
+                options = (*told(MISSING), "--fixed-input", "WarnLength", LENGTHS[trial],
+                           "--max-trials", 2, "--trade-start-ms", 1706745600000)
+                earlier, _ = self.search(*options)
+                parent.write_text(json.dumps(earlier), encoding="utf-8")
+                result, said = self.search(*options, "--warm-start", parent)
+                self.assertEqual((result["best_trial_id"], result["best_value"]), (0, 0))
+                self.assertEqual(result["engine_warnings"], [entry(MISSING, 1, trial, trial == 0)])
+                who = "the best trial" if trial == 0 else "1 of 4 trials"
+                self.assertEqual(said[-1], who + " ran with what the engine warns of: "
+                                 "request_bars_not_loaded")
 
     def test_grid_notice_compares_the_trial_limit_to_the_whole_grid(self) -> None:
         for limit in (3, len(LENGTHS)):
@@ -273,8 +299,16 @@ class EngineWarningsTests(unittest.TestCase):
         for part in range(4):
             result, said = self.search(*warn, *folder, "--max-trials", 1)
             had_one = part >= self.best
-            self.assertEqual(said[:-1] if had_one else said,
-                             [SAID["request_bars_not_loaded"]] if part == self.best else [])
+            notices = said[:-1] if had_one else said
+            winner = max(whole["trials"][:part + 1], key=lambda row: row["objective"])
+            self.assertEqual(result["best_trial_id"], winner["trial_id"])
+            if winner["trial_id"] < part:
+                self.assertEqual(len(notices), 1, said)
+                self.assertIn(f"best trial {winner['trial_id']} from an earlier part", notices[0])
+                self.assertIn(f"best new trial {part}:", notices[0])
+            else:
+                self.assertEqual(notices,
+                                 [SAID["request_bars_not_loaded"]] if part == self.best else [])
             self.assertEqual("engine_warnings" in result, had_one)
         self.assertEqual(result["engine_warnings"], whole["engine_warnings"])
         self.assertEqual(said[-1], "the best trial ran with what the engine warns of: "
