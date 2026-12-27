@@ -56,14 +56,14 @@ subclass, and it does not move transpiler or optimizer behavior into
 The public image of PineForge has the optimizer in it, with everything that it needs. You only
 need [Docker](https://docs.docker.com/get-docker/). The blocks are for the terminal of Linux, of a
 Mac, or of WSL on Windows. This one makes a folder, fetches a small strategy and a made-up week of
-prices, and writes a study that tries 27 settings. Type it once: a second time it would put these
-files over your own.
+prices, and writes a study that tries 27 settings. You need it once; files of these names that are
+there already stay as they are.
 
 ```bash
 mkdir -p pineforge-search/out && cd pineforge-search
-curl -fsSL -o strategy.pine https://raw.githubusercontent.com/pineforge-4pass/pineforge-engine/main/tutorial/macd/strategy.pine
-curl -fsSL -o ohlcv.csv https://raw.githubusercontent.com/pineforge-4pass/pineforge-engine/main/tutorial/data/made_up_15m_7d.csv
-cat > study.json <<'JSON'
+[ -e strategy.pine ] || curl -fsSL -o strategy.pine https://raw.githubusercontent.com/pineforge-4pass/pineforge-engine/main/tutorial/macd/strategy.pine
+[ -e ohlcv.csv ] || curl -fsSL -o ohlcv.csv https://raw.githubusercontent.com/pineforge-4pass/pineforge-engine/main/tutorial/data/made_up_15m_7d.csv
+[ -e study.json ] || cat > study.json <<'JSON'
 {
   "schema_version": 1,
   "mode": "single_strategy",
