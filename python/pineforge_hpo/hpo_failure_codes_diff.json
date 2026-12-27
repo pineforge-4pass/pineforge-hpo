@@ -8,7 +8,7 @@
   "to": {
     "version": null,
     "unreleased": true,
-    "catalogSha256": "40050e583e922070f5b1b2323ad9da8bf8b617ef3a397063b7c874658c528955"
+    "catalogSha256": "8cacb8b31129aacba06045a9fe8144efdc8eef409b22bd0e34818b0d2bc520da"
   },
   "catalogSchema": {
     "before": "pineforge-hpo-failure-catalog/v1",
@@ -107,7 +107,8 @@
               "symbol_facts",
               "symbol_feeds",
               "trade_start",
-              "warm_start"
+              "warm_start",
+              "window"
             ]
           }
         },

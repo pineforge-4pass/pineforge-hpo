@@ -114,6 +114,8 @@ void validate_request(const pf_bar_t* bars, std::size_t count, std::int64_t star
         invariant("inconsistent planned selected counts");
     if (configuration.trade_start_ms)
         invariant("a selected window sets its own trade start");
+    if (configuration.window)
+        invariant("a selected window is given by its own bounds");
     if (configuration.magnifier_samples <= 0)
         invariant("magnifier_samples must be positive");
     switch (configuration.magnifier_distribution) {
@@ -163,8 +165,7 @@ void check_result(const pf_selected_window_counts_v1& counts,
         static_cast<std::uint64_t>(report.input_bars_processed) != expected.fed_input_bars ||
         static_cast<std::uint64_t>(report.script_bars_processed) != expected.fed_script_bars)
         invariant("report processed counts differ from planned fed counts");
-    if (report.equity_curve_len < 0 ||
-        static_cast<std::uint64_t>(report.equity_curve_len) != expected.window_script_bars + 1)
+    if (!detail::is_window_report(counts, report))
         invariant("selected equity curve length differs from window_script_bars + 1");
 }
 

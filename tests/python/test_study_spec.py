@@ -397,22 +397,37 @@ class StudySpecTest(unittest.TestCase):
                         [f"$.walk_forward.{expected}"],
                     )
 
-    def test_walk_forward_refuses_a_start_of_trading_of_the_dataset(self) -> None:
+    def test_walk_forward_refuses_a_start_of_trading_and_a_window_of_the_dataset(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "study.json"
-            document = valid_document()
-            document["datasets"][0]["trade_start_ms"] = 1704067200000
-            document["walk_forward"] = {"train": {"days": 10}, "test": {"days": 5}}
-            path.write_text(json.dumps(document), encoding="utf-8")
-            with self.assertRaises(StudySpecError) as caught:
-                load_study_spec(path)
-            self.assertEqual(
-                [str(issue) for issue in caught.exception.issues],
-                [
-                    "$.datasets[0].trade_start_ms: cannot be combined with "
-                    "walk_forward: every window has its own start of trading"
-                ],
-            )
+            for fields, words in (
+                (
+                    {"trade_start_ms": 1704067200000},
+                    "trade_start_ms: cannot be combined with walk_forward: every "
+                    "window has its own start of trading",
+                ),
+                (
+                    {"window_start_ms": 1704067200000, "window_end_ms": 1706745600000},
+                    "window_start_ms: cannot be combined with walk_forward: it cuts "
+                    "windows of its own",
+                ),
+            ):
+                with self.subTest(fields=fields):
+                    document = valid_document()
+                    document["datasets"][0].update(fields)
+                    document["walk_forward"] = {
+                        "train": {"days": 10},
+                        "test": {"days": 5},
+                    }
+                    path.write_text(json.dumps(document), encoding="utf-8")
+                    with self.assertRaises(StudySpecError) as caught:
+                        load_study_spec(path)
+                    self.assertEqual(
+                        [str(issue) for issue in caught.exception.issues],
+                        [f"$.datasets[0].{words}"],
+                    )
 
     def test_objective_policies_take_fail_trial_or_their_one_other_word(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

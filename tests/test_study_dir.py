@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Studies that keep their own folder, made by the native runner with the test strategy.
 
-Usage: test_study_dir.py NATIVE PLUGIN [unittest arguments].
+Usage: test_study_dir.py NATIVE PLUGIN WINDOWED [unittest arguments].
+WINDOWED is the test strategy of walk-forward, for the one study here that has a window.
 
 Most of these tests ask for one law: a study that was made in any number of parts has the same
 trials as one that was made at once, whatever has ended its parts. `study export` gives its rows
@@ -30,6 +31,7 @@ import unittest
 
 NATIVE = Path(sys.argv.pop(1)).resolve()
 PLUGIN = Path(sys.argv.pop(1)).resolve()
+WINDOWED = Path(sys.argv.pop(1)).resolve()
 
 # Whether every run begins in a process of its own. With the checker for threads that depends on
 # the checker, which may have threads of its own, so nothing is said there.
@@ -1101,6 +1103,14 @@ class StudyDirTests(unittest.TestCase):
             ]),
             "candidates": (("--sampler", "candidates", "--candidates", listed, *COUNTED), [
                 ("candidate_list", ("--candidates", other_list), ("sha256",))]),
+            # The last one, since a study without a window doesn't mention any.
+            "window": ((*GRID, "--strategy", WINDOWED, "--window-start-ms", 1700000600000,
+                        "--window-end-ms", 1700003000000), [
+                ("window", ("--window-start-ms", 1700000660000),
+                 ("window.start_ms", "1700000600000", "1700000660000")),
+                ("window", ("--window-end-ms", 1700003060000),
+                 ("window.end_ms", "1700003000000", "1700003060000")),
+            ]),
         }
         covered = set()
         if self.return_blocks():

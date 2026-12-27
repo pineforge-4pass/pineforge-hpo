@@ -130,6 +130,7 @@ struct Options {
     std::string script_timeframe;
     std::string chart_timezone;
     std::optional<std::int64_t> trade_start_ms;
+    std::optional<TimeWindow> window;
     std::uint64_t seed = 0;
     std::uint64_t max_trials = 0;
     // Presence of --max-trials, kept apart from the zero that means "not given" elsewhere.

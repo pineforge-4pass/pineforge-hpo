@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- A study can be about chosen days: the dataset's `window_start_ms` and `window_end_ms` say from when
+  to when, for the native runner `--window-start-ms` and `--window-end-ms`. The end is the first
+  moment that no longer belongs to the window. For all of June 2024 use `20240601` to `20240701`;
+  an end of `20240630` leaves out June 30. Earlier bars only warm the script up. The strategy
+  starts the window with its initial capital and no position. Every trade and figure comes from
+  the chosen days, just as in the engine's own report. Before, a study covered its whole file:
+  `trade_start_ms` could hold the orders back, but figures such as the gain a year counted the
+  earlier bars too. A result names its window as `applied_runtime.window`, and a study goes on only
+  with the same one. Without the two fields nothing changes. For C++ callers,
+  `BacktestConfiguration` gains `window`, and `TrialExecutor` gains `earlier_bars()`.
 - At the end of a search, the command says when no trial qualified and gives the most common
   reason and its count. It also says when no scored trial traded, or a trial limit covered only
   part of a grid. Before, these facts were left to the reader of the result.
@@ -109,12 +119,12 @@
 - A price file with times in seconds, microseconds or nanoseconds is refused with the way out,
   including files with finer bars or those of another symbol. Before, the script got wrong dates.
   For C++ callers, `Dataset::load_csv()` takes the timeframe of the bars as well.
-- `trade_start_ms` now reads a day such as `20251201` as midnight UTC when that time falls
-  within the chart. Before, the number was read as milliseconds in January 1970. Seconds,
-  microseconds and nanoseconds are also converted when they place the start within the chart.
-  A start between milliseconds rounds up. A number already in range as milliseconds, or one
-  that fits none of these readings, stays unchanged. The runner reports each conversion once
-  and records the milliseconds used for trading in `applied_runtime.trade_start_ms`.
+- `trade_start_ms` and both window bounds accept a date such as `20251201` at midnight UTC,
+  even outside the price file. A start after the last bar means no trades. Before, a date could
+  be read as milliseconds in January 1970. Milliseconds in the chart still take precedence.
+  The runner also recognizes seconds, microseconds and nanoseconds. Fractions of a millisecond
+  round up for starts and down for ends. The runner reports each conversion once and records
+  the times in milliseconds in `applied_runtime`.
 - When a study names a compiled strategy (`artifact`) with another engine inside than the one that
   is installed, `pineforge-hpo run` and `walk-forward` say so on standard error and go on. Before,
   the older engine did the work without a word.

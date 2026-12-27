@@ -91,8 +91,9 @@ listed provider. Whichever copy executes, its command is then in the descriptor.
 
 This is a deliberate coupling and it is conservative. A change of a provider's generated command
 (its per-source options, a definition, a usage requirement, the compiler) or of its source moves
-the Sobol identity although no Sobol arithmetic changed, and so refuses a floating-point Sobol
-continuation made before the change. Nothing of the TPE side is read for any other purpose or
+the Sobol identity even if no Sobol arithmetic changed. When only the build differs, a floating-point
+Sobol study can continue if the new generator reproduces every recorded point exactly.
+Nothing of the TPE side is read for any other purpose or
 written: the options of the providers, the TPE flag text and the TPE checkpoint identity keep
 their bytes (the tests compare them with and without Sobol, and after a provider flag or source
 change). The providers need not carry the strict recipe to be bound, but both do today, and the

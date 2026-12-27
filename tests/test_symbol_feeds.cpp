@@ -32,10 +32,20 @@ void check_window_bounds() {
     };
     require(upper(20240117, "1D") == end && upper(end / 1000, "D") == end,
             "the last daily bar's exclusive end was not recognised");
-    require(upper(20240117, "60") == 20240117 && upper(20240118, "1D") == 20240118,
-            "an end after the last period was mistaken for a chart time");
-    require(pfh::cli::normalize_moment_ms("window_start_ms", 20240117, chart) == 20240117,
-            "a start used the extra time reserved for an exclusive end");
+    require(upper(20240117, "60") == end && upper(20240118, "1D") == end + 86'400'000,
+            "a date outside the chart was taken as milliseconds");
+    require(pfh::cli::normalize_moment_ms("window_start_ms", 20240117, chart) == end,
+            "the next day's start was read differently from the previous day's end");
+    std::vector<pf_bar_t> old_rows(2);
+    old_rows.front().timestamp = 86'400'000;
+    old_rows.back().timestamp = last;
+    const pfh::Dataset long_chart(std::move(old_rows));
+    constexpr auto limit = 4'102'444'800'000LL;
+    require(pfh::cli::normalize_moment_ms("window_end_ms", limit, long_chart, true, "D") == limit,
+            "the exclusive end of 2099 moved into 1970");
+    require(pfh::cli::normalize_moment_ms("trade_start_ms", 20240112, long_chart) ==
+                last - 4 * 86'400'000,
+            "a valid date lost to seconds on a chart spanning both readings");
     const auto fraction = last * 1000 - 1;
     require(upper(fraction, "60") == last - 1 &&
                 pfh::cli::normalize_moment_ms("window_start_ms", fraction, chart) == last,

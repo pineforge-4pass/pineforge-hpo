@@ -205,6 +205,12 @@ void compute_report_return_blocks(const pf_report_t& report,
 
 namespace detail {
 
+bool is_window_report(const pf_selected_window_counts_v1& counts,
+                      const pf_report_t& report) noexcept {
+    return report.equity_curve_len > 0 &&
+           static_cast<std::uint64_t>(report.equity_curve_len) - 1 == counts.window_script_bars;
+}
+
 std::vector<ChartMonth> run_months(const BacktestConfiguration& configuration,
                                    const pf_bar_t* bars, std::size_t count) {
     if (!configuration.return_stats_monthly || count == 0 ||
@@ -213,10 +219,12 @@ std::vector<ChartMonth> run_months(const BacktestConfiguration& configuration,
     // A curve point bears the open of its script bar. That can lie before the first input bar, by
     // less than one script bar, and script bars last a year at most.
     constexpr std::int64_t more_than_a_year = std::int64_t{400} * 86'400'000;
-    return chart_months(
-        configuration.chart_timezone,
-        std::max(bars[0].timestamp, kReturnStatsUtcMinMs + more_than_a_year) - more_than_a_year,
-        bars[count - 1].timestamp);
+    std::int64_t first_ms =
+        std::max(bars[0].timestamp, kReturnStatsUtcMinMs + more_than_a_year) - more_than_a_year;
+    // The first point of a window bears the window's start, however long before the bars that is.
+    if (configuration.window)
+        first_ms = std::min(first_ms, configuration.window->start_ms);
+    return chart_months(configuration.chart_timezone, first_ms, bars[count - 1].timestamp);
 }
 
 ReportSnapshot copy_report(const pf_report_t& report,
@@ -348,6 +356,85 @@ DatasetView whole_dataset(const std::shared_ptr<const StrategyPlugin>& plugin,
     return DatasetView(std::move(dataset));
 }
 
+// How many bars of the view open before a time.
+std::size_t bars_before(const DatasetView& view, std::int64_t time_ms) {
+    const pf_bar_t* const bars = view.data();
+    const auto opens_before = [](const pf_bar_t& bar, std::int64_t time) {
+        return bar.timestamp < time;
+    };
+    return static_cast<std::size_t>(
+        std::lower_bound(bars, bars + view.size(), time_ms, opens_before) - bars);
+}
+
+// A distant end means through the last bar. Only the engine call needs a bound
+// exactly representable as a double; keep the requested integer in study history.
+constexpr std::int64_t last_engine_ms = 9'007'199'254'740'991;
+
+std::int64_t engine_end(const TimeWindow& window) {
+    return std::min(window.end_ms, last_engine_ms);
+}
+
+// The bars that the runs of a configuration get. With a window they end where it ends.
+DatasetView bars_of_runs(DatasetView view, const BacktestConfiguration& configuration) {
+    if (!configuration.window)
+        return view;
+    const auto [start_ms, end_ms] = *configuration.window;
+    const auto invalid = [](const char* reason, const std::string& message) {
+        return TypedHpoError<std::invalid_argument>("hpo_study_spec_invalid",
+                                                    {{"reason", reason}}, message);
+    };
+    const std::string from_to =
+        "from " + std::to_string(start_ms) + " to " + std::to_string(end_ms);
+    if (start_ms >= end_ms || start_ms < -last_engine_ms)
+        throw invalid("backtest", "a window has to start before it ends and no earlier than "
+                                  "-9007199254740991 ms; this one is " + from_to);
+    if (configuration.trade_start_ms)
+        throw invalid("backtest", "a window has its own start of trading, so trade_start_ms " +
+                                      std::to_string(*configuration.trade_start_ms) +
+                                      " can't stand beside the one " + from_to);
+    const std::size_t count = bars_before(view, engine_end(*configuration.window));
+    if (count <= bars_before(view, start_ms))
+        throw invalid("study",
+                      "no bar of the chart lies in the window " + from_to +
+                          (view.empty() ? std::string()
+                                        : "; the chart's first bar opens at " +
+                                              std::to_string(view.data()[0].timestamp) +
+                                              " and its last one at " +
+                                              std::to_string(
+                                                  view.data()[view.size() - 1].timestamp)));
+    return DatasetView(view.owner, view.begin, count);
+}
+
+// A library that can't run a window, or refuses this one, stops a study before its first trial.
+void require_window(const StrategyPlugin& plugin, const TimeWindow& window) {
+    try {
+        plugin.require_selected_window();
+        const detail::TrialResources validation(plugin, plugin.create_strategy());
+        plugin.set_selected_window(validation.strategy(), window.start_ms, engine_end(window));
+    } catch (const HpoError& error) {
+        if (error.code() != "hpo_walkforward_unavailable")
+            throw;
+        throw TypedHpoError<std::runtime_error>(
+            "hpo_plugin_invalid", {{"reason", "setter_missing"}},
+            "this strategy library can't run a window of its chart; build the strategy again with "
+            "engine 1.6.2 or later (" + std::string(error.what()) + ")");
+    }
+}
+
+// What a run gives counts for a trial only if it is the window's.
+void require_window_report(const StrategyPlugin& plugin, pf_strategy_t strategy,
+                           const pf_report_t& report) {
+    std::string why = "the report has other bars";
+    try {
+        if (detail::is_window_report(plugin.selected_window_counts(strategy), report))
+            return;
+    } catch (const HpoError& error) {
+        why = error.what();
+    }
+    throw TypedHpoError<std::runtime_error>("hpo_invariant", {},
+                                            "the window had no effect on this run: " + why);
+}
+
 }  // namespace
 
 std::optional<double> ReportSnapshot::metric(std::string_view path) const noexcept {
@@ -392,7 +479,7 @@ TrialExecutor::TrialExecutor(std::shared_ptr<const StrategyPlugin> plugin,
                              DatasetView view,
                              BacktestConfiguration configuration)
     : plugin_(std::move(plugin)),
-      view_(std::move(view)),
+      view_(bars_of_runs(std::move(view), configuration)),
       configuration_(std::move(configuration)) {
     if (!plugin_) {
         throw TypedHpoError<std::invalid_argument>("hpo_invariant", {},
@@ -458,6 +545,10 @@ TrialExecutor::TrialExecutor(std::shared_ptr<const StrategyPlugin> plugin,
         detail::TrialResources validation(*plugin_, plugin_->create_strategy());
         detail::apply_start_and_finer_bars(*plugin_, validation.strategy(), configuration_);
     }
+    if (configuration_.window) {
+        require_window(*plugin_, *configuration_.window);
+        earlier_bars_ = bars_before(view_, configuration_.window->start_ms);
+    }
     if (detail::jailed_profile_requested()) {
         // First attach belongs to single-threaded startup, before any worker is created.
         // This handle carries no trial settings and cannot publish a report or result.
@@ -486,6 +577,8 @@ TrialExecutionResult TrialExecutor::execute_prefix(const ParameterValues& inputs
     detail::TrialResources resources(*plugin_, plugin_->create_strategy());
     detail::apply_trial_settings(*plugin_, resources.strategy(), inputs, strategy_overrides,
                                  configuration_);
+    if (const auto& window = configuration_.window)
+        plugin_->set_selected_window(resources.strategy(), window->start_ms, engine_end(*window));
     try {
         detail::prepare_jailed_handle(*plugin_, resources.strategy());
     } catch (const EngineError& error) {
@@ -517,6 +610,8 @@ TrialExecutionResult TrialExecutor::execute_prefix(const ParameterValues& inputs
         failed.error_args = plugin_->last_error_args(resources.strategy());
         return failed;
     }
+    if (configuration_.window)
+        require_window_report(*plugin_, resources.strategy(), resources.report);
 
     // Blocks describe one curve: the full window. A prefix rung is a different, shorter series, so
     // it is never reduced against the S of the full window, and the request is local to this call.

@@ -1046,6 +1046,15 @@ def _native_command(
         command.extend(("--verify-bin", dataset.verify_bin))
     if dataset.trade_start_ms is not None:
         command.extend(("--trade-start-ms", str(dataset.trade_start_ms)))
+    if dataset.window_start_ms is not None:
+        command.extend(
+            (
+                "--window-start-ms",
+                str(dataset.window_start_ms),
+                "--window-end-ms",
+                str(dataset.window_end_ms),
+            )
+        )
     if dataset.aux_security_feed is not None:
         command.extend(
             (

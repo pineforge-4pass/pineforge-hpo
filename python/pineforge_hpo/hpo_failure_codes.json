@@ -420,7 +420,8 @@
             "symbol_facts",
             "symbol_feeds",
             "trade_start",
-            "warm_start"
+            "warm_start",
+            "window"
           ]
         }
       },
