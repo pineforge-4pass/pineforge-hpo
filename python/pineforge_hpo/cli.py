@@ -58,6 +58,7 @@ from .study_spec import (
     load_study_spec,
 )
 from .transpile import legacy_input_kind_version
+from .warm_binary import MAGIC as _WARM_MAGIC
 from .window_plan import (
     WindowPlanError,
     require_window_plan_block,
@@ -1409,11 +1410,112 @@ def _is_stream(status: os.stat_result) -> bool:
     return not (stat.S_ISREG(status.st_mode) or stat.S_ISDIR(status.st_mode))
 
 
+def _trial_prefix(source: BinaryIO) -> bool:
+    return bool(
+        re.match(
+            rb'\s*\{\s*(?:"tpe_history_switch"\s*:\s*(?:null|\d+)\s*,\s*)?'
+            rb'"trial_id"\s*:\s*\d+\s*,\s*"status"\s*:\s*"[a-z_]+"\s*,\s*'
+            rb'"feasible"\s*:\s*(?:true|false)\s*,',
+            source.read(65536),
+        )
+    )
+
+
+def _result_prefix(source: BinaryIO) -> bool:
+    """Recognize the native header or the Python writer's sorted artifact fields."""
+    reader = _ResultJson(source, chunk_bytes=65536, diagnostic_bytes=65536)
+
+    def key() -> str:
+        reader.whitespace()
+        name = ""
+        for part in reader.string_chunks():
+            name += part
+            if len(name) > 64:
+                raise ValueError("unexpected result key")
+        reader.whitespace()
+        reader.take(b":")
+        reader.whitespace()
+        return name
+
+    try:
+        reader.whitespace()
+        reader.take(b"{")
+        # Metadata can occupy many buffers. Leave the trials on disk.
+        start = reader.tell()
+        name = key()
+        native = name == "schema_version"
+        if native:
+            reader.take(b"1")
+            reader.whitespace()
+            reader.take(b",")
+            start = reader.tell()
+            name = key()
+        for field, kind in (("read_first", b"["), ("applied_runtime", b"{")):
+            if name == field and not (native and field == "applied_runtime"):
+                if reader.peek() != kind:
+                    return False
+                reader.skip()
+                reader.whitespace()
+                reader.take(b",")
+                start = reader.tell()
+                name = key()
+        source.seek(start)
+        text = source.read(65536).decode("utf-8", errors="surrogateescape").lstrip()
+    except (ValueError, RecursionError):
+        return False
+    if native:
+        return bool(
+            re.match(
+                r'"space_hash_version"\s*:\s*\d+\s*,\s*'
+                r'"space_hash"\s*:\s*"[0-9a-f]{64}"'
+                r'|"pineforge_hpo_version"\s*:\s*"[^"]+"\s*,\s*'
+                r'"sampler_implementation"\s*:',
+                text,
+            )
+        )
+    return bool(
+        re.match(
+            r'"artifact"\s*:\s*\{\s*"artifact_key"\s*:\s*"[0-9a-f]{64}"\s*,\s*'
+            r'"cache_hit"\s*:\s*(?:true|false)\s*,',
+            text,
+        )
+    )
+
+
+def _check_output(
+    path: Path, matches: Callable[[BinaryIO], bool], overwrite: bool
+) -> None:
+    try:
+        resolved = path.resolve()
+        try:
+            status = resolved.stat()
+        except FileNotFoundError:
+            return
+        if stat.S_ISDIR(status.st_mode):
+            raise _cli_error("hpo_output_io_failed", {}, f"{path} is a directory")
+        if _is_stream(status) or not status.st_size or overwrite:
+            return
+        with resolved.open("rb") as source:
+            if matches(source):
+                return
+    except OSError as error:
+        raise _cli_error(
+            "hpo_output_io_failed", {}, f"cannot check {path}: {error}"
+        ) from error
+    raise CliError(
+        f"{path} is there already and isn't a result of pineforge-hpo; "
+        "name another file, or add --overwrite"
+    )
+
+
 class _OutputPaths:
     """Check destinations before creating them, including files with several names."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, overwrite: bool = False, keep_parent: bool = False) -> None:
         self.names: dict[Path | tuple[int, int], str] = {}
+        self.overwrite = overwrite
+        self.keep_parent = keep_parent
+        self.expected: dict[Path, Callable[[BinaryIO], bool]] = {}
 
     @staticmethod
     def _keys(path: Path) -> Iterator[Path | tuple[int, int]]:
@@ -1434,7 +1536,12 @@ class _OutputPaths:
             yield resolved
             yield status.st_dev, status.st_ino
 
-    def add(self, option: str, path: Path) -> None:
+    def add(
+        self,
+        option: str,
+        path: Path,
+        matches: Callable[[BinaryIO], bool] | None = None,
+    ) -> None:
         name = f"{option} {path}"
         for key in self._keys(path):
             if key in self.names:
@@ -1443,15 +1550,43 @@ class _OutputPaths:
                     "give another name"
                 )
             self.names[key] = name
+        if matches is not None:
+            self.expected[path] = matches
 
-    def protect(self, path: Path | None, role: str) -> None:
+    def check_existing(self, warm_start: str | Path | None = None) -> None:
+        parent = Path(warm_start).expanduser() if warm_start is not None else None
+        replacement = self.destination(parent)
+        if parent is not None and replacement:
+            try:
+                allowed = (
+                    self.keep_parent
+                    and replacement.startswith("--output ")
+                    and parent.is_file()
+                    and not is_binary_warm(parent)
+                )
+            except OSError as error:
+                raise WarmStartError(f"warm-start incompatible: {error}") from error
+            if not allowed:
+                raise CliError(
+                    f"{replacement} is the --warm-start input ({parent}); "
+                    "give another name"
+                )
+        for path, matches in self.expected.items():
+            if replacement and matches is _result_prefix:
+                continue
+            _check_output(path, matches, self.overwrite)
+
+    def destination(self, path: Path | None) -> str | None:
         if path is None or not self.names:
-            return
+            return None
         for key in self._keys(path):
             if key in self.names:
-                raise CliError(
-                    f"{self.names[key]} is {role} ({path}); give another name"
-                )
+                return self.names[key]
+        return None
+
+    def protect(self, path: Path | None, role: str) -> None:
+        if name := self.destination(path):
+            raise CliError(f"{name} is {role} ({path}); give another name")
 
     def study_files(self, folder: Path, *, export: bool = False) -> None:
         directory = folder.resolve()
@@ -1468,7 +1603,7 @@ class _OutputPaths:
         if not export:
             self.add("--study-dir", folder / "study.json")
             self.add("--study-dir", folder / "study.json.tmp")
-        for path in _folder_entries(folder):
+        for path in _folder_entries(folder, study_dir=not export):
             if not _STUDY_FILE.fullmatch(path.name):
                 continue
             if export:
@@ -1496,12 +1631,18 @@ class _OutputPaths:
                         self.add("--output-dir", window / name)
 
 
-def _folder_entries(folder: Path) -> Iterator[Path]:
+def _folder_entries(folder: Path, *, study_dir: bool = False) -> Iterator[Path]:
     try:
         yield from folder.iterdir()
     except FileNotFoundError:
         return
     except OSError as error:
+        if study_dir:
+            raise _cli_error(
+                "hpo_study_io_failed",
+                {"operation": "open"},
+                f"--study-dir: cannot open {folder}: {error.strerror}",
+            ) from error
         raise _cli_error(
             "hpo_output_io_failed", {}, f"cannot check {folder}: {error}"
         ) from error
@@ -1629,6 +1770,8 @@ def prepare_run(
     outputs = _outputs if _outputs is not None else _OutputPaths()
     if study_dir is not None:
         outputs.study_files(Path(study_dir).expanduser())
+    if native is not None:
+        outputs.protect(Path(native).expanduser(), "the native runner")
     if wrapper_launched:
         _require_wrapper_codegen_identity()
     if warm_start is not None and study_dir is None:
@@ -1636,6 +1779,7 @@ def prepare_run(
         _protect_study(
             outputs, preflight, symbol_feeds, syminfo, session_calendar, window_plan
         )
+        outputs.check_existing(warm_start)
         _validate_trial_limit(preflight)
         if preflight.sampler.kind == "dlib_global":
             raise WarmStartError(
@@ -1693,8 +1837,7 @@ def prepare_run(
         _protect_study(
             outputs, study, symbol_feeds, syminfo, session_calendar, window_plan
         )
-    if native is not None:
-        outputs.protect(Path(native).expanduser(), "the native runner")
+        outputs.check_existing(warm_start)
     symbol_options = _symbol_options(syminfo, session_calendar)
     planner = None if window_plan is None else Path(window_plan).expanduser().resolve()
     planner_engine: Path | None = None
@@ -2639,11 +2782,14 @@ def _run(
     jailed = _is_jailed()
     inherited_fds = _inherited_fds(args.progress_fd)
     part_options = _part_options(args)
-    outputs = _OutputPaths()
+    outputs = _OutputPaths(
+        overwrite=args.overwrite,
+        keep_parent=args.trials_out in (None, "all") and args.study_dir is None,
+    )
     if args.output:
-        outputs.add("--output", Path(args.output).expanduser())
+        outputs.add("--output", Path(args.output).expanduser(), _result_prefix)
     if args.trials_file:
-        outputs.add("--trials-file", Path(args.trials_file).expanduser())
+        outputs.add("--trials-file", Path(args.trials_file).expanduser(), _trial_prefix)
     study = load_study_spec(
         args.study,
         continuation=args.warm_start is not None or args.study_dir is not None,
@@ -2667,6 +2813,8 @@ def _run(
         command[command.index("--max-trials") + 1] = str(args.max_trials)
     command.extend(part_options)
     command.extend(forwarded)
+    if args.overwrite:
+        command.append("--overwrite")
     # None selects directory-free spools for jailed stdout-only runs.
     # Unjailed runs still honor non-empty TMPDIR without an alternate retry.
     directory = None
@@ -2900,12 +3048,17 @@ def _warm_encode(
     *,
     publication_state: _PublicationState | None = None,
 ) -> int:
-    outputs = _OutputPaths()
-    outputs.add("--output", Path(args.output))
+    outputs = _OutputPaths(overwrite=args.overwrite)
+    outputs.add(
+        "--output",
+        Path(args.output),
+        lambda src: src.read(len(_WARM_MAGIC)) == _WARM_MAGIC,
+    )
     outputs.protect(Path(args.input), "the input history")
     _protect_encoding_inputs(outputs, Path(args.spec))
     native = _resolve_native(args.native)
     outputs.protect(native, "the native runner")
+    outputs.check_existing()
     command = [
         str(native),
         "warm-encode",
@@ -2920,6 +3073,8 @@ def _warm_encode(
         if args.block_trials <= 0:
             raise _cli_error("hpo_cli_usage", {}, "--block-trials must be positive")
         command.extend(("--block-trials", str(args.block_trials)))
+    if args.overwrite:
+        command.append("--overwrite")
     return subprocess.run(command, check=False).returncode
 
 
@@ -2929,16 +3084,41 @@ def _study(
     publication_state: _PublicationState | None = None,
 ) -> int:
     arguments = args.arguments
-    outputs = _OutputPaths()
-    if arguments[:1] == ["export"] and len(arguments) >= 4:
-        options = dict(zip(arguments[2::2], arguments[3::2], strict=False))
-        if options.get("--output"):
-            outputs.add("--output", Path(options["--output"]))
-            outputs.study_files(Path(arguments[1]), export=True)
+    output = None
+    overwrite = False
+    if arguments[:1] == ["export"] and len(arguments) >= 2:
+        options = iter(arguments[2:])
+        arguments = arguments[:2]
+        for option in options:
+            if option == "--overwrite":
+                if not overwrite:
+                    arguments.append(option)
+                overwrite = True
+                continue
+            arguments.append(option)
+            value = next(options, None)
+            if value is None:
+                break
+            arguments.append(value)
+            if option == "--output":
+                output = value
+    outputs = _OutputPaths(overwrite=overwrite)
+    if output:
+        outputs.add("--output", Path(output), _trial_prefix)
+        outputs.study_files(Path(arguments[1]), export=True)
     native = _resolve_native(args.native)
     outputs.protect(native, "the native runner")
+    outputs.check_existing()
     command = [str(native), "study", *arguments]
     return subprocess.run(command, check=False).returncode
+
+
+def _add_overwrite(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="allow replacing unrelated files at output paths; inputs stay protected",
+    )
 
 
 def _add_build_options(parser: argparse.ArgumentParser) -> None:
@@ -3067,7 +3247,13 @@ def _parser() -> argparse.ArgumentParser:
 
     run_parser = commands.add_parser("run", help="execute a StudySpec v1 JSON file")
     _add_study_options(run_parser)
-    run_parser.add_argument("--output", help="write the final JSON result atomically")
+    run_parser.add_argument(
+        "--output",
+        "--o",
+        help="write the final JSON result atomically; use --overwrite to replace "
+        "another kind of file",
+    )
+    _add_overwrite(run_parser)
     run_parser.add_argument(
         "--result-chunk-bytes",
         default=_RUN_CHUNK_BYTES_DEFAULT,
@@ -3084,7 +3270,11 @@ def _parser() -> argparse.ArgumentParser:
         "--warm-start",
         help="binary v2 blocks, parent fd-3 JSONL or complete result JSON",
     )
-    run_parser.add_argument("--trials-file", help="write only new trials as JSONL")
+    run_parser.add_argument(
+        "--trials-file",
+        help="write only new trials as JSONL; use --overwrite to replace "
+        "another kind of file",
+    )
     run_parser.add_argument(
         "--study-dir",
         metavar="DIR",
@@ -3159,8 +3349,12 @@ def _parser() -> argparse.ArgumentParser:
         "--input", required=True, help="complete JSON/JSONL history"
     )
     encode_parser.add_argument(
-        "--output", required=True, help="binary warm output path"
+        "--output",
+        "--o",
+        required=True,
+        help="binary warm output path; use --overwrite to replace another kind of file",
     )
+    _add_overwrite(encode_parser)
     encode_parser.add_argument(
         "--block-trials", type=int, help="maximum rows per output block"
     )
@@ -3176,7 +3370,8 @@ def _parser() -> argparse.ArgumentParser:
         "arguments",
         nargs=argparse.REMAINDER,
         metavar="{plan,check,join,info,export} DIR ...",
-        help="forwarded to the native command `study`",
+        help="forwarded to the native command `study`; export DIR --output FILE "
+        "writes trials as JSONL; use --overwrite to replace another kind of file",
     )
     study_parser.set_defaults(handler=_study)
     return parser

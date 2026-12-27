@@ -7,6 +7,7 @@
 
 #include "continuation.hpp"
 #include "engine_warnings.hpp"
+#include "output_kind.hpp"
 #include "say.hpp"
 #include "study_folder.hpp"
 #include "study_plan.hpp"
@@ -44,6 +45,7 @@ struct CommandLine {
     std::filesystem::path folder;
     bool needed = false;
     bool keep_replaced = false;
+    bool overwrite = false;
     PlannedPart part;
     std::uint64_t from = 0;
     std::uint64_t to = std::numeric_limits<std::uint64_t>::max();
@@ -113,6 +115,8 @@ inline CommandLine parse_command(int argc, char** argv) {
             out.to = id();
         else if (print && option == "--output")
             out.output = value();
+        else if (print && option == "--overwrite")
+            out.overwrite = true;
         else
             command_usage("unknown option for study " + out.action + ": " + option);
     }
@@ -513,6 +517,10 @@ int run_command(int argc, char** argv, Line line) {
                                                         options.action);
     };
     if (options.action == "export") {
+        if (!options.output.empty()) {
+            export_target(options);  // Study inputs stay protected even with --overwrite.
+            detail::check_output_kind(options.output, detail::OutputKind::trials, options.overwrite);
+        }
         const auto next = options.output.empty() ? std::numeric_limits<std::uint64_t>::max()
                                                  : read_study(options.folder).next_id;
         const auto rows = [&](auto take) {

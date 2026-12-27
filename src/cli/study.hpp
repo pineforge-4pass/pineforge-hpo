@@ -83,6 +83,7 @@ struct Options {
     std::filesystem::path ohlcv_bin;
     BinaryVerification verify_bin = BinaryVerification::Full;
     std::filesystem::path output;
+    bool overwrite = false;
     std::filesystem::path trials_file;
     std::filesystem::path warm_start;
     std::shared_ptr<const detail::WarmHistory> warm_history;
