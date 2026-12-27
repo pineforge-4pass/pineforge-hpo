@@ -115,6 +115,65 @@ class EngineWarningsTests(unittest.TestCase):
                     else:
                         self.assertNotIn("Did you mean", said[0])
 
+    def test_missing_result_directory_precedes_trial_warnings(self) -> None:
+        destination = self.root / "reports" / "result.json"
+        options = (*told(MISSING), "--output", destination)
+        result, said = self.search(*options, expected=1)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["failure"]["code"], "hpo_output_io_failed")
+        self.assertEqual(result["failure"]["exit_code"], 1)
+        self.assertEqual(said, [f"cannot open output file: {destination}"])
+        self.assertFalse(destination.parent.exists())
+
+        destination.parent.mkdir()
+        result, said = self.search(*options)
+        self.assertEqual(json.loads(destination.read_bytes()), result)
+        self.assertEqual(result["best_trial_id"], self.best)
+        self.assertEqual(said.count(SAID[MISSING["code"]]), 1)
+
+    def test_new_study_keeps_its_own_files(self) -> None:
+        for i, (option, name) in enumerate((
+            ("--output", "state-1.json"), ("--output", "rows-0-0.pfr"),
+            ("--output", ""), ("--trials-file", "state-1.json.tmp"),
+            ("--scheduler-stats", "tried-0-0.bits"),
+        )):
+            for overwrite in ((), ("--overwrite",)):
+                with self.subTest(option=option, name=name, overwrite=overwrite):
+                    folder = self.root / f"study-{i}-{len(overwrite)}"
+                    target = folder / name
+                    result, said = self.search("--study-dir", folder, "--max-trials", 1,
+                                               option, target, *overwrite, expected=1)
+                    self.assertEqual(result["failure"]["code"], "hpo_cli_usage")
+                    self.assertIn(option, said[0])
+                    self.assertFalse(folder.exists())
+
+        folder = self.root / "new"
+        link = self.root / "result.json"
+        link.symlink_to("new/state-1.json")
+        result, said = self.search("--study-dir", folder, "--max-trials", 1,
+                                   "--output", link, "--overwrite", expected=1)
+        self.assertEqual(result["failure"]["code"], "hpo_cli_usage")
+        self.assertFalse(folder.exists())
+        self.assertTrue(link.is_symlink())
+        path = folder / "result.json"
+        first, _ = self.search("--study-dir", folder, "--max-trials", 1, "--output", path)
+        self.assertEqual(json.loads(path.read_bytes()), first)
+        continued, _ = self.search("--study-dir", folder)
+        self.assertEqual(continued["best_trial_id"], self.best)
+
+    def test_dangling_result_link_precedes_trial_warnings(self) -> None:
+        link = self.root / "result.json"
+        link.symlink_to("missing/result.json")
+        options = (*told(MISSING), "--output", link)
+        result, said = self.search(*options, expected=1)
+        self.assertEqual(result["failure"]["code"], "hpo_output_io_failed")
+        self.assertEqual(said, [f"cannot open output file: {link}"])
+        self.assertTrue(link.is_symlink())
+        (self.root / "missing").mkdir()
+        result, _ = self.search(*options)
+        self.assertEqual(json.loads(link.read_bytes()), result)
+        self.assertTrue(link.is_symlink())
+
     def test_every_trial_failed_with_the_same_chart_error(self) -> None:
         for mode in ("all", "none"):
             with self.subTest(mode=mode):

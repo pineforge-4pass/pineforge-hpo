@@ -3444,10 +3444,20 @@ OutputFiles run_outputs(const Options& options) {
             {"--output", &options.output}, {"--trials-file", &options.trials_file},
             {"--scheduler-stats", &options.scheduler_stats},
         };
-        for (const auto& [option, path] : outputs)
-            if (!path->empty() && pfh::study::is_own_file(options.study_dir, *path))
-                usage_error(std::string(option) + " must not name a file of the study itself: " +
-                            path->string());
+        for (const auto& [option, path] : outputs) {
+            if (path->empty())
+                continue;
+            // The folder and the checkpoint may both be new. Compare their
+            // intended names as well as checking links to existing files.
+            const auto target = destination_name(*path);
+            if (same_dataset_file(options.study_dir, target) ||
+                (pfh::study::reserved_name(target.filename().string()) &&
+                 same_dataset_file(options.study_dir / target.filename(), target)) ||
+                pfh::study::is_own_file(options.study_dir, *path))
+                throw pfh::TypedHpoError<std::invalid_argument>(
+                    "hpo_cli_usage", {}, std::string(option) +
+                    " must not name a file of the study itself: " + path->string());
+        }
         files.add("--study-dir", options.study_dir / "study.json");
         files.add("--study-dir", options.study_dir / "study.json.tmp");
         files.reserve_folder(options.study_dir);
@@ -3813,6 +3823,15 @@ static PreparedStudy prepare_study_inputs(
     // these checks have finished, but before admitting the folder's history.
     if (folder)
         *folder = open_study_folder(options);
+    // A new study may have created the result directory. Check it before
+    // scoring, without opening or truncating the result until publication.
+    if (folder && !options.output.empty()) {
+        std::error_code error;
+        if (!std::filesystem::exists(options.output, error) &&
+            !std::filesystem::is_directory(destination_name(options.output).parent_path(), error))
+            throw pfh::TypedHpoError<std::runtime_error>(
+                "hpo_output_io_failed", {}, "cannot open output file: " + options.output.string());
+    }
     if (options.symbol_feeds || options.aux_security_feed.bars) {
         const pfh::SymbolFeeds none;
         options.symbol_feeds_record = pfh::detail::symbol_feeds_record(
