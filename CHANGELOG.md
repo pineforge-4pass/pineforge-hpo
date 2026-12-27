@@ -4,7 +4,7 @@
 
 - A study can be about chosen days: the dataset's `window_start_ms` and `window_end_ms` say from when
   to when, for the native runner `--window-start-ms` and `--window-end-ms`. The end is the first
-  moment that no longer belongs to the window. For all of June 2024 use `20240601` to `20240701`;
+  moment that no longer belongs to the window. For June 2024 in UTC use `20240601` to `20240701`;
   an end of `20240630` leaves out June 30. Earlier bars only warm the script up. The strategy
   starts the window with its initial capital and no position. Every trade and figure comes from
   the chosen days, just as in the engine's own report. Before, a study covered its whole file:
@@ -119,12 +119,15 @@
 - A price file with times in seconds, microseconds or nanoseconds is refused with the way out,
   including files with finer bars or those of another symbol. Before, the script got wrong dates.
   For C++ callers, `Dataset::load_csv()` takes the timeframe of the bars as well.
-- `trade_start_ms` and both window bounds accept a date such as `20251201` at midnight UTC,
-  even outside the price file. A start after the last bar means no trades. Before, a date could
-  be read as milliseconds in January 1970. Milliseconds in the chart still take precedence.
+- `trade_start_ms`, both window bounds and the walk-forward's `start_ms` and `end_ms`
+  accept a date such as `20251201` at midnight UTC, even outside the price file. You can
+  also give `2025-12-01`, `2025-12-01T09:30`, `2025-12-01T09:30:17Z` or `20251201093017`.
+  Put dates with dashes in quotes in a study file. A start of trading after the last bar
+  means no trades. Before, a date could be read as milliseconds in January 1970.
+  Milliseconds in the chart still take precedence.
   The runner also recognizes seconds, microseconds and nanoseconds. Fractions of a millisecond
   round up for starts and down for ends. The runner reports each conversion once and records
-  the times in milliseconds in `applied_runtime`.
+  the times in milliseconds in `applied_runtime` or the walk-forward folder's `request`.
 - When a study names a compiled strategy (`artifact`) with another engine inside than the one that
   is installed, `pineforge-hpo run` and `walk-forward` say so on standard error and go on. Before,
   the older engine did the work without a word.

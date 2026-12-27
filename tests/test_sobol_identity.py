@@ -13,9 +13,11 @@ independent implementation of the declared normalization rule (imported from the
 identity test, which owns the rule's test copy) and compares it with the generator's output, on
 synthetic compilation databases (the generator is a pure function of its inputs), on configured
 fixture projects, and on copies of the real project. The resume scenario checks two bound native
-builds with the same plugin; --resume accepts an existing pair with study folders and the fake
-strategy with its adjacent manifest.json. Use --both-current when both binaries can read build
-histories, to test the return to the writer too. This does not prove arithmetic, repeat or
+builds with the same plugin; --resume accepts a JSON writer, a reader with study folders and the
+fake strategy with its adjacent manifest.json. A writer such as 2.0.2 does not identify the
+strategy that scored its trials. Check that gap separately from the sampler's build boundary.
+Use --both-current when both binaries can read build histories, to test the return to the
+writer too. This does not prove arithmetic, repeat or
 worker-count invariance, and it does not replace the reference-value proofs or the measured-pair
 qualification.
 """
@@ -1408,7 +1410,8 @@ def check_history(directory, writer, reader, plugin, bars, space, numeric, both_
                     and state["study_id"] == manifest["study_id"]
                     and state["next_id"] == result["sobol"]["next_index"]
                     and state["sampler"] == (result["sobol"]["numeric_build_identity"] or "")
-                    and state["inexact_from"] == result["study_folder"]["inexact_from"]
+                    and state["inexact_from"] == ("4" if numeric and result.get("sobol_builds")
+                                                  else None)
                     and state["notes"].get("sobol_builds") == result.get("sobol_builds"),
                     f"{folder}: saved Sobol state differs from the reported history")
         return result
@@ -1418,6 +1421,10 @@ def check_history(directory, writer, reader, plugin, bars, space, numeric, both_
     part(writer, "--output", first)
     prior = part(writer, "--warm-start", first, "--output", parent)
     whole = part(reader, count=12)
+    # An old result does not say which library scored even the first point. The
+    # stream itself is known until the numeric build changes at the fifth point.
+    unknown_strategy = "strategies" not in prior
+    require(not both_current or not unknown_strategy, "current writer lost its strategy history")
     old = prior["sobol"]["numeric_build_identity"]
     new = whole["sobol"]["numeric_build_identity"]
     if numeric:
@@ -1520,9 +1527,12 @@ def check_history(directory, writer, reader, plugin, bars, space, numeric, both_
                     "integer continuation acquired build metadata")
         if in_folder:
             info = result["study_folder"]
-            require(info["all_trials"] == str(start + 2) and info["exact"] is (not numeric)
-                    and info["inexact_from"] == ("4" if numeric else None)
-                    and ("numeric build" in (info["inexact_reason"] or "")) == numeric
+            boundary = "0" if unknown_strategy else ("4" if numeric else None)
+            reason = info["inexact_reason"] or ""
+            require(info["all_trials"] == str(start + 2) and info["exact"] is (boundary is None)
+                    and info["inexact_from"] == boundary
+                    and ("strategy build is unknown" in reason) == unknown_strategy
+                    and ("numeric build" in reason) == numeric
                     and block["exact_stream"] is (not numeric), f"wrong folder history: {info}")
         else:
             require(result["warm_start_trials"] == expected[:start] and block["exact_stream"],
@@ -1553,6 +1563,14 @@ def check_history(directory, writer, reader, plugin, bars, space, numeric, both_
                      warning=numeric and start == 4)
         check_part(taken, start, in_folder=True)
         check_part(part(reader, "--study-dir", folder), start + 2, in_folder=True)
+    # The release predates --study-dir. In that case both imports and their
+    # reopens above exercise the reader; only it can create a folder.
+    help_text = run([writer, "--help"])
+    if "--study-dir" not in help_text.stdout + help_text.stderr:
+        require(not both_current and unknown_strategy
+                and "--warm-start" in help_text.stdout + help_text.stderr,
+                "the writer unexpectedly lacks study folders")
+        return
     existing = directory / "existing"
     initial = part(writer, "--study-dir", existing, count=4)
     require(initial["trials"] == expected[:4] and initial["study_folder"]["exact"]

@@ -30,7 +30,7 @@ The native command takes the options of `run` and these:
 | `--wf-test LENGTH` | Required. Length of the test behind it. |
 | `--wf-step LENGTH` | From one test's start to the next one's. Default: the length of the test. |
 | `--wf-gap LENGTH` | Left out between a training and its test, so that a trade of the training doesn't reach into the test. Default: none. |
-| `--wf-start-ms MS`, `--wf-end-ms MS` | The part of the price file that is used, from the first and up to the second, in Unix milliseconds. Default: all of it. |
+| `--wf-start-ms MS`, `--wf-end-ms MS` | Start included, end excluded. Give a UTC date (`20240112` or `2024-01-12` at midnight, `20240112093000` or `2024-01-12T09:30` with a time), or Unix milliseconds, seconds, microseconds or nanoseconds. The folder saves milliseconds. Default: the whole file. |
 | `--wf-warmup-bars N` | Chart bars before a test that only warm the strategy up. Default: every one since the first training began. |
 | `--wf-train-warmup-bars N` | The same before a training. Default: 0. |
 | `--window-plan FILE`, `--window-plan-sha256 HEX` | Required. The planner library of the strategy's artifact and its SHA-256. |

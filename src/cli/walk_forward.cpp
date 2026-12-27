@@ -3,6 +3,7 @@
 #include "command.hpp"
 #include "failure_json.hpp"
 #include "json_object.hpp"
+#include "moment.hpp"
 #include "say.hpp"
 #include "trial_spool.hpp"
 #include "walk_account.hpp"
@@ -386,6 +387,14 @@ WalkForward::WalkForward(WalkOptions options, StudyClock::time_point started)
     : options_(std::move(options)), started_(started),
       study_(prepare_study(std::move(options_.study))), chart_(walk_chart(study_.configuration)),
       folder_(options_.folder) {
+    // The planner and the folder identity must see the same normalized times.
+    auto& request = options_.request;
+    if (request.start_ms)
+        request.start_ms = normalize_moment_ms("start_ms", *request.start_ms, *study_.dataset,
+                                               false, {}, options_.start_iso);
+    if (request.end_ms)
+        request.end_ms = normalize_moment_ms("end_ms", *request.end_ms, *study_.dataset, true,
+                                             study_.options.input_timeframe, options_.end_iso);
     study_.options.only_here.push_back(folder_.lock());
     load_planner();
     const pf_bar_t* const prices = study_.dataset->data();

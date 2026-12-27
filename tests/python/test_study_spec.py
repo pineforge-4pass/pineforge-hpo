@@ -304,6 +304,21 @@ class StudySpecTest(unittest.TestCase):
             for section, expected in (
                 (None, None),
                 (
+                    {
+                        "train": {"days": 10},
+                        "test": {"days": 5},
+                        "start_ms": "2024-01-01",
+                        "end_ms": "2024-02-01T09:30",
+                    },
+                    WalkForwardSpec(
+                        train=WalkLengthSpec(10, "days"),
+                        test=WalkLengthSpec(5, "days"),
+                        mode="rolling",
+                        start_ms="2024-01-01",
+                        end_ms="2024-02-01T09:30",
+                    ),
+                ),
+                (
                     {"train": {"months": 12}, "test": {"weeks": 8}},
                     WalkForwardSpec(
                         train=WalkLengthSpec(12, "months"),
@@ -370,7 +385,11 @@ class StudySpecTest(unittest.TestCase):
                     "gap.months: must be an integer in [0, 999999999]",
                 ),
                 ({"mode": "growing"}, "mode: must be rolling, anchored, or both"),
-                ({"start_ms": "2024-01-01"}, f"start_ms: {time}"),
+                (
+                    {"start_ms": "2024-02-30"},
+                    "start_ms: must be an integer or a UTC date (1900–2099), "
+                    "such as 2024-01-12 or 2024-01-12T09:30",
+                ),
                 ({"end_ms": 1 << 63}, f"end_ms: {time}"),
                 (
                     {"warmup_bars": 10**9},

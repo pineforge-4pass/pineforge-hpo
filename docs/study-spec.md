@@ -515,7 +515,7 @@ cut into trainings and tests; see [Walk-forward](#walk-forward-study).
 ### A study over chosen days {#dataset-window}
 
 A price file often begins long before the days that a study is about. With a window the script warms
-up on the earlier bars, and the study is about the chosen days alone, here June 2024:
+up on the earlier bars, and the study is about the chosen days alone, here June 2024 in UTC:
 
 ```json
 {
@@ -529,11 +529,22 @@ up on the earlier bars, and the study is about the chosen days alone, here June 
 
 You can also write these two bounds as `20240601` and `20240701`. The end is the first moment
 that no longer belongs to the window. An end of `20240630` leaves out June 30.
+Bars count by their opening time. A US future whose July 1 session opens on June 30 at
+22:00 UTC contributes its first two hours to this June window. To include that whole
+trading day in a July window, start it at `"2024-06-30T22:00"` instead of midnight UTC.
 
-The runner reads `trade_start_ms`, `window_start_ms` and `window_end_ms` in this order of preference:
+For `trade_start_ms`, `window_start_ms` and `window_end_ms` you can write a UTC date as
+`"2024-01-12"` (midnight), `"2024-01-12T09:30"` or `"2024-01-12T09:30:17"`. Use years
+1900–2099 and a 24-hour clock. A time may end in `Z`, as in `"2024-01-12T09:30Z"`.
+Convert numeric offsets to UTC before entering the time. The runner reads these dates
+literally, even outside the file.
+You can also write a date as eight or fourteen digits, with or without quotes in a study file.
+For numbers the runner uses this order:
 
 1. Unix milliseconds within the chart keep their meaning. Zero stays zero.
 2. A real date written as `YYYYMMDD` (1900–2099) means midnight UTC, even on a day outside the file.
+   `YYYYMMDDhhmmss` includes the time: `20240112093000` means January 12, 2024 at 09:30 UTC.
+   A fourteen-digit integer that is not a real date and time stays in milliseconds.
 3. If the chart begins in 1990 or later, the runner recognizes Unix seconds, microseconds and
    nanoseconds for 1990–2099 even outside the chart. On an older chart the converted time
    must lie within the chart.
@@ -1414,7 +1425,7 @@ pineforge-hpo walk-forward path/to/study.json --output-dir path/to/results \
 | `test` | required | Length of the test behind it. |
 | `step` | as `test` | From one test's start to the next one's; not shorter than the test. |
 | `gap` | none | Left out between a training and its test. |
-| `start_ms`, `end_ms` | the whole file | The part of the price file that is used, from the first and up to the second, in Unix milliseconds. |
+| `start_ms`, `end_ms` | the whole file | Start included, end excluded. Use the same [UTC dates and Unix units](#dataset-window) as for a dataset window. The folder saves milliseconds, so you can resume with another spelling of the same time. |
 | `warmup_bars` | every one since the first training began | Chart bars before a test that the strategy sees but can't trade on. |
 | `train_warmup_bars` | `0` | The same before a training. |
 

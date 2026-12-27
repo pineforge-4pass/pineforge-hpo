@@ -10,15 +10,52 @@
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <optional>
 #include <string>
 #include <string_view>
 
 namespace pineforge::hpo::cli {
 
+inline std::optional<std::int64_t> civil_moment_ms(std::int64_t date, int clock) {
+    const auto year = date / 10000;
+    const auto month = date / 100 % 100;
+    const int hour = clock / 10000, minute = clock / 100 % 100, second = clock % 100;
+    if (year < 1900 || year > 2099 || month < 1 || month > 12 ||
+        hour > 23 || minute > 59 || second > 59)
+        return std::nullopt;
+    const auto index = year * 12 + month - 1;
+    const auto day = detail::first_day_of_month(index) + date % 100 - 1;
+    if (detail::month_of_day(day) != index)
+        return std::nullopt;
+    return day * 86'400'000 + (hour * 3600 + minute * 60 + second) * 1000;
+}
+
+inline std::optional<std::int64_t> iso_moment_ms(std::string_view text) {
+    if ((text.size() == 17 || text.size() == 20) && text.back() == 'Z')
+        text.remove_suffix(1);
+    if (text.size() != 10 && text.size() != 16 && text.size() != 19)
+        return std::nullopt;
+    if (text[4] != '-' || text[7] != '-' ||
+        (text.size() > 10 && (text[10] != 'T' || text[13] != ':')) ||
+        (text.size() == 19 && text[16] != ':'))
+        return std::nullopt;
+    int date = 0, clock = 0;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (i == 4 || i == 7 || i == 10 || i == 13 || i == 16)
+            continue;
+        if (text[i] < '0' || text[i] > '9')
+            return std::nullopt;
+        auto& digits = i < 10 ? date : clock;
+        digits = digits * 10 + (text[i] - '0');
+    }
+    return civil_moment_ms(date, text.size() == 16 ? clock * 100 : clock);
+}
+
 inline std::int64_t normalize_moment_ms(const char* field, std::int64_t value,
                                        const Dataset& prices, bool is_end = false,
-                                       const std::string& input_timeframe = {}) {
-    if (prices.empty() || value == 0)
+                                       const std::string& input_timeframe = {},
+                                       const std::string& iso = {}) {
+    if (prices.empty() || (iso.empty() && value == 0))
         return value;
     // An exclusive end may name the end of the final period. This bound only
     // disambiguates units; it does not decide when a market actually closes.
@@ -34,12 +71,13 @@ inline std::int64_t normalize_moment_ms(const char* field, std::int64_t value,
     const auto within = [&](std::int64_t time) {
         return lower <= time && time <= upper;
     };
-    if (within(value))
+    if (iso.empty() && within(value))
         return value;
 
     constexpr std::int64_t day_ms = 86'400'000;
     const auto converted = [&](const char* unit, std::int64_t milliseconds) {
-        auto message = std::string("Converted ") + field + " " + std::to_string(value) + " (" +
+        const auto given = iso.empty() ? std::to_string(value) : iso;
+        auto message = std::string("Converted ") + field + " " + given + " (" +
                        unit + ") to " + std::to_string(milliseconds) + " ms.";
         if (std::string_view(field) == "trade_start_ms" && !within(milliseconds)) {
             const auto day = detail::floor_div(milliseconds, day_ms);
@@ -55,13 +93,15 @@ inline std::int64_t normalize_moment_ms(const char* field, std::int64_t value,
         say(message);
         return milliseconds;
     };
-    const auto year = value / 10000;
-    const auto month = value / 100 % 100;
-    if (year >= 1900 && year <= 2099 && month >= 1 && month <= 12) {
-        const auto index = year * 12 + month - 1;
-        const auto day = detail::first_day_of_month(index) + value % 100 - 1;
-        if (detail::month_of_day(day) == index)
-            return converted("UTC date", day * day_ms);
+    // An explicit UTC date was already read at the command line. Never guess its units.
+    if (!iso.empty())
+        return converted(iso.size() == 10 ? "UTC date" : "UTC date and time", value);
+    if (const auto ms = civil_moment_ms(value, 0))
+        return converted("UTC date", *ms);
+    if (value >= 10'000'000'000'000 && value < 100'000'000'000'000) {
+        if (const auto ms = civil_moment_ms(value / 1'000'000, int(value % 1'000'000)))
+            return converted("UTC date and time", *ms);
+        return value;
     }
     constexpr auto most_seconds = std::numeric_limits<std::int64_t>::max() / 1000;
     // An exclusive end at the beginning of 2100 still names the last millisecond of 2099.

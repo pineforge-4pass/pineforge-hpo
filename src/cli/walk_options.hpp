@@ -18,6 +18,7 @@ struct WalkOptions {
     Options study;  // the search that every window runs
     std::filesystem::path folder;
     WalkRequest request;
+    std::string start_iso, end_iso;
     // Chart bars before a test window that only warm the strategy up: every one that there is,
     // unless somebody asks for fewer.
     std::optional<std::uint32_t> warmup_bars;
