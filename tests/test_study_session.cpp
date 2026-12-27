@@ -558,6 +558,13 @@ void parts_make_the_same_study(const Path& root) {
         compare(whole, parts(kTrials, {3, 7}), "parts of 3 and 7");
         compare(whole, parts(kTrials, {64, 1, 40}), "parts of 64, 1 and 40");
         compare(parts(30, {30}), parts(30, {1}), "parts of one trial");
+        // Four trials at a time finish in an order of their own, from the first one on.
+        for (const std::uint64_t first : {7, 23, 41, 64}) {
+            const auto shuffled = fresh(root / "shuffled");
+            make(setup, shuffled, {first, 4, 11});
+            make_rest(setup, shuffled, kTrials, {41, 2});
+            compare(whole, content(shuffled), "four at a time, first " + std::to_string(first));
+        }
         const auto folder = root / "killed";
         for (int kill = 0; kill < 4; ++kill) {
             const auto last = 1 + random() % 450;
@@ -770,6 +777,46 @@ void where_a_study_stops_being_exact(const Path& root) {
                 "the first inexact trial isn't named");
 }
 
+// What the state keeps for the closing words is the same in whatever order the trials finish.
+void the_first_to_finish_leaves_no_trace(const Path&) {
+    struct Trial {
+        std::int64_t length;
+        std::optional<double> score;
+        int trades;
+    };
+    const std::vector<std::pair<std::string, std::vector<Trial>>> studies{
+        {"other scores", {{1, 2.0, 1}, {2, 3.0, 1}, {3, 4.0, 1}}},
+        {"two of the same score", {{1, 2.0, 1}, {2, 2.0, 1}, {3, 3.0, 1}}},
+        {"the same score", {{1, 2.0, 1}, {2, 2.0, 0}, {3, 2.0, 1}}},
+        {"one setting", {{1, 2.0, 1}, {1, 2.0, 1}, {1, 2.0, 1}}},
+        {"a zero with a sign", {{1, -0.0, 1}, {1, 0.0, 1}, {1, 0.0, 1}}},
+        {"no trades", {{1, 2.0, 0}, {2, 3.0, 0}, {3, 4.0, 0}}},
+        {"one without a score", {{1, std::nullopt, 0}, {2, 2.0, 0}, {3, 2.0, 0}}}};
+    for (const auto& [name, trials] : studies) {
+        std::vector<std::size_t> order{0, 1, 2};
+        std::optional<std::string> wanted;
+        do {
+            cli::SearchSummary summary, saved;
+            for (std::size_t many = 0; many < order.size(); ++many) {
+                const auto& trial = trials[order[many]];
+                pfh::Candidate candidate;
+                candidate.values["length"] = trial.length;
+                for (auto* one : {&summary, &saved})
+                    one->observe(candidate, trial.score, trial.trades);
+                // One of the two is saved after each trial, and goes on from there.
+                const auto note = saved.note(many + 1);
+                saved = {};
+                saved.restore(&note, many + 1);
+            }
+            const auto got = detail::dump_json(summary.note(trials.size()));
+            require(got == detail::dump_json(saved.note(trials.size())),
+                    name + ": a study that goes on remembers something else");
+            require(got == wanted.value_or(got), name + ": the first to finish shows");
+            wanted = got;
+        } while (std::next_permutation(order.begin(), order.end()));
+    }
+}
+
 // A later version may write its state in another form. That isn't a damaged file.
 void a_state_of_a_later_format(const Path& root) {
     const Setup setup{"a later format", Sampler::kGrid, small_space(), {4, 0}};
@@ -805,6 +852,7 @@ int main(int argc, char** argv) {
         {"files that go away", files_that_go_away},
         {"the last ids", the_last_ids},
         {"where a study stops being exact", where_a_study_stops_being_exact},
+        {"the first to finish leaves no trace", the_first_to_finish_leaves_no_trace},
         {"a state of a later format", a_state_of_a_later_format}};
     if (argc != 2) {
         std::cerr << "usage: test_study_session FOLDER\n";

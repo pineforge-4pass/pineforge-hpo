@@ -23,12 +23,18 @@ public:
         all_zero_ = all_zero_ && trades == 0;
         // Even after a tie is ruled out, a later pair can rule out an input notice.
         effects_.observe(candidate, score, trades);
+        const bool finite = score && std::isfinite(*score);
+        scored_ = scored_ || finite;
         if (!same_score_)
             return;
-        if (!score || !std::isfinite(*score) || (first_ && *first_ != *score)) {
-            same_score_ = false;
+        if (!finite || (first_ && *first_ != *score)) {
+            // Several workers finish in an order of their own. A study is saved with these
+            // values, so nothing may stay that tells which trial came first.
+            same_score_ = distinct_ = false;
+            first_.reset();
+            setting_ = {};
         } else if (!first_) {
-            first_ = score;
+            first_ = *score + 0.0;  // -0 is the same score as 0
             setting_ = candidate;
         } else if (!distinct_ && setting_.values != candidate.values) {
             distinct_ = true;
@@ -42,7 +48,7 @@ public:
     bool needs_history() const { return same_score_ || all_zero_; }
 
     void tell(std::optional<std::uint64_t> winner, int total) const {
-        if (all_zero_ && first_) {
+        if (all_zero_ && scored_) {
             say("no scored trial made a trade");
             return;
         }
@@ -75,6 +81,7 @@ public:
         using detail::Json;
         auto note = detail::object_json();
         note.members["trials"] = study::decimal_json(trials);
+        note.members["scored"] = Json::boolean(scored_);
         note.members["traded"] = Json::boolean(traded_);
         note.members["all_zero"] = Json::boolean(all_zero_);
         note.members["same_score"] = Json::boolean(same_score_);
@@ -82,7 +89,7 @@ public:
         note.members["best_closed"] = Json::number(std::to_string(best_closed));
         if (first_)
             note.members["score"] = study::decimal_json(study::bits_of(*first_));
-        if (first_ && same_score_ && !distinct_) {
+        if (first_ && !distinct_) {
             auto values = detail::object_json();
             for (const auto& [name, value] : setting_.values)
                 values.members[name] = detail::scalar_json(value);
@@ -101,6 +108,7 @@ public:
             same_score_ = all_zero_ = trials == 0;
             return;
         }
+        scored_ = field(*note, "scored").value == "true";
         traded_ = field(*note, "traded").value == "true";
         all_zero_ = field(*note, "all_zero").value == "true";
         same_score_ = field(*note, "same_score").value == "true";
@@ -116,7 +124,8 @@ public:
 private:
     InputEffects effects_;
     Candidate setting_;
-    std::optional<double> first_;
+    std::optional<double> first_;  // the score, as long as all have the same one
+    bool scored_ = false;
     bool same_score_ = true;
     bool distinct_ = false;
     bool traded_ = false;
