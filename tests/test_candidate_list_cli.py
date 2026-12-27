@@ -20,6 +20,7 @@ that test is skipped and says so; version and build fields are never normalized.
 
 from __future__ import annotations
 
+from codecs import BOM_UTF8
 import hashlib
 import json
 import os
@@ -262,6 +263,26 @@ class CandidateListCliTests(unittest.TestCase):
                             third["candidate_list"]["list_sha256"])
         self.assertEqual(third["trials"][0]["parameters"], vectors[1])
 
+    def test_leading_mark_keeps_the_first_candidate_and_its_score(self) -> None:
+        # Only the first row changes, and it wins in both files.
+        scores = []
+        for length in (7, 5):
+            vectors = [vector(length), vector(2)]
+            path = self.write_list(vectors)
+            plain = json.loads(self.run_cli(path).stdout)
+            self.assert_block(plain, vectors, evaluated=2, scored=2, source=path)
+            self.assertEqual(plain["best_trial_id"], 0)
+            self.assertEqual(plain["trials"][0]["parameters"], vectors[0])
+            scores.append(plain["best_value"])
+
+            path.write_bytes(BOM_UTF8 + path.read_bytes())
+            marked = json.loads(self.run_cli(path).stdout)
+            self.assert_block(marked, vectors, evaluated=2, scored=2, source=path)
+            self.assertEqual(marked["trials"], plain["trials"])
+            self.assertEqual(marked["best_trial_id"], 0)
+            self.assertEqual(marked["best_value"], plain["best_value"])
+        self.assertNotEqual(scores[0], scores[1])
+
     def test_budget_is_absent_or_exactly_the_list_length_and_explicit_zero_is_refused(self) -> None:
         vectors = [vector(length) for length in (11, 12, 13, 14)]
         path = self.write_list(vectors)
@@ -314,7 +335,9 @@ class CandidateListCliTests(unittest.TestCase):
             ("single LF", b"\n", invalid_input, None),
             ("blank line between", f"{good}\n\n{good}\n".encode(), invalid_input, None),
             ("trailing blank line", f"{good}\n\n".encode(), invalid_input, None),
-            ("byte order mark", b"\xef\xbb\xbf" + good.encode() + b"\n", invalid_input, None),
+            ("mark on second line", f"{good}\n\ufeff{good}\n".encode(), invalid_input, None),
+            ("bad second line after marked first", BOM_UTF8 + good.encode() + b"\n{",
+             invalid_input, None),
             ("trailing garbage", (good + " x\n").encode(), invalid_input, None),
             ("NaN token", b'{"Length":10,"Mult":NaN,"Fast":true,"Mode":"fast"}\n',
              invalid_input, None),

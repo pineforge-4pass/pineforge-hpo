@@ -260,6 +260,8 @@ inline Candidate decode_candidate_list_line(const SearchSpace& space, bool latti
     if (line.size() > candidate_list_max_line_bytes)
         candidate_list_input_error(where + " exceeds " +
                                    std::to_string(candidate_list_max_line_bytes) + " bytes");
+    if (position == 0)
+        line = json_file_text(line);
     if (!candidate_list_valid_utf8(line))
         candidate_list_input_error(where + " is not valid UTF-8");
     Json document;
@@ -329,8 +331,8 @@ inline Candidate decode_candidate_list_line(const SearchSpace& space, bool latti
 // Admits a whole list. Checks run in this order, so the first failure is deterministic:
 // fixed-input overlap (before the file is touched), path and file type, then each line in file
 // order (line length, UTF-8, JSON, vector against the space), and at the end that there was one.
-// Nothing is returned unless every line is valid. One final LF is allowed; blank lines, comments,
-// a header and a BOM are not. A trailing CR is JSON whitespace, so CRLF files are accepted. The
+// Nothing is returned unless every line is valid. One leading UTF-8 mark and one final LF are
+// allowed; blank lines, comments and headers are not. CRLF works because CR is JSON whitespace. The
 // work file of a long list goes where the run's other work files go, which `output` decides.
 inline CandidateList load_candidate_list(
     const std::filesystem::path& path, const SearchSpace& space,

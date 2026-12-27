@@ -484,7 +484,7 @@ def _file_source(path: Any, index: int) -> Source:
             "input_invalid", f"cannot read {_clip(os.fspath(path), 120)}: {reason}"
         ) from None
     try:
-        text = content.decode("utf-8")
+        text = content.decode("utf-8-sig")
     except UnicodeDecodeError:
         raise RowsError("input_invalid", "the source file is not valid UTF-8") from None
     return _source_from_text(text, index)

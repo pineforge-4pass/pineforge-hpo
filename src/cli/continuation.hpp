@@ -651,6 +651,25 @@ inline std::string read_document(const std::filesystem::path& path) {
     return result;
 }
 
+// Only at byte zero of a user-supplied JSON or JSONL file. Keep the original bytes for
+// size limits and source digests; a mark in a string or on a later line is part of the input.
+inline std::string_view json_file_text(std::string_view bytes) noexcept {
+    constexpr std::string_view mark = "\xef\xbb\xbf";
+    if (bytes.substr(0, mark.size()) == mark)
+        bytes.remove_prefix(mark.size());
+    return bytes;
+}
+
+inline Json read_study_spec(const std::filesystem::path& path, JsonMemberOrder* order = nullptr,
+                            std::size_t limit = 256 * 1024 * 1024) {
+    const auto bytes = read_document(path);
+    // A study named by a legacy parent has a smaller frame limit, including any mark.
+    if (bytes.size() > limit)
+        throw TypedHpoError<std::runtime_error>(
+            "hpo_input_file_invalid", {}, "JSON frame exceeds " + std::to_string(limit) + " bytes");
+    return JsonParser(json_file_text(bytes), limit).run(order);
+}
+
 // The states of a recorded trial; the binary form holds a state's place in this list.
 inline constexpr std::array<const char*, 9> warm_states{
     "ok", "constraint_violation", "engine_error", "objective_error", "constraint_error",
@@ -688,6 +707,7 @@ public:
     }
 
     const KeptBytes& bytes() const noexcept { return bytes_; }
+    std::string_view text() const noexcept { return json_file_text(bytes_.view()); }
 
     // `row` is a part of bytes(), `objective` what it records, whatever its state.
     void add(std::string_view row, const Candidate& candidate, std::size_t state,
@@ -865,7 +885,7 @@ inline JsonParent parse_json_parent(KeptBytes bytes, const SearchSpace& space) {
     JsonParent parent;
     parent.source = std::make_shared<JsonWarmSource>(std::move(bytes), space);
     const auto& kept = parent.source->bytes();
-    const auto text = kept.view();
+    const auto text = parent.source->text();
     try {
         parent.document = JsonParser(text, text.size()).run_rows(
             {"trials", "warm_start_trials"},
@@ -977,7 +997,8 @@ inline WarmHistory admit_json_parent(JsonParent parent, const std::filesystem::p
                     auto spec_path = std::filesystem::path(source->text());
                     if (spec_path.is_relative())
                         spec_path = path.parent_path() / spec_path;
-                    legacy_space = space_from_spec(parse_json(read_document(spec_path)));
+                    legacy_space = space_from_spec(
+                        read_study_spec(spec_path, nullptr, 1024 * 1024));
                 }
                 if (legacy_space)
                     parent_space = &*legacy_space;
@@ -986,7 +1007,7 @@ inline WarmHistory admit_json_parent(JsonParent parent, const std::filesystem::p
             // One trial a line. A document of another shape can only be a line of its own.
             parent.inherited.clear();
             parent.trials.clear();
-            for (auto rest = kept.view(); !rest.empty();) {
+            for (auto rest = parent.source->text(); !rest.empty();) {
                 const auto end = std::min(rest.find('\n'), rest.size());
                 const auto line = rest.substr(0, end);
                 rest.remove_prefix(std::min(end + 1, rest.size()));

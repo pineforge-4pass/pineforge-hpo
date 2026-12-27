@@ -682,7 +682,8 @@ inline SymbolFeeds load_symbol_feeds(const std::filesystem::path& path,
     JsonMemberOrder order;
     Json document;
     try {
-        document = JsonParser(text.str(), std::numeric_limits<std::size_t>::max()).run(&order);
+        const auto bytes = text.str();
+        document = JsonParser(json_file_text(bytes), bytes.size()).run(&order);
     } catch (const std::exception& error) {
         symbol_feed_error(path.string() + " is not JSON: " + error.what());
     }
@@ -785,7 +786,7 @@ inline SymbolFeeds symbol_feeds_from_spec(const Json& document,
 inline SymbolFeeds load_symbol_feeds_spec(const std::filesystem::path& spec,
                                           RequestFeedLimits limits = {}) {
     JsonMemberOrder order;
-    const auto document = JsonParser(read_document(spec), 256 * 1024 * 1024).run(&order);
+    const auto document = read_study_spec(spec, &order);
     return symbol_feeds_from_spec(document, spec, limits, order);
 }
 
@@ -813,7 +814,7 @@ inline Json space_with_symbol_feeds(const std::filesystem::path& spec,
                                    const std::filesystem::path& override_index = {},
                                    RequestFeedLimits limits = {}) {
     JsonMemberOrder order;
-    const auto document = JsonParser(read_document(spec), 256 * 1024 * 1024).run(&order);
+    const auto document = read_study_spec(spec, &order);
     // warm-encode needs only the space, but must preserve the files for the next run.
     if (limits.check_input) {
         const auto protect = [&](const Json& owner, const char* key) {

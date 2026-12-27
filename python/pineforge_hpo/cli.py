@@ -1222,7 +1222,7 @@ _SESSION_CALENDAR_KEY_PREFIX = "symbol_calendar_"
 _EXACT_INTEGER_BOUND = 1 << 53
 
 
-def _read_json_input(path: Path, label: str) -> Any:
+def _read_json_input(path: Path, label: str, *, allow_bom: bool = True) -> Any:
     def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         document: dict[str, Any] = {}
         for key, value in pairs:
@@ -1240,6 +1240,8 @@ def _read_json_input(path: Path, label: str) -> Any:
         raise _cli_error(
             "hpo_input_file_invalid", {}, f"cannot read {label} {path}: {error}"
         ) from error
+    if allow_bom:
+        text = text.removeprefix("\ufeff")
     try:
         return json.loads(text, object_pairs_hook=unique, parse_constant=constant)
     except (ValueError, RecursionError) as error:
@@ -1366,7 +1368,7 @@ def _window_plan_options(
 ) -> list[str]:
     """Return the native options for the planner library that the artifact records."""
     documents = [
-        _read_json_input(Path(artifact[name]), f"artifact {name}")
+        _read_json_input(Path(artifact[name]), f"artifact {name}", allow_bom=False)
         for name in ("manifest", "provenance")
         if artifact[name] is not None
     ]

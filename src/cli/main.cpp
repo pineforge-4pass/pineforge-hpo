@@ -1192,7 +1192,7 @@ std::vector<std::pair<std::int64_t, std::int64_t>> read_session_calendar(
     if (input.bad())
         throw pfh::TypedHpoError<std::invalid_argument>(
             "hpo_input_file_invalid", {}, "cannot read session calendar: " + file.string());
-    const auto document = pfh::detail::JsonParser(content, limit).run();
+    const auto document = pfh::detail::parse_json(pfh::detail::json_file_text(content), limit);
     const auto invalid = [&](const std::string& why) {
         return pfh::TypedHpoError<std::invalid_argument>(
             "hpo_study_spec_invalid", {{"reason", "study"}},
@@ -1244,7 +1244,8 @@ pfh::SymbolInfo read_symbol_info(const std::filesystem::path& file, bool calenda
         throw pfh::TypedHpoError<std::invalid_argument>(
             "hpo_input_file_invalid", {}, "cannot read symbol info: " + file.string());
     pfh::detail::JsonMemberOrder member_order;
-    const auto document = pfh::detail::JsonParser(content).run(&member_order);
+    const auto symbol_json = pfh::detail::json_file_text(content);
+    const auto document = pfh::detail::JsonParser(symbol_json).run(&member_order);
     const auto* wrapped = document.find("syminfo");
     const auto& symbol = wrapped ? *wrapped : document;
     using Kind = pfh::detail::Json::Kind;
@@ -5303,9 +5304,9 @@ int main(int argc, char** argv) {
             if (spec.empty())
                 usage_error("space-info requires --spec");
             defer_symbol_feeds = defer_symbol_feeds && symbol_feeds.empty();
-            auto recorded = defer_symbol_feeds ? pfh::detail::space_from_spec(
-                pfh::detail::parse_json(pfh::detail::read_document(spec), 256 * 1024 * 1024)) :
-                pfh::detail::space_with_symbol_feeds(spec, symbol_feeds);
+            auto recorded = defer_symbol_feeds
+                ? pfh::detail::space_from_spec(pfh::detail::read_study_spec(spec))
+                : pfh::detail::space_with_symbol_feeds(spec, symbol_feeds);
             if (defer_symbol_feeds)
                 recorded.members["_defer_symbol_feeds"] = pfh::detail::Json::boolean(true);
             const auto space = pfh::detail::search_space_from_recorded(recorded);

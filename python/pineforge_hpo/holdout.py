@@ -353,7 +353,7 @@ def _ancestor_ids(value: Any, source: Any) -> list:
     try:
         with open(value, "rb") as stream:
             content = stream.read()
-        text = content.decode("utf-8")
+        text = content.decode("utf-8-sig")
         reread = _source_from_text(text, source.index)
         document = _document_of_text(text)
     except (OSError, UnicodeDecodeError, RowsError):

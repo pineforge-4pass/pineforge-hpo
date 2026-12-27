@@ -1382,7 +1382,7 @@ def load_study_spec(
 
     spec_path = Path(path).expanduser().resolve()
     try:
-        source = spec_path.read_text(encoding="utf-8")
+        source = spec_path.read_text(encoding="utf-8").removeprefix("\ufeff")
     except OSError as error:
         raise StudySpecError(
             [ValidationIssue("$", f"cannot read {spec_path}: {error}")]

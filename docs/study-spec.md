@@ -9,6 +9,11 @@ seeded-random, adaptive dlib global, or native TPE sampling.
 All strategy, artifact, and OHLCV paths are resolved relative to the StudySpec
 file, not the caller's current working directory.
 
+An editor may put a UTF-8 byte order mark (BOM) at the start of a study, symbol index,
+market file, session calendar, candidate list, or JSON or JSONL warm start. The reader
+skips one mark at the very start of the file. In JSON Lines, it must not appear before
+later records. A mark inside a quoted string remains part of the value.
+
 ## Complete executable example
 
 ```json
