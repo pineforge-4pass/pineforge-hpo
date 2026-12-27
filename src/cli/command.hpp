@@ -17,7 +17,7 @@ extern std::atomic<bool> result_publication_started;
 
 [[noreturn]] void usage_error(const std::string& message);
 std::string require_value(int argc, char** argv, int& index, const std::string& option);
-std::int64_t parse_i64(const std::string& text, const std::string& where);
+std::int64_t parse_moment(const std::string& text, const std::string& option, std::string& iso);
 std::uint64_t parse_u64(const std::string& text, const std::string& where);
 // Reads `run` with its options; argv[0] is the program's name.
 Options parse_options(int argc, char** argv);

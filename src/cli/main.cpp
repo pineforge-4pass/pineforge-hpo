@@ -244,7 +244,8 @@ std::string require_value(int argc, char** argv, int& index, const std::string& 
     return argv[++index];
 }
 
-std::int64_t parse_i64(const std::string& text, const std::string& where) {
+std::int64_t parse_i64(const std::string& text, const std::string& where,
+                       const std::string& hint = {}) {
     std::size_t consumed = 0;
     try {
         const auto value = std::stoll(text, &consumed);
@@ -253,8 +254,21 @@ std::int64_t parse_i64(const std::string& text, const std::string& where) {
                                                             "trailing characters");
         return value;
     } catch (const std::exception&) {
-        usage_error(where + " requires an integer, got `" + text + "`");
+        usage_error(where + " requires an integer, got `" + text + "`" + hint);
     }
+}
+
+std::int64_t parse_moment(const std::string& text, const std::string& option, std::string& iso) {
+    if (const auto ms = iso_moment_ms(text)) {
+        iso = text;
+        return *ms;
+    }
+    iso.clear();
+    return parse_i64(text, option, ". Give the date and time in UTC, for example 2024-01-12T09:30Z.");
+}
+
+std::string moment_as_given(const std::optional<std::int64_t>& value, const std::string& iso) {
+    return iso.empty() && value ? std::to_string(*value) : iso;
 }
 
 std::uint64_t parse_u64(const std::string& text, const std::string& where) {
@@ -460,9 +474,12 @@ void print_help() {
               << "                              earlier bars only warm the script up. Give both\n"
               << "                              bounds without --trade-start-ms. The end is the first\n"
               << "                              moment that no longer belongs to the window.\n"
-              << "  All three accept Unix milliseconds, YYYYMMDD at midnight UTC (1900-2099),\n"
-              << "  seconds, microseconds or nanoseconds. Milliseconds in the chart come first.\n"
-              << "  For June 2024 use --window-start-ms 20240601 --window-end-ms 20240701.\n"
+              << "  All three accept UTC dates (1900-2099): YYYY-MM-DD or YYYYMMDD at midnight,\n"
+              << "  YYYY-MM-DDThh:mm[:ss][Z] or YYYYMMDDhhmmss. Unix milliseconds in the chart\n"
+              << "  come first for numbers. Seconds, microseconds and nanoseconds also work.\n"
+              << "  For June in UTC use --window-start-ms 20240601 --window-end-ms 20240701.\n"
+              << "  Bars count by opening time. If July's first session opens the evening\n"
+              << "  before, start at its opening, for example 2024-06-30T22:00 UTC.\n"
               << "  --aux-security-feed FILE    the chart symbol's finer CSV bars for"
                  " request.security\n"
               << "  --aux-security-input-tf TF  timeframe of these bars; both or neither\n"
@@ -526,14 +543,14 @@ void take_window(Options& options, const std::optional<std::int64_t>& start_ms,
                  const std::optional<std::int64_t>& end_ms) {
     if (!start_ms && !end_ms)
         return;
-    const std::string start = "--window-start-ms " + (start_ms ? std::to_string(*start_ms) : "");
-    const std::string end = "--window-end-ms " + (end_ms ? std::to_string(*end_ms) : "");
+    const auto start = "--window-start-ms " + moment_as_given(start_ms, options.window_start_iso);
+    const auto end = "--window-end-ms " + moment_as_given(end_ms, options.window_end_iso);
     if (!end_ms)
         usage_error(start + " needs --window-end-ms as well");
     if (!start_ms)
         usage_error(end + " needs --window-start-ms as well");
     if (options.trade_start_ms)
-        usage_error("--trade-start-ms " + std::to_string(*options.trade_start_ms) +
+        usage_error("--trade-start-ms " + moment_as_given(options.trade_start_ms, options.trade_start_iso) +
                     " can't be combined with " + start + ": a window has its own start of trading");
     options.window = pfh::TimeWindow{*start_ms, *end_ms};
 }
@@ -791,11 +808,14 @@ Options parse_options(int argc, char** argv) {
         } else if (option == "--chart-timezone") {
             out.chart_timezone = require_value(argc, argv, i, option);
         } else if (option == "--trade-start-ms") {
-            out.trade_start_ms = parse_i64(require_value(argc, argv, i, option), option);
+            out.trade_start_ms = parse_moment(require_value(argc, argv, i, option), option,
+                                              out.trade_start_iso);
         } else if (option == "--window-start-ms") {
-            window_start_ms = parse_i64(require_value(argc, argv, i, option), option);
+            window_start_ms = parse_moment(require_value(argc, argv, i, option), option,
+                                           out.window_start_iso);
         } else if (option == "--window-end-ms") {
-            window_end_ms = parse_i64(require_value(argc, argv, i, option), option);
+            window_end_ms = parse_moment(require_value(argc, argv, i, option), option,
+                                         out.window_end_iso);
         } else if (option == "--aux-security-feed") {
             out.aux_security_path = require_value(argc, argv, i, option);
         } else if (option == "--aux-security-input-tf") {
@@ -2350,12 +2370,13 @@ void normalize_window(Options& options, const pfh::Dataset& prices) {
     if (!options.window)
         return;
     const auto given = *options.window;
-    const auto start = normalize_moment_ms("window_start_ms", given.start_ms, prices);
+    const auto start = normalize_moment_ms("window_start_ms", given.start_ms, prices, false,
+                                           {}, options.window_start_iso);
     const auto end = normalize_moment_ms("window_end_ms", given.end_ms, prices, true,
-                                         options.input_timeframe);
+                                         options.input_timeframe, options.window_end_iso);
     if (start >= end)
-        usage_error("--window-start-ms " + std::to_string(given.start_ms) +
-                    " must lie before --window-end-ms " + std::to_string(given.end_ms) +
+        usage_error("--window-start-ms " + moment_as_given(given.start_ms, options.window_start_iso) +
+                    " must lie before --window-end-ms " + moment_as_given(given.end_ms, options.window_end_iso) +
                     "; read as " + std::to_string(start) + " and " + std::to_string(end) + " ms");
     options.window = pfh::TimeWindow{start, end};
 }
@@ -3630,7 +3651,8 @@ PreparedStudy prepare(Options options) {
         : pfh::Dataset::load_bin(options.ohlcv_bin, options.verify_bin));
     if (options.trade_start_ms)
         options.trade_start_ms =
-            normalize_moment_ms("trade_start_ms", *options.trade_start_ms, *dataset);
+            normalize_moment_ms("trade_start_ms", *options.trade_start_ms, *dataset, false,
+                                {}, options.trade_start_iso);
     normalize_window(options, *dataset);
     if (options.warm_history)
         require_same_window(*options.warm_history, options.window);

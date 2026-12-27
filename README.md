@@ -294,6 +294,8 @@ earlier version can't be continued once the index holds facts or `own_feeds` tha
 read. A dataset's finer bars (`aux_security_feed`) are part of the same record. A
 `trade_start_ms` is recorded as `applied_runtime.trade_start_ms`, and a window of chosen days
 (`window_start_ms` and `window_end_ms`) as `applied_runtime.window`.
+Dates mean midnight UTC and bars count by their opening. If a market opens the evening
+before, give that hour, for example `"2024-06-30T22:00"` for the start of July 1 trading.
 Empty/omitted feeds preserve prior grid/random result content and warm-v2 bytes, except
 the release-version marker. TPE additionally exposes `numeric_build_identity` and
 `parent_numeric_build_identity`

@@ -1216,6 +1216,29 @@ class CliTests(unittest.TestCase):
             mixed = command({**bars, "window_start_ms": left, "window_end_ms": right})
             self.assertEqual(mixed[mixed.index("--window-start-ms") + 1], str(left))
             self.assertEqual(mixed[mixed.index("--window-end-ms") + 1], str(right))
+        for raw in (
+            "2024-01-12",
+            "2024-01-12T09:30",
+            "2024-01-12T09:30:17",
+            "2024-01-12T09:30Z",
+            "2024-01-12T09:30:17Z",
+            "20240112",
+            "20240112093000",
+            20240112093000,
+        ):
+            with self.subTest(date=raw):
+                trading = command({**bars, "trade_start_ms": raw})
+                self.assertEqual(
+                    trading[trading.index("--trade-start-ms") + 1], str(raw)
+                )
+                stop = "2024-01-17T00:00"
+                window = command(
+                    {**bars, "window_start_ms": raw, "window_end_ms": stop}
+                )
+                self.assertEqual(
+                    window[window.index("--window-start-ms") + 1], str(raw)
+                )
+                self.assertEqual(window[window.index("--window-end-ms") + 1], stop)
         absent = command({**bars, "trade_start_ms": None, "window_start_ms": None})
         self.assertNotIn("--trade-start-ms", absent)
         self.assertNotIn("--window-start-ms", absent)
@@ -1231,6 +1254,11 @@ class CliTests(unittest.TestCase):
             ({"trade_start_ms": 1.5}, integer),
             ({"trade_start_ms": True}, integer),
             ({"trade_start_ms": "1"}, integer),
+            ({"trade_start_ms": "2024-02-30"}, "trade_start_ms"),
+            ({"trade_start_ms": "2024-01-12T25:00"}, "trade_start_ms"),
+            ({"trade_start_ms": "2024-01-12T09:30+08:00"}, "UTC"),
+            ({"trade_start_ms": "2024-01-12T09:30ZZ"}, "UTC"),
+            ({"trade_start_ms": "2024-01-12Z"}, "UTC"),
             ({"trade_start_ms": 1 << 63}, integer),
             (
                 {"window_start_ms": "5", "window_end_ms": 7},

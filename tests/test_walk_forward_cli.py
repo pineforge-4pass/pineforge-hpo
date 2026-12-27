@@ -460,6 +460,52 @@ class WalkForwardTests(unittest.TestCase):
         self.assertEqual(contents(broken), contents(whole))
         return documents
 
+    def test_walk_bounds_use_the_same_utc_moments(self):
+        start, end = FIRST + DAY, FIRST + 21 * DAY
+
+        def bounds(left, right):
+            return "--wf-start-ms", str(left), "--wf-end-ms", str(right)
+
+        baseline = self.walk(FOUR_WINDOWS, *bounds(start, end))
+        self.assertEqual(len(baseline["modes"]["rolling"]["windows"]), 2)
+        self.assertGreater(baseline["modes"]["rolling"]["summary"]["num_trades"], 0)
+        reference = contents(self.folder)
+        for index, (left, right) in enumerate((
+            (20240102, 20240122),
+            ("2024-01-02", "2024-01-22"),
+            ("2024-01-02T00:00", "2024-01-22T00:00:00"),
+            ("2024-01-02T00:00Z", "2024-01-22T00:00:00Z"),
+            (20240102000000, 20240122000000),
+            (start // 1000, end // 1000),
+            (start * 1000, end * 1000),
+            (start * 1_000_000, end * 1_000_000),
+        )):
+            with self.subTest(left=left, right=right):
+                folder = self.directory / f"walk-{index}"
+                done = run(folder, FOUR_WINDOWS, *bounds(left, right))
+                self.assertEqual(done.returncode, 0, done.stderr)
+                request = json.loads(done.stdout)["request"]
+                for name, raw, ms in (("start_ms", left, start), ("end_ms", right, end)):
+                    self.assertEqual(request[name], ms)
+                    lines = [s for s in done.stderr.splitlines() if f"Converted {name} " in s]
+                    self.assertEqual(len(lines), 1, done.stderr)
+                    self.assertIn(str(raw), lines[0])
+                    self.assertIn(str(ms), lines[0])
+                self.assertEqual(contents(folder), reference)
+                resumed = self.walk(FOUR_WINDOWS, *bounds(start, end), folder=folder)
+                self.assertEqual(resumed["modes"], json.loads(done.stdout)["modes"])
+                self.assertEqual(contents(folder), reference)
+
+    def test_invalid_utc_spelling_is_not_an_offset_or_a_date(self):
+        for raw in ("2024-01-02T09:30+08:00", "2024-01-02T09:30-04:30",
+                    "2024-01-02T09:30ZZ", "2024-01-02T09:30Z+08:00", "2024-01-02T09:30Z:00",
+                    "2024-02-30T09:30Z", "2024-01-02T25:00Z", "2024-01-02Z", "20240102093000Z"):
+            with self.subTest(raw=raw):
+                done = run(self.folder, FOUR_WINDOWS, "--wf-start-ms", raw)
+                self.refused(done, "hpo_cli_usage", "UTC")
+                self.assertIn(raw, done.stderr)
+                self.assertFalse(self.folder.exists())
+
     def test_one_window_has_the_figures_of_its_own_run(self):
         document = self.walk("g" * 10 + "dgggb")
         result = document["modes"]["rolling"]
