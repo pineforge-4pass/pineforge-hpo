@@ -1003,10 +1003,7 @@ class WalkForwardTests(unittest.TestCase):
                 options = ("--fixed-input", "Warn", warned, "--fixed-input", "WarnRun", runs)
                 completed = run(folder, FOUR_WINDOWS, *options)
                 self.assertEqual(completed.returncode, 0, completed.stderr)
-                tally = words and (
-                    f"pineforge-hpo-native: {words} ran with what the engine warns of: "
-                    "request_bars_not_loaded\n"
-                )
+                tally = words and f"pineforge-hpo-native: Do this. This holds for {words}.\n"
                 self.assertEqual(completed.stderr, at_once + (tally or ""))
                 windows = json.loads(completed.stdout)["modes"]["rolling"]["windows"]
                 for window in windows:
@@ -1027,6 +1024,15 @@ class WalkForwardTests(unittest.TestCase):
                 again = run(folder, FOUR_WINDOWS, *options)
                 self.assertEqual((again.stdout, again.stderr), (completed.stdout, tally or ""))
 
+    def test_one_test_warning_uses_the_singular(self):
+        warned = '[{"args":{"hint":"Check the hours."},"code":"bars_outside_named_hours"}]'
+        completed = run(self.folder, ONE_WINDOW, "--fixed-input", "Warn", warned,
+                        "--fixed-input", "WarnRun", "test:")
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(len(json.loads(completed.stdout)["modes"]["rolling"]["windows"]), 1)
+        self.assertEqual(completed.stderr.splitlines()[-1],
+                         "pineforge-hpo-native: Check the hours. This holds for the test.")
+
     def test_a_warning_against_all_figures_is_read_first(self):
         # Every figure of a run with such hours can be wrong, and each test has the warning.
         warned = '[{"args":{"hint":"Each half counts as a day."},"code":"session_cut_at_midnight"}]'
@@ -1036,6 +1042,8 @@ class WalkForwardTests(unittest.TestCase):
         document = json.loads(completed.stdout)
         self.assertEqual(list(document)[:2], ["schema", "read_first"])
         self.assertEqual(document["read_first"], ["Each half counts as a day."])
+        self.assertEqual(completed.stderr.splitlines()[-1],
+                         "pineforge-hpo-native: Each half counts as a day. This holds for 4 of 4 tests.")
         # The same command finds every window finished.
         self.assertEqual(run(self.folder, FOUR_WINDOWS, *options).stdout, completed.stdout)
 

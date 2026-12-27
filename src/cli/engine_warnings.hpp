@@ -14,6 +14,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -21,6 +22,30 @@ namespace pineforge::hpo::cli {
 
 // What the engine warned of in one run: each code with the arguments of its warnings.
 using RunWarnings = std::map<std::string, detail::Json>;
+
+// The report retains all arguments. The summary needs one example per kind.
+inline const std::string* warning_advice(const detail::Json& args) {
+    for (const auto& entry : args.items) {
+        const auto* hint = entry.find("hint");
+        if (hint && hint->kind == detail::Json::Kind::String && !hint->value.empty())
+            return &hint->value;
+    }
+    return nullptr;
+}
+
+inline std::string first_warning_sentence(const std::string& code, const detail::Json& args) {
+    const auto* hint = warning_advice(args);
+    if (!hint)
+        return code == "run_warnings_unavailable" ? "The engine could not report its warnings."
+                                                  : "One more warning, without words of its own: " + code + ".";
+    // A decimal point, a filename or a symbol's dot is not a sentence boundary.
+    for (std::size_t at = 0; at < hint->size(); ++at)
+        if (std::string_view(".!?").find((*hint)[at]) != std::string_view::npos &&
+            (at + 1 == hint->size() ||
+             std::string_view(" \t\r\n").find((*hint)[at + 1]) != std::string_view::npos))
+            return hint->substr(0, at + 1);
+    return *hint + ".";
+}
 
 // `told` is what StrategyPlugin::run_warnings() gives.
 inline RunWarnings run_warnings_of(const std::string& told) {
@@ -118,22 +143,41 @@ public:
         return out;
     }
 
-    // For the end of a study with this many trials: who had which warnings, the best trial first.
-    std::vector<std::string> sentences(std::uint64_t trials) const {
-        std::map<std::pair<bool, std::uint64_t>, std::string, std::greater<>> together;
-        for (const auto& [code, seen] : codes_) {
-            auto& codes = together[{seen.best, seen.trials}];
-            codes += (codes.empty() ? "" : ", ") + code;
+    // Count selected tests separately from the sets tried in their training windows.
+    void add_test(const detail::Json& warnings) {
+        for (const auto& warning : warnings.items) {
+            auto& seen = codes_[detail::field(warning, "code").text()];
+            if (seen.trials++ == 0)
+                seen.args = detail::field(warning, "args");
         }
+    }
+
+    enum class Count { sets, tests };
+
+    std::vector<std::string> sentences(std::uint64_t total, Count count = Count::sets) const {
+        const auto market = codes_.find("market_not_named");
+        const bool advised = market != codes_.end() && warning_advice(market->second.args);
         std::vector<std::string> out;
-        for (const auto& [who, codes] : together) {
-            const auto [best, many] = who;
-            const auto others = std::to_string(many - 1) + (many == 2 ? " other" : " others");
-            out.push_back(
-                (!best           ? std::to_string(many) + " of " + std::to_string(trials) + " trials"
-                     : many == 1 ? std::string("the best trial")
-                                 : "the best trial and " + others + " of " + std::to_string(trials)) +
-                " ran with what the engine warns of: " + codes);
+        for (const auto& [code, seen] : codes_) {
+            if (advised && code == "symbol_facts_by_default")
+                continue;
+            auto words = first_warning_sentence(code, seen.args) + " This holds for ";
+            if (count == Count::sets && seen.trials == total) {
+                words += "every set of the search.";
+            } else if (count == Count::tests && total == 1) {
+                words += "the test.";
+            } else {
+                words += std::to_string(seen.trials) + " of " + std::to_string(total);
+                if (count == Count::tests)
+                    words += " tests.";
+                else
+                    words += seen.best ? " sets, the best one among them."
+                                       : " sets, but not for the best one.";
+            }
+            if (code == "market_not_named")
+                out.insert(out.begin(), std::move(words));
+            else
+                out.push_back(std::move(words));
         }
         return out;
     }
@@ -162,19 +206,33 @@ private:
 
 // With this warning every figure of a run can be wrong. So a result has its sentence at the very top
 // as well, as the engine's own report has it.
-inline constexpr char kReadFirst[] = "session_cut_at_midnight";
+inline bool read_first_code(const std::string& code) {
+    return code == "session_cut_at_midnight" || code == "currency_rates_skipped" ||
+           code == "price_file_recovered" || code == "value_not_taken" ||
+           code == "profile_terms_changed" || code == "profile_change_time_missing" ||
+           code == "bars_outside_named_hours" || code == "market_not_named";
+}
 
 // Adds to the list `sentences` what `warnings` have to say ahead of any figure: the engine's own
 // words, and each sentence once. `warnings` is the `engine_warnings` of a study or of a test.
 inline void add_read_first(const detail::Json& warnings, detail::Json& sentences) {
+    std::size_t rejected = 0;
+    std::size_t market = 0;
     for (const auto& warning : warnings.items) {
-        if (detail::field(warning, "code").text() != kReadFirst)
+        const auto code = detail::field(warning, "code").text();
+        if (!read_first_code(code))
             continue;
         for (const auto& args : detail::field(warning, "args").items) {
             const auto* hint = args.find("hint");
-            auto sentence = detail::Json::string(hint ? hint->value : kReadFirst);
-            if (std::none_of(sentences.items.begin(), sentences.items.end(),
-                             [&](const auto& other) { return other.value == sentence.value; }))
+            auto sentence = detail::Json::string(hint ? hint->value : code);
+            if (std::any_of(sentences.items.begin(), sentences.items.end(),
+                            [&](const auto& other) { return other.value == sentence.value; }))
+                continue;
+            if (code == "value_not_taken")
+                sentences.items.insert(sentences.items.begin() + rejected++, std::move(sentence));
+            else if (code == "market_not_named")
+                sentences.items.insert(sentences.items.begin() + rejected + market++, std::move(sentence));
+            else
                 sentences.items.push_back(std::move(sentence));
         }
     }
@@ -211,7 +269,20 @@ public:
             if (told == last_told_)
                 return;
             last_told_ = told;
-            for (const auto& [code, list] : run_warnings_of(told))
+            const auto warnings = run_warnings_of(told);
+            const auto rejected = warnings.find("value_not_taken");
+            if (rejected != warnings.end() && said_.insert(rejected->first).second)
+                for (const auto& args : rejected->second.items)
+                    lines.push_back(warning_words(rejected->first, args));
+            const auto market = warnings.find("market_not_named");
+            if (market != warnings.end()) {
+                if (const auto* hint = warning_advice(market->second)) {
+                    if (said_.insert(market->first).second)
+                        lines.push_back("warning: " + *hint);
+                    said_.insert("symbol_facts_by_default");
+                }
+            }
+            for (const auto& [code, list] : warnings)
                 if (said_.insert(code).second)
                     for (const auto& args : list.items)
                         lines.push_back(warning_words(code, args));

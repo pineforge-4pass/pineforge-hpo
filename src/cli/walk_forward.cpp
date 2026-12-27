@@ -317,7 +317,6 @@ struct ModeRun {
     // test did.
     std::int64_t trials_out_of_room = 0;
     std::size_t windows_out_of_room = 0;
-    std::map<std::string, std::size_t> tests_by_warning;  // how many had this one of the engine
     WalkAccount account;
     WalkStability stability;
     WalkProfit profit;
@@ -371,6 +370,7 @@ private:
     std::string data_;
     // What the engine has to say of the tests ahead of any figure.
     Json read_first_ = detail::array_json();
+    EngineWarnings test_warnings_;
     // When the document was last written, and how long that took.
     StudyClock::time_point written_;
     double writing_seconds_ = 0.0;
@@ -516,8 +516,7 @@ void WalkForward::take_window(ModeRun& mode, const std::string& text) {
     mode.trials_out_of_room += lacked_room;
     mode.windows_out_of_room += lacked_room != 0 || status == "out_of_room" ? 1 : 0;
     if (const Json* warnings = window.find("engine_warnings")) {
-        for (const Json& warning : warnings->items)
-            ++mode.tests_by_warning[detail::field(warning, "code").text()];
+        test_warnings_.add_test(*warnings);
         add_read_first(*warnings, read_first_);
     }
     mode.feasible = mode.feasible || best.kind != Json::Kind::Null;
@@ -556,17 +555,13 @@ int WalkForward::run() {
     }
     std::size_t out_of_room = 0;
     std::size_t tests = 0;
-    std::map<std::string, std::size_t> tests_by_warning;
     for (const ModeRun& mode : modes_) {
         out_of_room += mode.windows_out_of_room;
         if (const auto traded = mode.by_status.find("traded"); traded != mode.by_status.end())
             tests += traded->second;
-        for (const auto& [code, count] : mode.tests_by_warning)
-            tests_by_warning[code] += count;
     }
-    for (const auto& [code, count] : tests_by_warning)
-        say(std::to_string(count) + " of " + std::to_string(tests) +
-            (tests == 1 ? " test" : " tests") + " ran with what the engine warns of: " + code);
+    for (const auto& words : test_warnings_.sentences(tests, EngineWarnings::Count::tests))
+        say(words);
     if (out_of_room != 0)
         say("memory or disk space ran out in " + std::to_string(out_of_room) +
             (out_of_room == 1 ? " window" : " windows") +

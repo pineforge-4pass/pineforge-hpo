@@ -24,6 +24,7 @@
 #include "run_room.hpp"
 #include "runner_seccomp.hpp"
 #include "say.hpp"
+#include "search_summary.hpp"
 #include "sobol_continuation.hpp"
 #include "symbol_feeds.hpp"
 #include "trial_spool.hpp"
@@ -205,6 +206,8 @@ struct TrialRecord {
     std::optional<double> objective;
     std::vector<std::optional<double>> constraint_values;
     int total_trades = 0;
+    // For the closing notice only. The row still lists just the requested metrics.
+    int closed_trades = study::kMissingCount;
     double net_profit = std::numeric_limits<double>::quiet_NaN();
     std::int64_t input_bars_processed = 0;
     std::int64_t script_bars_processed = 0;
@@ -1454,6 +1457,7 @@ void reset_pruning_report(TrialRecord& record) {
     record.feasible = false;
     record.objective.reset();
     record.total_trades = 0;
+    record.closed_trades = study::kMissingCount;
     record.net_profit = std::numeric_limits<double>::quiet_NaN();
     record.input_bars_processed = 0;
     record.script_bars_processed = 0;
@@ -1644,16 +1648,26 @@ public:
         if (options.warm_history) {
             const auto& parent = *options.warm_history;
             objective_coverage = parent.completed == parent.size();
+            // The summary can stop visiting earlier rows as soon as scores differ.
+            // A partial history cannot establish that an input never mattered.
+            summary_.disable_input_effects();
             const bool rank = ranks_history(options);
-            if (finite_ || rank) {
-                for (std::uint64_t row = 0; row < parent.size(); ++row) {
-                    if (finite_)
-                        ordinals_.insert(parent.trials->ordinal(space, row));
-                    if (rank) {
-                        const auto score = parent.trials->objective(row);
-                        if (score && consider(parent.trials->id(row), *score))
-                            warm_winner = row;
+            for (std::uint64_t row = 0; row < parent.size(); ++row) {
+                if (finite_)
+                    ordinals_.insert(parent.trials->ordinal(space, row));
+                if (rank) {
+                    const auto score = parent.trials->objective(row);
+                    if (score && consider(parent.trials->id(row), *score))
+                        warm_winner = row;
+                }
+                if (summary_.needs_history() && parent.trials->state(row) <= 1) {
+                    int trades = study::kMissingCount;
+                    if (!parent.binary && !summary_.has_trade()) {
+                        const auto record = parent.trials->record(row);
+                        trades = study::trade_count(&record, "total_trades");
                     }
+                    summary_.observe(parent.trials->observation(space, row).candidate,
+                                     parent.trials->recorded_objective(row), trades);
                 }
             }
             if (rank)
@@ -1687,6 +1701,7 @@ public:
         out_of_room = session.out_of_room().trials;
         out_of_room_ids = session.out_of_room().ids;
         engine_warnings = session.engine_warnings();
+        summary_ = session.summary();
         objective_coverage = session.objective_coverage();
         best_trial_id.reset();
         best_value.reset();
@@ -1712,7 +1727,8 @@ public:
         ++completed;
         ++counts[record.status];
         if (completed_trial(record)) {
-            traded_ = traded_ || record.total_trades != 0;
+            if (options_.study_dir.empty())
+                summary_.observe(record.candidate, record.objective, record.total_trades);
         } else if (failed_trial(record) && !best_trial_id && !many_errors_) {
             const auto& reason = !record.error.empty() ? record.error
                 : record.failure.code ? *record.failure.code : record.status;
@@ -1738,6 +1754,7 @@ public:
             return;
         if (consider(record.trial_id, *record.objective)) {
             warm_winner.reset();
+            summary_.best_closed = record.closed_trades;
             engine_warnings.name_best(record.warnings);
         }
         const auto compare = [&](const TrialRecord& left, const TrialRecord& right) {
@@ -1773,7 +1790,10 @@ public:
         return found == best_.end() ? nullptr : &*found;
     }
 
-    void tell_earlier_winner(const pfh::detail::Json& row) const {
+    void tell_earlier_winner(const pfh::detail::Json& row) {
+        if (summary_.best_closed == study::kMissingCount)
+            summary_.best_closed =
+                study::trade_count(row.find("metrics"), "metrics.all.num_trades");
         const auto* here = best_here();
         say("best trial " + std::to_string(*best_trial_id) + " from an earlier part: score " +
             json_number(*best_value) + ", settings " +
@@ -1811,7 +1831,8 @@ public:
 
     pfh::detail::TrialSpool* spool() { return spool_ ? &*spool_ : nullptr; }
 
-    void tell_outcome(std::optional<std::uint64_t> cardinality) const {
+    void tell_outcome(std::optional<std::uint64_t> cardinality, int best_total) const {
+        summary_.tell(best_trial_id, best_total);
         if (!completed || options_.warm_history || completed != added)
             return;
         if (of_study_ && (!cardinality || unique() != cardinality))
@@ -1831,8 +1852,6 @@ public:
                     std::to_string(completed) + " trials reported: " + json_escape(common->first));
             }
         }
-        if (!traded_ && (counts.count("ok") || counts.count("constraint_violation")))
-            say("no scored trial made a trade");
         if (options_.sampler == "grid" && options_.max_trials == completed &&
             cardinality && completed < *cardinality)
             say("the trial limit covered only " + std::to_string(completed) + " of " +
@@ -1899,7 +1918,7 @@ private:
     pfh::detail::OrdinalSet ordinals_;
     std::vector<TrialRecord> best_;
     static constexpr std::size_t max_error_reasons = 64;
-    bool traded_ = false;
+    SearchSummary summary_;
     bool many_errors_ = false;
     std::map<std::string, std::uint64_t> errors_;
     std::optional<pfh::detail::TrialSpool> spool_;
@@ -2477,6 +2496,7 @@ TrialRecord evaluate_candidate(TrialRecord record,
             }
             record.warnings = execution.warnings;
             record.total_trades = execution.report.total_trades;
+            record.closed_trades = execution.report.metrics.all.num_trades;
             record.net_profit = execution.report.net_profit;
             record.input_bars_processed = execution.report.input_bars_processed;
             record.script_bars_processed = execution.report.script_bars_processed;
@@ -2559,7 +2579,7 @@ template <class Message, class Record>
 void exchange_result(Message& message, Record& trial) {
     message(trial.status, trial.error, trial.failure.code, trial.failure.args,
             trial.failure.origin, trial.out_of_room, trial.feasible, trial.objective,
-            trial.constraint_values, trial.total_trades, trial.net_profit,
+            trial.constraint_values, trial.total_trades, trial.closed_trades, trial.net_profit,
             trial.input_bars_processed, trial.script_bars_processed,
             trial.magnifier_sample_ticks_total, trial.input_tf_seconds, trial.script_tf_seconds,
             trial.script_tf_ratio, trial.needs_aggregation, trial.metrics, trial.rung_scores,
@@ -4705,7 +4725,7 @@ StudyResult run_study_contexts(
         spool->close();
     if (tell_outcome && stop_reason.empty() && !progress_failure && !archive.out_of_room &&
         !callbacks.cancelled())
-        archive.tell_outcome(finite_cardinality);
+        archive.tell_outcome(finite_cardinality, result.best_total_trades);
     return result;
 }
 
@@ -5135,9 +5155,8 @@ StudyResult run_in_folder(PreparedStudy& prepared, pfh::study::StudyWriter& fold
                            : stop.failed_trial_id || lacked_room  ? 3
                            : archive.best_trial_id                ? 0
                                                                   : 2;
-        if (!before && !trials_before && stop_reason.empty() && !failure && !lacked_room &&
-            !callbacks.cancelled())
-            archive.tell_outcome(prepared.finite_cardinality);
+        if (stop_reason.empty() && !failure && !lacked_room && !callbacks.cancelled())
+            archive.tell_outcome(prepared.finite_cardinality, result.best_total_trades);
         return result;
     } catch (const std::exception& error) {
         // The folder holds the study of the last commit. The workers still use what stands above.
