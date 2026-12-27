@@ -28,6 +28,15 @@ def limit_files():
     resource.setrlimit(resource.RLIMIT_FSIZE, (20 << 20, most))
 
 
+def file_state(path):
+    """Catch replacement or rewriting even if the bytes end up the same."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    return info.st_ino, info.st_mtime_ns, info.st_ctime_ns, path.read_bytes()
+
+
 def run(
     native,
     plugin,
@@ -43,9 +52,14 @@ def run(
     label="run",
     dimensions=("--int-dim", "Length", "0", "399", "1"),
     small_files=False,
+    trials_path=None,
+    trials_out=None,
 ):
     progress_path = directory / f"{label}.fd3.jsonl"
-    trials_path = directory / f"{label}.trials.jsonl"
+    if expected:
+        trials_before = None if trials_path is None else file_state(trials_path)
+    if trials_path is None:
+        trials_path = directory / f"{label}.trials.jsonl"
     command = [
         str(native),
         "run",
@@ -85,6 +99,8 @@ def run(
         command += ["--tpe-history-switch", "32"]
     if warm is not None:
         command += ["--warm-start", str(warm)]
+    if trials_out is not None:
+        command += ["--trials-out", trials_out]
     command += list(extra)
     with progress_path.open("w") as progress:
         command += ["--progress-fd", str(progress.fileno())]
@@ -107,11 +123,28 @@ def run(
             and not progress_path.read_text(),
             "init refusal emitted a result or billable trial",
         )
-        require(not trials_path.exists(), "init refusal opened/truncated trials output")
+        require(
+            file_state(trials_path) == trials_before,
+            f"{label}: init refusal created or changed {trials_path}",
+        )
         return completed
     result = json.loads(completed.stdout)
     lines = [json.loads(line) for line in progress_path.read_text().splitlines()]
-    require(lines == result["trials"], "fd-3 differs from ordered new-trial array")
+    if trials_out in ("best-k", "none"):
+        winners = sorted(
+            (row for row in lines if row["status"] == "ok" and row["feasible"]),
+            key=lambda row: (-row["objective"], row["trial_id"]),
+        )[:10]
+        winners.sort(key=lambda row: row["trial_id"])
+        require(
+            result["trials_out"] == trials_out
+            and result["summary"]["best_k"] == winners
+            and result["trials"] == (winners if trials_out == "best-k" else [])
+            and "warm_start_trials" not in result,
+            f"{label}: wrong retained trials",
+        )
+    else:
+        require(lines == result["trials"], "fd-3 differs from ordered new-trial array")
     require(
         progress_path.read_bytes() == trials_path.read_bytes(),
         "trials-file differs from fd-3",
@@ -571,7 +604,7 @@ def main():
         mixed_study = load_study_spec(mixed_spec_path)
         for batch in (2, 5, 8):
             label = f"mixed-b{batch}"
-            _, mixed_parent, mixed_path, _ = run(
+            _, mixed_parent, mixed_path, mixed_lines = run(
                 native,
                 plugin,
                 csv,
@@ -694,7 +727,17 @@ def main():
         )
         long_path.unlink()
 
-        # A run may write its files over its own parent, by the parent's name or through a link.
+        # Rows alone have no TPE checkpoint. Compare each form with its own continuation.
+        stats_path = directory / "rows-child.stats.json"
+        _, rows_child, _, _ = go_on(
+            mixed_lines, "rows-child", extra=("--scheduler-stats", str(stats_path))
+        )
+        for child in (mixed_child, rows_child):
+            require(
+                child["warm_start_trials"] == mixed_parent["trials"]
+                and [row["trial_id"] for row in child["trials"]] == list(range(40, 80)),
+                "continuation lost parent rows or restarted trial IDs",
+            )
         binary_path = directory / "mixed-parent.warm"
         encoded = subprocess.run(
             [str(native), "warm-encode", "--spec", str(mixed_spec_path)]
@@ -709,25 +752,167 @@ def main():
             and len(binary_child["warm_start_trials"]) == 40,
             "the binary parent goes on otherwise",
         )
-        for source, wanted in ((mixed_path, mixed_child), (binary_path, binary_child)):
-            for way in ("name", "link"):
-                label = f"over{source.suffix}-{way}"
-                parent = directory / f"{label}-parent"
-                shutil.copy(source, parent)
-                output = parent
-                if way == "link":
-                    output = directory / f"{label}-link"
-                    output.symlink_to(parent)
-                _, over, _, _ = go_on(parent, label, extra=("--output", str(output)))
-                require_same(over, wanted, f"{label}: the result differs")
-                require(
-                    json.loads(parent.read_text()) == over, f"{label}: another result file"
-                )
-            label = f"over{source.suffix}-trials-file"
-            parent = directory / f"{label}.trials.jsonl"  # as run() names its trials file
+
+        def output_name(path, way):
+            if way == "name":
+                return path
+            alias = path.with_name(f"{path.name}-{way}")
+            if way == "link":
+                alias.symlink_to(path)
+            else:
+                alias.hardlink_to(path)
+            return alias
+
+        def write_child(
+            source, wanted, label, mode, flags, way="name", *, in_place=False
+        ):
+            parent = directory / f"{label}-parent"
             shutil.copy(source, parent)
-            _, over, _, _ = go_on(parent, label)
-            require_same(over, wanted, f"{label}: the result differs")
+            before = file_state(parent)
+            result = parent if in_place else directory / f"{label}-result"
+            output = output_name(result, way)
+            stats = directory / f"{label}-stats"
+            done, child, _, progress = go_on(
+                parent,
+                label,
+                trials_out=mode,
+                extra=("--output", str(output), "--scheduler-stats", str(stats), *flags),
+            )
+            report = result.read_bytes()
+            require(
+                output.samefile(result)
+                and report == done.stdout.encode()
+                and json.loads(report) == child
+                and json.loads(stats.read_text())["final_json_bytes"] == len(report)
+                and child["trials_out"] == (mode or "all")
+                and child["warm_start"] == wanted["warm_start"],
+                f"{label}: the result or its statistics differ",
+            )
+            if not in_place:
+                require(file_state(parent) == before, f"{label}: changed the parent")
+            if mode in ("best-k", "none"):
+                rows = [json.loads(line) for line in progress.read_text().splitlines()]
+                require(rows == wanted["trials"], f"{label}: new trials differ")
+            else:
+                require_same(child, wanted, f"{label}: the result differs")
+
+        def refuse(source, label, option, mode, flags, way, *, also=None):
+            root = directory / label
+            root.mkdir()
+            parent = root / "parent"
+            shutil.copy(source, parent)
+            target = output_name(parent, way)
+            outputs = {
+                "--output": root / "result.json",
+                "--trials-file": root / "trials.jsonl",
+                "--scheduler-stats": root / "stats.json",
+            }
+            # Previous outputs must survive; new ones must stay absent.
+            outputs[option] = target
+            if way == "name":
+                for sibling, prior in (
+                    ("--output", mixed_path),
+                    ("--trials-file", mixed_lines),
+                    ("--scheduler-stats", stats_path),
+                ):
+                    if sibling != option:
+                        shutil.copy(prior, outputs[sibling])
+            extra = (
+                "--output",
+                str(outputs["--output"]),
+                "--scheduler-stats",
+                str(outputs["--scheduler-stats"]),
+                *flags,
+            )
+            role = "--warm-start history"
+            if also == "--syminfo":
+                extra += ("--syminfo", str(parent))
+                role = "market file"
+            if also == "--study-dir":
+                extra += ("--study-dir", str(root / "study"))
+            before = {path: file_state(path) for path in root.iterdir()}
+            done = go_on(
+                parent,
+                label,
+                trials_path=outputs["--trials-file"],
+                trials_out=mode,
+                extra=extra,
+                expected=1,
+            )
+            require(
+                {path: file_state(path) for path in root.iterdir()} == before,
+                f"{label}: refusal changed the parent or a sibling",
+            )
+            failure = {
+                "origin": "hpo",
+                "code": "hpo_cli_usage",
+                "args": {},
+                "exit_code": 1,
+            }
+            message = (
+                f"pineforge-hpo-native: {option} {target} is this study's "
+                f"{role} ({parent}); give another name"
+            )
+            require(
+                json.loads(done.stdout)
+                == {"schema_version": 1, "ok": False, "failure": failure}
+                and message in done.stderr.splitlines(),
+                f"{label}: wrong refusal: {done.stdout} {done.stderr}",
+            )
+
+        for source, wanted in (
+            (mixed_path, mixed_child),
+            (mixed_lines, rows_child),
+            (binary_path, binary_child),
+        ):
+            for flags in ((), ("--overwrite",)):
+                prefix = f"{source.suffix[1:]}-{'overwrite' if flags else 'plain'}"
+                before = file_state(source)
+                _, separate, _, _ = go_on(source, f"{prefix}-trials-file", extra=flags)
+                require_same(separate, wanted, f"{prefix}: trials-file run differs")
+                require(file_state(source) == before, f"{prefix}: changed the parent")
+                for mode in (None, "all", "best-k", "none"):
+                    label = f"{prefix}-{mode or 'default'}"
+                    write_child(source, wanted, f"{label}-separate", mode, flags)
+                    if source == binary_path and mode is None:
+                        write_child(
+                            source, wanted, f"{label}-separate-link", mode, flags, "link"
+                        )
+                    # Only a complete result can replace a JSON or JSONL parent.
+                    for way in ("name", "link", "hardlink"):
+                        case = f"{label}-{way}"
+                        if source != binary_path and mode in (None, "all"):
+                            write_child(
+                                source, wanted, case, mode, flags, way, in_place=True
+                            )
+                        else:
+                            refuse(source, case, "--output", mode, flags, way)
+                for way in ("name", "link", "hardlink"):
+                    for option in ("--trials-file", "--scheduler-stats"):
+                        case = f"{prefix}{option}-{way}"
+                        refuse(source, case, option, None, flags, way)
+                # A folder publishes only the new part. A second input stays protected
+                # even when the same file would be allowed as a parent alone.
+                if source != binary_path:
+                    refuse(
+                        source,
+                        f"{prefix}-folder",
+                        "--output",
+                        "all",
+                        flags,
+                        "name",
+                        also="--study-dir",
+                    )
+                if source == mixed_path:
+                    refuse(
+                        source,
+                        f"{prefix}-also-market",
+                        "--output",
+                        "all",
+                        flags,
+                        "link",
+                        also="--syminfo",
+                    )
 
         # Of two rows with one ID and different faults, the parent's own parent's is named.
         both = copy.deepcopy(mixed_child)

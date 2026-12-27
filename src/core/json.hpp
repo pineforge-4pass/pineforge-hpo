@@ -324,6 +324,25 @@ public:
     }
     Json run(JsonMemberOrder* member_order = nullptr) { return whole(parse(0, member_order)); }
 
+    // Read one leading object member at a time from a bounded prefix. This
+    // deliberately does not establish that the rest of the document is valid.
+    std::pair<std::string, Json> next_member() {
+        const bool first = position_ == 0;
+        skip_whitespace();
+        if (!take(first ? '{' : ','))
+            fail();
+        skip_whitespace();
+        auto key = parse_string();
+        skip_whitespace();
+        if (!take(':'))
+            fail();
+        auto value = parse(1, nullptr);
+        skip_whitespace();
+        if (position_ == input_.size() || (input_[position_] != ',' && input_[position_] != '}'))
+            fail();
+        return {std::move(key), std::move(value)};
+    }
+
     // The elements of the document's arrays `names`, and those of a document that is an array
     // itself (its name is empty), go to `visit` and not into the result: each such array is empty
     // there. A long history is never in memory as a whole this way.

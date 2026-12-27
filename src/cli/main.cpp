@@ -19,6 +19,7 @@
 #include "failure_json.hpp"
 #include "json.hpp"
 #include "moment.hpp"
+#include "output_kind.hpp"
 #include "run_room.hpp"
 #include "runner_seccomp.hpp"
 #include "say.hpp"
@@ -368,14 +369,14 @@ void print_help() {
               << "  pineforge-hpo-native space-info --spec FILE [--warm-start FILE] "
               << "[--symbol-feeds FILE]\n"
               << "  pineforge-hpo-native warm-encode --spec FILE --input FILE "
-                 "--output FILE [--block-trials N] [--symbol-feeds FILE]\n"
+                 "--output FILE [--overwrite] [--block-trials N] [--symbol-feeds FILE]\n"
               << "  pineforge-hpo-native study info DIR\n"
               << "  pineforge-hpo-native study plan DIR --trials N [--max-wall-seconds S] "
                  "[--study-commit-seconds S]\n"
               << "  pineforge-hpo-native study check DIR [--needed]\n"
               << "  pineforge-hpo-native study join DIR [--keep-replaced]\n"
               << "  pineforge-hpo-native study export DIR [--from ID] [--to ID] "
-                 "[--output FILE]\n\n"
+                 "[--output FILE [--overwrite]]\n\n"
               << "Warm history options:\n"
               << "  --warm-start FILE           binary v2 blocks or v0.5 JSON/JSONL\n"
               << "  --warm-details              space-info: counts and next trial ID\n"
@@ -421,7 +422,7 @@ void print_help() {
               << "                              worker slot at once (default: batches)\n"
               << "  --batch-size N              proposals per batch; default: workers\n"
               << "  --batch-lag 0|1             fixed feedback lag; default: 0\n"
-              << "  --scheduler-stats FILE      nondeterministic timing sidecar\n"
+              << "  --scheduler-stats FILE      timing sidecar; add --overwrite for a different file kind\n"
               << "  --trials-out all|best-k|none final trial retention; default: all\n"
               << "  --row-space full|hash|none  row space metadata; default: full\n"
               << "  --max-recorded-space-bytes N|unlimited  emitted space JSON byte limit;\n"
@@ -433,7 +434,7 @@ void print_help() {
               << "  --proof-curves FILE         original full-window equity bits (proof only)\n"
 #endif
               << "  --best-k N                  retained feasible winners; default: 10\n"
-              << "  --trials-file FILE          flushed terminal-trial NDJSON\n"
+              << "  --trials-file FILE          terminal-trial NDJSON; add --overwrite for a different file kind\n"
               << "  --pruner none|median|halving default: none\n"
               << "  --pruner-rungs F,F          increasing prefixes; default: 0.25,0.5\n"
               << "  --pruner-eta N              elimination factor >= 2; default: 2\n"
@@ -490,7 +491,8 @@ void print_help() {
                  "uniform|cosine|triangle|endpoints|front_loaded|back_loaded\n\n"
               << walk_forward_help()
               << "Output options:\n"
-              << "  --output FILE               also write the result JSON to FILE\n"
+              << "  --output FILE               result JSON; add --overwrite for a different file kind\n"
+              << "  --overwrite                 replace unrelated files, never protected inputs\n"
               << "  --progress-fd N             terminal trial JSONL; drain while running\n"
               << "  --artifact-key KEY          provenance label included in output\n\n"
               << "SIGTERM/SIGINT stop new trials (stop_reason cancelled); "
@@ -613,6 +615,8 @@ Options parse_options(int argc, char** argv) {
                 usage_error("--verify-bin must be full or sidecar");
         } else if (option == "--output") {
             out.output = require_value(argc, argv, i, option);
+        } else if (option == "--overwrite") {
+            out.overwrite = true;
         } else if (option == "--artifact-key") {
             out.artifact_key = require_value(argc, argv, i, option);
         } else if (option == "--syminfo") {
@@ -3413,7 +3417,16 @@ OutputFiles run_outputs(const Options& options) {
     files.protect(options.candidates, "candidate list");
     files.protect(options.symbol_feeds_path, "market index");
     files.protect(options.symbol_feeds_spec, "study file");
-    // The older result may be replaced by the continued one after reading.
+    // Only an all-trials result can retain the rows it replaces. Folder
+    // continuations publish their new part, not the parent's full history.
+    if (!options.warm_start.empty()) {
+        std::error_code error;
+        const bool parent_result = !options.output.empty() && options.study_dir.empty() &&
+            options.trials_out == "all" && std::filesystem::is_regular_file(options.warm_start, error) &&
+            same_dataset_file(options.output, options.warm_start);
+        if (!parent_result || pfh::detail::binary_warm_file(options.warm_start))
+            files.protect(options.warm_start, "--warm-start history");
+    }
     return files;
 }
 
@@ -3468,8 +3481,11 @@ void require_same_scoring(const Options& options) {
     if (differences.empty())
         return;
     std::string message = "the older trials differ in ";
-    for (const auto& name : differences)
-        message += (name == *differences.begin() ? "" : ", ") + name;
+    for (const auto& name : differences) {
+        if (name != *differences.begin())
+            message += ", ";
+        message += name == "chart_bars" ? "the price file" : name;
+    }
     if (!window.empty())
         message += "; " + window;
     if (options.warm_feeds_differ)
@@ -3711,6 +3727,12 @@ static PreparedStudy prepare_study_inputs(
         if (!feeds->empty())
             options.symbol_feeds = std::move(feeds);
     }
+    using pfh::detail::OutputKind;
+    const bool continuing = !options.warm_start.empty() && !options.output.empty() &&
+                            same_dataset_file(options.output, options.warm_start);
+    pfh::detail::check_output_kind(options.output, OutputKind::result, options.overwrite || continuing);
+    pfh::detail::check_output_kind(options.trials_file, OutputKind::trials, options.overwrite);
+    pfh::detail::check_output_kind(options.scheduler_stats, OutputKind::statistics, options.overwrite);
     if (!options.aux_security_path.empty())
         options.aux_security_feed.bars = std::make_shared<const pfh::Dataset>(
             pfh::Dataset::load_csv(options.aux_security_path, options.aux_security_feed.input_tf));
@@ -5212,6 +5234,7 @@ int main(int argc, char** argv) {
             std::filesystem::path symbol_feeds;
             std::filesystem::path input;
             std::filesystem::path output;
+            bool overwrite = false;
             std::uint64_t block_trials = 0;
             for (int index = 2; index < argc; ++index) {
                 const std::string option = argv[index];
@@ -5223,6 +5246,8 @@ int main(int argc, char** argv) {
                     input = require_value(argc, argv, index, option);
                 else if (option == "--output")
                     output = require_value(argc, argv, index, option);
+                else if (option == "--overwrite")
+                    overwrite = true;
                 else if (option == "--block-trials") {
                     const auto value = require_value(argc, argv, index, option);
                     if (value.empty() || value.find_first_not_of("0123456789") !=
@@ -5244,6 +5269,7 @@ int main(int argc, char** argv) {
             files.protect(symbol_feeds, "market index");
             const auto recorded =
                 pfh::detail::space_with_symbol_feeds(spec, symbol_feeds, files.feed_limits());
+            pfh::detail::check_output_kind(output, pfh::detail::OutputKind::history, overwrite);
             const auto space = pfh::detail::search_space_from_recorded(recorded);
             const auto history =
                 pfh::detail::load_warm_history(input, space, recorded, nullptr, output);

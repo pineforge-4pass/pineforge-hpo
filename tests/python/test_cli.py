@@ -1746,12 +1746,12 @@ class CliTests(unittest.TestCase):
             *options,
         ]
 
-    def _run_argv(self, run: mock.Mock, *options: str) -> list[str]:
+    def _run_argv(
+        self, run: mock.Mock, *options: str, result: str = '{"ok":true,"trials":[]}'
+    ) -> list[str]:
         run.reset_mock()
         run.side_effect = native_completion(
-            subprocess.CompletedProcess(
-                [], 0, stdout='{"ok":true,"trials":[]}', stderr=""
-            )
+            subprocess.CompletedProcess([], 0, stdout=result, stderr="")
         )
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(main(self._run_arguments(*options)), 0)
@@ -1784,15 +1784,22 @@ class CliTests(unittest.TestCase):
         )
         return calendar
 
-    def _tree_bytes(self) -> dict[str, bytes]:
+    def _tree_bytes(self) -> dict[str, tuple[int, bytes | None]]:
         return {
-            path.relative_to(self.root).as_posix(): path.read_bytes()
+            path.relative_to(self.root).as_posix(): (
+                path.lstat().st_ino,
+                path.read_bytes() if path.is_file() else None,
+            )
             for path in sorted(self.root.rglob("*"))
-            if path.is_file()
         }
 
     def _assert_output_refused(
-        self, arguments: list[str], option: str, other: Path | None = None
+        self,
+        arguments: list[str],
+        option: str,
+        other: Path | None = None,
+        *,
+        unrelated: bool = False,
     ) -> None:
         before = self._tree_bytes()
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -1815,14 +1822,309 @@ class CliTests(unittest.TestCase):
         failure = json.loads(stdout.getvalue())["failure"]
         self.assertEqual(failure["code"], "hpo_cli_usage", stderr.getvalue())
         self.assertEqual(failure["exit_code"], 1)
-        self.assertIn(option, stderr.getvalue())
-        self.assertIn(arguments[arguments.index(option) + 1], stderr.getvalue())
-        if other is not None:
-            self.assertIn(str(other), stderr.getvalue())
+        path = arguments[arguments.index(option) + 1]
+        if unrelated:
+            self.assertEqual(
+                stderr.getvalue(),
+                f"pineforge-hpo: {path} is there already and isn't a result of "
+                "pineforge-hpo; name another file, or add --overwrite\n",
+            )
+        else:
+            self.assertIn(option, stderr.getvalue())
+            self.assertIn(path, stderr.getvalue())
+            if other is not None:
+                self.assertIn(str(other), stderr.getvalue())
         builder.assert_not_called()
         run.assert_not_called()
         process.assert_not_called()
         forward.assert_not_called()
+
+    @mock.patch("pineforge_hpo.cli._run_native")
+    @mock.patch("pineforge_hpo.cli.ArtifactBuilder")
+    def test_overwrite_run_checks_each_destination_before_building(
+        self, builder: mock.Mock, run: mock.Mock
+    ) -> None:
+        builder.return_value.build.return_value = self._artifact()
+        fixtures = Path(__file__).parent / "fixtures" / "rows"
+        native = (fixtures / "result_all.json").read_text(encoding="utf-8")
+        result = self.root / "result.json"
+        rows = self.root / "trials.jsonl"
+        rows_path = str(rows.resolve())
+        options = ["--output", str(result), "--trials-file", rows_path]
+        rows.write_bytes((fixtures / "rows.jsonl").read_bytes())
+        result.touch()
+        command = self._run_argv(run, *options, result=native)
+        self.assertNotIn("--overwrite", command)
+        self.assertEqual(command[command.index("--trials-file") + 1], rows_path)
+        previous = result.read_bytes()
+        self.assertFalse(json.loads(previous)["artifact"]["cache_hit"])
+        builder.return_value.build.return_value = dataclasses.replace(
+            self._artifact(), cache_hit=True
+        )
+        self._run_argv(run, *options, result=native)
+        refreshed = result.read_bytes()
+        self.assertTrue(json.loads(refreshed)["artifact"]["cache_hit"])
+        self.assertEqual(json.loads(refreshed)["trials"], json.loads(native)["trials"])
+
+        chart = self.data.read_bytes() + b"2,1,2,1,2,1\n"
+        prices = self.root / "other.csv"
+        prices.write_bytes(chart)
+        (self.root / "linked.csv").symlink_to(prices.name)
+        (self.root / "hardlink.csv").hardlink_to(prices)
+        for name, contents in (
+            ("my notes.txt", b"Keep this note.\n"),
+            ("saved.pine", self.source.read_bytes()),
+            ("saved.json", self.study_path.read_bytes()),
+            ("report.json", b'{"engine":"pineforge","input":{"bars":2},"trades":[]}'),
+            ("old.jsonl", rows.read_bytes()),
+            ("hardlink.csv", chart),
+            ("linked.csv", chart),
+            ("other.csv", chart),
+        ):
+            destination = self.root / name
+            destination.write_bytes(contents)
+            arguments = ["--output", str(destination), "--trials-file", rows_path]
+            with self.subTest(name=name, overwrite=False):
+                self._assert_output_refused(
+                    self._run_arguments(*arguments), "--output", unrelated=True
+                )
+            with self.subTest(name=name, overwrite=True):
+                destination.write_bytes(contents)
+                command = self._run_argv(run, *arguments, "--overwrite", result=native)
+                self.assertEqual(command.count("--overwrite"), 1)
+                self.assertEqual(destination.read_bytes(), refreshed)
+
+        rows.write_bytes(previous)
+        missing = self.root / "new" / "result.json"
+        for sibling in (result, missing):
+            with self.subTest(sibling=sibling):
+                arguments = self._run_arguments(
+                    "--output", str(sibling), "--trials-file", rows_path
+                )
+                self._assert_output_refused(arguments, "--trials-file", unrelated=True)
+                self.assertFalse(missing.parent.exists())
+        command = self._run_argv(run, *options, "--overwrite", result=native)
+        self.assertEqual(command.count("--overwrite"), 1)
+        self.assertEqual(command[command.index("--trials-file") + 1], rows_path)
+
+    def test_overwrite_preserves_output_abbreviations(self) -> None:
+        for action, operands in (
+            ("run", [str(self.study_path)]),
+            ("warm-encode", ["--spec", str(self.study_path), "--input", "rows"]),
+        ):
+            for name in ("--o", "--out", "--output"):
+                for flags in ([], ["--ov"]):
+                    with self.subTest(action=action, name=name, flags=flags):
+                        args = _parser().parse_args(
+                            [action, *operands, name, "result", *flags]
+                        )
+                        self.assertEqual(args.output, "result")
+                        self.assertIs(args.overwrite, bool(flags))
+
+    @mock.patch("pineforge_hpo.cli._run_native")
+    @mock.patch("pineforge_hpo.cli.ArtifactBuilder")
+    def test_overwrite_after_large_runtime(
+        self, builder: mock.Mock, run: mock.Mock
+    ) -> None:
+        builder.return_value.build.return_value = self._artifact()
+        result = self.root / "large.json"
+        symbols = {
+            f"XNAS:{index}": {"facts": {"description": 'quoted "}, {' * 32}}
+            for index in range(256)
+        }
+        runtime = {"symbol_feeds": {"symbols": symbols}}
+        native = json.dumps({"ok": True, "applied_runtime": runtime, "trials": []})
+        self._run_argv(run, "--output", str(result), result=native)
+        previous = result.read_bytes()
+        self.assertGreater(previous.index(b'"artifact"'), 65536)
+        self._run_argv(run, "--output", str(result), result=native)
+        self.assertEqual(json.loads(result.read_bytes())["applied_runtime"], runtime)
+        result.write_bytes(previous.replace(b'"artifact_key"', b'"foreign_key"'))
+        self._assert_output_refused(
+            self._run_arguments("--output", str(result)), "--output", unrelated=True
+        )
+
+    def _write_history(self) -> Path:
+        from pineforge_hpo.continuation import recorded_space
+
+        history = self.root / "history.jsonl"
+        trial = {
+            "trial_id": 1,
+            "status": "ok",
+            "feasible": True,
+            "objective": 1.0,
+            "parameters": {"Length": 2, "Threshold": 0.5},
+            "constraint_values": [1.0],
+            "space": recorded_space(load_study_spec(self.study_path)),
+        }
+        history.write_text(json.dumps(trial) + "\n", encoding="utf-8")
+        return history
+
+    def test_overwrite_study_dir_is_a_file(self) -> None:
+        path = self.root / "right.json"
+        path.write_bytes(b"this is a file, not a folder")
+        before = self._tree_bytes()
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+            mock.patch("pineforge_hpo.cli.ArtifactBuilder") as builder,
+            mock.patch("pineforge_hpo.cli._run_native") as run,
+        ):
+            status = main(self._run_arguments("--study-dir", str(path)))
+        self.assertEqual(self._tree_bytes(), before)
+        self.assertEqual(status, 1)
+        failure = json.loads(stdout.getvalue())["failure"]
+        self.assertEqual(failure["code"], "hpo_study_io_failed", stderr.getvalue())
+        self.assertEqual(failure["args"], {"operation": "open"})
+        self.assertIn("--study-dir", stderr.getvalue())
+        self.assertIn(str(path), stderr.getvalue())
+        builder.assert_not_called()
+        run.assert_not_called()
+
+    def test_overwrite_cannot_replace_an_input_or_another_output(self) -> None:
+        result = self.root / "result.json"
+        result.write_bytes(b"notes")
+        alias = self.root / "alias"
+        alias.hardlink_to(result)
+        chart = self.root / "chart"
+        chart.symlink_to(self.data.name)
+        for path, original in ((chart, self.data.resolve()), (alias, result)):
+            with self.subTest(path=path):
+                arguments = self._run_arguments(
+                    "--output", str(result), "--trials-file", str(path), "--overwrite"
+                )
+                self._assert_output_refused(arguments, "--trials-file", original)
+        with self.subTest(path=self.study_path):
+            self._assert_output_refused(
+                self._run_arguments("--output", str(self.study_path), "--overwrite"),
+                "--output",
+            )
+        history = self._write_history()
+        with self.subTest(path=history):
+            self._assert_output_refused(
+                self._run_arguments(
+                    "--warm-start",
+                    str(history),
+                    "--output",
+                    str(history),
+                    "--trials-out",
+                    "none",
+                    "--overwrite",
+                ),
+                "--output",
+            )
+
+    @mock.patch("pineforge_hpo.cli.subprocess.run")
+    def test_overwrite_before_warm_encode_and_study_export(
+        self, forward: mock.Mock
+    ) -> None:
+        from pineforge_hpo.warm_binary import encode_warm_block
+
+        history = self._write_history()
+        rows = history.read_bytes()
+        warm = encode_warm_block(load_study_spec(self.study_path), [json.loads(rows)])
+        folder = self.root / "parts"
+        folder.mkdir()
+        saved = folder / "rows-0-2.pfr"
+        saved.write_bytes(b"saved trials")
+        alias = self.root / "alias"
+        alias.hardlink_to(saved)
+        encode = ["--spec", str(self.study_path), "--input", str(history)]
+        export = ["export", str(folder), "--from", "1"]
+        forward.return_value = subprocess.CompletedProcess([], 4)
+        for action, options, protected, previous, wrong_kind in (
+            ("warm-encode", encode, history, warm, rows),
+            ("study", export, alias, rows, warm),
+        ):
+            base = [action, "--native", str(self.native), *options]
+            destination = self.root / f"{action}.out"
+            output = ["--output", str(destination)]
+            for contents in (b"keep these notes\n", wrong_kind):
+                with self.subTest(action=action, prefix=contents[:12]):
+                    destination.write_bytes(contents)
+                    self._assert_output_refused(
+                        [*base, *output], "--output", unrelated=True
+                    )
+            with self.subTest(action=action, contents="input"):
+                self._assert_output_refused(
+                    [*base, "--overwrite", "--output", str(protected)], "--output"
+                )
+            for contents, flags in ((previous, []), (b"notes", ["--overwrite"])):
+                with self.subTest(action=action, flags=flags):
+                    destination.write_bytes(contents)
+                    before = self._tree_bytes()
+                    forward.reset_mock()
+                    self.assertEqual(main([*base, *output, *flags]), 4)
+                    forward.assert_called_once()
+                    command = forward.call_args.args[0]
+                    self.assertEqual(command.count("--overwrite"), len(flags))
+                    self.assertEqual(
+                        [word for word in command if word != "--overwrite"],
+                        [str(self.native.resolve()), action, *options, *output],
+                    )
+                    self.assertEqual(self._tree_bytes(), before)
+
+    @mock.patch("pineforge_hpo.cli._run_native")
+    def test_overwrite_run_writes_new_files_empty_files_and_pipes(
+        self, run: mock.Mock
+    ) -> None:
+        self._precompiled_run_artifact()
+        pipe = self.root / "pipe"
+        os.mkfifo(pipe)
+        for flags in ([], ["--overwrite"]):
+            with self.subTest(flags=flags):
+                result = self.root / f"new-{len(flags)}.json"
+                rows = result.with_suffix(".jsonl")
+                options = ["--output", str(result), "--trials-file", str(rows), *flags]
+                command = self._run_argv(run, *options)
+                self.assertEqual(
+                    command[command.index("--trials-file") + 1], str(rows.resolve())
+                )
+                expected = result.read_bytes()
+                self.assertEqual(
+                    json.loads(expected)["study"], str(self.study_path.resolve())
+                )
+                result.write_bytes(b"")
+                rows.write_bytes(b"")
+                self.assertEqual(self._run_argv(run, *options), command)
+                self.assertEqual(result.read_bytes(), expected)
+                descriptor = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK)
+                with os.fdopen(descriptor, "rb") as reader:
+                    command = self._run_argv(
+                        run, "--output", str(pipe), "--trials-file", str(pipe), *flags
+                    )
+                    self.assertEqual(
+                        command[command.index("--trials-file") + 1], str(pipe.resolve())
+                    )
+                    self.assertTrue(pipe.is_fifo())
+                    self.assertEqual(reader.read(), expected)
+
+    @mock.patch("pineforge_hpo.cli._run_native")
+    @mock.patch("pineforge_hpo.cli.ArtifactBuilder")
+    def test_overwrite_does_not_turn_a_directory_into_a_file(
+        self, builder: mock.Mock, run: mock.Mock
+    ) -> None:
+        folder = self.root / "result"
+        folder.mkdir()
+        (folder / "notes").write_bytes(b"keep")
+        before = self._tree_bytes()
+        builder.return_value.build.return_value = self._artifact()
+        run.side_effect = native_completion(
+            subprocess.CompletedProcess([], 0, stdout='{"ok":true,"trials":[]}')
+        )
+        for flags in ([], ["--overwrite"]):
+            stdout = io.StringIO()
+            with (
+                self.subTest(flags=flags),
+                contextlib.redirect_stdout(stdout),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                arguments = self._run_arguments("--output", str(folder), *flags)
+                self.assertEqual(main(arguments), 1)
+                failure = json.loads(stdout.getvalue())["failure"]
+                self.assertEqual(failure["code"], "hpo_output_io_failed")
+                self.assertEqual(self._tree_bytes(), before)
 
     def test_output_alias_run_inputs(self) -> None:
         link = self.root / "latest.csv"

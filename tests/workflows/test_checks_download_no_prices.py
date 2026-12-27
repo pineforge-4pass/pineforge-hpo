@@ -52,7 +52,8 @@ PLACE = re.compile(r"(?i)\b(?:(?:https?|wss?|ftp|ssh|git)://|git@)[^\s\"'`<>()\\
                    r"|(?<=gh repo clone )[\w.$-]+/[\w.$-]+")
 REPOSITORY = re.compile(  # in a workflow or an action, on a line of its own or in {braces}
     r"""(?i)(?:^|[{,])\s*(?:-\s+)?["']?(?:repository|uses)["']?\s*:\s*["']?([^\s"'#,{}][^"'#,}\n]*)""")
-SCRIPT = re.compile(r"(?i)https?://(?:raw|gist)\.github[\w.]*/[^\s\"'`<>()\\]+")  # all that a test may not name
+SCRIPT = re.compile(  # all that a test may not name
+    r"(?i)https?://(?:(?:raw|gist)\.github[\w.]*/|github\.com/[\w.-]+/[\w.-]+/raw/)[^\s\"'`<>()\\]+")
 HERE = re.compile(r"(?i)\./|\w+://(?:localhost|127\.0\.0\.1|\[::1\])\b")  # an action or a server of our own
 
 CODE = {".yml", ".yaml", ".py", ".sh", ".bash", ".js", ".cjs", ".mjs", ".ts", ".mts", ".tsx",
@@ -109,8 +110,8 @@ def ways_out(root: Path) -> list[str]:
             kinds.append(REPOSITORY)
         only_named = [words for file, words in LINES if file == name]
         for number, line in enumerate(text.splitlines(), 1):
-            if any(words in line for words in only_named):
-                continue
+            for words in only_named:  # those words alone, not the rest of their line
+                line = line.replace(words, "")
             unknown = [place for kind in kinds for place in kind.findall(line)
                        if not HERE.match(place) and not place.startswith(tuple(KNOWN))]
             if unknown or ADDRESS.search(line) or LOADER.search(line):
@@ -161,6 +162,9 @@ PLANTED = [
     ("a script of another repository in a test",
      {CHECK: START + "pytest\n",
       "tests/_bars.py": 'BARS = "https://raw.githubusercontent.com/some/where/main/bars.py"\n'}, "tests/_bars.py:1"),
+    ("the same by the repository's page",
+     {CHECK: START + "pytest\n",
+      "tests/_bars.py": 'BARS = "https://github.com/some/where/raw/main/bars.py"\n'}, "tests/_bars.py:1"),
 ]
 QUIET = {
     CHECK: "permissions: {contents: read, statuses: write}\n" + START
