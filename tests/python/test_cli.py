@@ -1208,8 +1208,18 @@ class CliTests(unittest.TestCase):
             ("--aux-security-input-tf", "5"),
         ):
             self.assertEqual(given[given.index(flag) + 1], value)
-        absent = command({**bars, "trade_start_ms": None})
+        window = command({**bars, "window_start_ms": -5, "window_end_ms": 7})
+        for flag, value in (("--window-start-ms", "-5"), ("--window-end-ms", "7")):
+            self.assertEqual(window[window.index(flag) + 1], value)
+        # Only the native runner has the chart needed to compare different units.
+        for left, right in ((1717200000000, 20240701), (20240601, 1719792000000)):
+            mixed = command({**bars, "window_start_ms": left, "window_end_ms": right})
+            self.assertEqual(mixed[mixed.index("--window-start-ms") + 1], str(left))
+            self.assertEqual(mixed[mixed.index("--window-end-ms") + 1], str(right))
+        absent = command({**bars, "trade_start_ms": None, "window_start_ms": None})
         self.assertNotIn("--trade-start-ms", absent)
+        self.assertNotIn("--window-start-ms", absent)
+        self.assertNotIn("--window-end-ms", absent)
         self.assertNotIn("--aux-security-feed", absent)
         self.assertNotIn("--aux-security-input-tf", absent)
 
@@ -1222,6 +1232,20 @@ class CliTests(unittest.TestCase):
             ({"trade_start_ms": True}, integer),
             ({"trade_start_ms": "1"}, integer),
             ({"trade_start_ms": 1 << 63}, integer),
+            (
+                {"window_start_ms": "5", "window_end_ms": 7},
+                "window_start_ms: must be an integer",
+            ),
+            ({"window_start_ms": 5}, "window_start_ms 5 needs window_end_ms as well"),
+            ({"window_end_ms": 7}, "window_end_ms 7 needs window_start_ms as well"),
+            (
+                {"window_start_ms": 7, "window_end_ms": 7},
+                "window_start_ms 7 must lie before window_end_ms 7",
+            ),
+            (
+                {"window_start_ms": 5, "window_end_ms": 7, "trade_start_ms": 6},
+                "trade_start_ms: cannot be combined with window_start_ms",
+            ),
             ({"aux_security_feed": "finer.csv"}, together),
             ({"aux_security_input_tf": "5"}, together),
             ({**finer, "aux_security_feed": None}, "aux_security_feed: must be"),

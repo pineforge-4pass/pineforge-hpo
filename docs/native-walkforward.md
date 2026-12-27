@@ -185,13 +185,14 @@ in `summary`; that weighs more in a short test than in a long training.
 
 ### What a walk-forward doesn't take
 
-`--trade-start-ms`, because every window has its own start of trading; `--warm-start` and
-`--study-dir`, because every window searches from the beginning in a study of its own; `--output`
-and `--trials-file`, because the results go into the folder; `--scheduler-stats`; and a sampler
-without `--max-trials` other than `grid` and `candidates`, because `--max-wall-seconds` is for all
-windows together. An artifact without a
-planner library is refused with `hpo_walkforward_unavailable`; see
-[failure codes](failure-codes.md).
+`--trade-start-ms`, because every window has its own start of trading; `--window-start-ms` and
+`--window-end-ms`, because it cuts windows of its own, and `--wf-start-ms` and `--wf-end-ms` say from
+which bars; `--warm-start` and `--study-dir`, because every window searches from the beginning in a
+study of its own; `--output` and `--trials-file`, because the results go into the folder;
+`--scheduler-stats`; and a sampler without `--max-trials` other than `grid` and `candidates`, because
+`--max-wall-seconds` is for all windows together. A study file with one of the dataset's fields for
+the first three is refused, too. An artifact without a planner library is refused with
+`hpo_walkforward_unavailable`; see [failure codes](failure-codes.md).
 
 ### A break {#walk-forward-break}
 

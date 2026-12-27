@@ -22,6 +22,12 @@ namespace hpo {
 /// Serialized Pine input or runtime-override values keyed by strategy parameter name.
 using ParameterValues = std::map<std::string, std::string>;
 
+/// A stretch of time in Unix milliseconds.
+struct TimeWindow {
+    std::int64_t start_ms = 0;  ///< Its first instant.
+    std::int64_t end_ms = 0;    ///< The first instant behind it.
+};
+
 /// Immutable engine settings applied to every execution owned by a TrialExecutor.
 struct BacktestConfiguration {
     /// Timeframe represented by the input Dataset bars.
@@ -68,6 +74,15 @@ struct BacktestConfiguration {
     /// The script's order commands have no effect on bars before this time, in Unix milliseconds.
     /// A selected window sets its own start and refuses this one.
     std::optional<std::int64_t> trade_start_ms;
+    /// The part of the bars that every run of a TrialExecutor is about; empty means all of them.
+    ///
+    /// Earlier bars only warm the script up. When the window begins, the strategy has no position
+    /// and its first capital, and every trade, figure and curve point is of the window alone. What
+    /// the script orders on the earlier bars, the engine drops. An engine before 2.0.0 fills what
+    /// the last of them has ordered, at the window's first open. Bars that open at or behind the
+    /// end are left out. It can't stand beside #trade_start_ms, and SelectedEvaluation::evaluate(),
+    /// which has bounds of its own, refuses it.
+    std::optional<TimeWindow> window;
     /// Bars of the chart's own symbol, finer than the chart, for the script's `request.security`
     /// calls. The engine's contract for them wants the chart's own bars as input and no bar
     /// magnifier. Offered to the engine once before trials, and shared read-only.
@@ -206,6 +221,10 @@ private:
 void apply_trial_settings(const StrategyPlugin& plugin, pf_strategy_t strategy,
                           const ParameterValues& inputs, const ParameterValues& overrides,
                           const BacktestConfiguration& configuration);
+/// Internal: whether a report is that of the window that was set for its run. The curve of a window
+/// has a point at the window's start and then one for every chart bar that the run counts in it.
+bool is_window_report(const pf_selected_window_counts_v1& counts,
+                      const pf_report_t& report) noexcept;
 /// Internal months of the chart timezone for the requested monthly statistics of runs over `bars`.
 std::vector<ChartMonth> run_months(const BacktestConfiguration& configuration,
                                    const pf_bar_t* bars, std::size_t count);
@@ -250,8 +269,12 @@ class TrialExecutor final {
 public:
     /// Binds a validated plugin, immutable dataset view, and execution configuration.
     ///
+    /// With a BacktestConfiguration::window the bars at or behind its end leave the view.
+    ///
     /// @throws std::invalid_argument for a null plugin, an ABI-incompatible view size,
-    /// non-positive magnifier samples, or an unknown magnifier distribution.
+    /// non-positive magnifier samples, an unknown magnifier distribution, or a window that has no
+    /// bar, doesn't start before it ends or stands beside a trade start.
+    /// @throws std::runtime_error for a window that the strategy library can't run.
     TrialExecutor(std::shared_ptr<const StrategyPlugin> plugin,
                   DatasetView view,
                   BacktestConfiguration configuration = {});
@@ -289,6 +312,8 @@ public:
     const Dataset& dataset() const noexcept { return *view_.owner; }
     /// Returns the immutable execution range.
     const DatasetView& view() const noexcept { return view_; }
+    /// Returns how many bars of view() open before the window of configuration(), 0 without one.
+    std::size_t earlier_bars() const noexcept { return earlier_bars_; }
     /// Returns the loaded strategy plugin.
     const StrategyPlugin& plugin() const noexcept { return *plugin_; }
 
@@ -296,6 +321,7 @@ private:
     std::shared_ptr<const StrategyPlugin> plugin_;
     DatasetView view_;
     BacktestConfiguration configuration_;
+    std::size_t earlier_bars_ = 0;
     std::vector<ChartMonth> months_;
 };
 

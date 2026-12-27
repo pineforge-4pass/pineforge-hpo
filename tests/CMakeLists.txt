@@ -1383,7 +1383,8 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t* bars, int bar_co
         add_test(NAME pineforge_hpo_study_dir
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_study_dir.py"
                 $<TARGET_FILE:pineforge-hpo-native>
-                $<TARGET_FILE:pineforge_hpo_fake_strategy>)
+                $<TARGET_FILE:pineforge_hpo_fake_strategy>
+                $<TARGET_FILE:pineforge_hpo_walk_forward_strategy>)
         if(PINEFORGE_HPO_REQUIRE_RETURN_STATS_IDENTITY)
             set_property(TEST pineforge_hpo_study_dir APPEND PROPERTY
                 ENVIRONMENT "PFH_REQUIRE_RETURN_STATS_IDENTITY=1")
@@ -1405,6 +1406,15 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t* bars, int bar_co
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_price_times.py"
                 $<TARGET_FILE:pineforge-hpo-native>
                 $<TARGET_FILE:pineforge_hpo_walk_forward_strategy>)
+        add_test(NAME pineforge_hpo_study_window
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_study_window.py"
+                $<TARGET_FILE:pineforge-hpo-native>
+                $<TARGET_FILE:pineforge_hpo_walk_forward_strategy>
+                $<TARGET_FILE:pineforge_hpo_fake_strategy>)
+        if(PINEFORGE_HPO_REQUIRE_RETURN_STATS_IDENTITY)
+            set_tests_properties(pineforge_hpo_study_window PROPERTIES
+                ENVIRONMENT "PFH_REQUIRE_RETURN_STATS_IDENTITY=1")
+        endif()
         add_test(NAME pineforge_hpo_streamed_trial_retention
             COMMAND "${Python3_EXECUTABLE}" -I
                 "${CMAKE_CURRENT_SOURCE_DIR}/test_streamed_trial_retention.py"

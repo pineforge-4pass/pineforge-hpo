@@ -455,8 +455,14 @@ void print_help() {
               << "  --syminfo FILE              flat or wrapped instrument JSON\n"
               << "  --session-calendar FILE     engine session calendar JSON\n"
               << "  --input-tf TF --script-tf TF --chart-timezone TZ\n"
-              << "  --trade-start-ms MS         orders from this Unix time in milliseconds or\n"
-              << "                              YYYYMMDD at midnight UTC (1900-2099)\n"
+              << "  --trade-start-ms MS         allow orders from this time onward\n"
+              << "  --window-start-ms MS --window-end-ms MS\n"
+              << "                              earlier bars only warm the script up. Give both\n"
+              << "                              bounds without --trade-start-ms. The end is the first\n"
+              << "                              moment that no longer belongs to the window.\n"
+              << "  All three accept Unix milliseconds, YYYYMMDD at midnight UTC (1900-2099),\n"
+              << "  seconds, microseconds or nanoseconds. Milliseconds in the chart come first.\n"
+              << "  For June 2024 use --window-start-ms 20240601 --window-end-ms 20240701.\n"
               << "  --aux-security-feed FILE    the chart symbol's finer CSV bars for"
                  " request.security\n"
               << "  --aux-security-input-tf TF  timeframe of these bars; both or neither\n"
@@ -515,6 +521,23 @@ bool parse_study_option(Options& out, const std::string& option, int argc, char*
     return true;
 }
 
+// Puts the two bounds of a study's window together.
+void take_window(Options& options, const std::optional<std::int64_t>& start_ms,
+                 const std::optional<std::int64_t>& end_ms) {
+    if (!start_ms && !end_ms)
+        return;
+    const std::string start = "--window-start-ms " + (start_ms ? std::to_string(*start_ms) : "");
+    const std::string end = "--window-end-ms " + (end_ms ? std::to_string(*end_ms) : "");
+    if (!end_ms)
+        usage_error(start + " needs --window-end-ms as well");
+    if (!start_ms)
+        usage_error(end + " needs --window-start-ms as well");
+    if (options.trade_start_ms)
+        usage_error("--trade-start-ms " + std::to_string(*options.trade_start_ms) +
+                    " can't be combined with " + start + ": a window has its own start of trading");
+    options.window = pfh::TimeWindow{*start_ms, *end_ms};
+}
+
 // `companion` is one of those options besides the folder itself, if one was given.
 void check_study_options(Options& options, const std::string& companion,
                          bool history_switch_given) {
@@ -547,6 +570,8 @@ Options parse_options(int argc, char** argv) {
     bool verify_bin_given = false;
     bool history_switch_given = false;
     std::string study_companion;
+    std::optional<std::int64_t> window_start_ms;
+    std::optional<std::int64_t> window_end_ms;
     for (int i = 2; i < argc; ++i) {
         const std::string option = argv[i];
         if (option == "--strategy") {
@@ -767,6 +792,10 @@ Options parse_options(int argc, char** argv) {
             out.chart_timezone = require_value(argc, argv, i, option);
         } else if (option == "--trade-start-ms") {
             out.trade_start_ms = parse_i64(require_value(argc, argv, i, option), option);
+        } else if (option == "--window-start-ms") {
+            window_start_ms = parse_i64(require_value(argc, argv, i, option), option);
+        } else if (option == "--window-end-ms") {
+            window_end_ms = parse_i64(require_value(argc, argv, i, option), option);
         } else if (option == "--aux-security-feed") {
             out.aux_security_path = require_value(argc, argv, i, option);
         } else if (option == "--aux-security-input-tf") {
@@ -875,6 +904,7 @@ Options parse_options(int argc, char** argv) {
         usage_error("--verify-bin requires --ohlcv-bin");
     if (out.aux_security_path.empty() != out.aux_security_feed.input_tf.empty())
         usage_error("--aux-security-feed and --aux-security-input-tf must be set together");
+    take_window(out, window_start_ms, window_end_ms);
     if (out.objective.empty())
         usage_error("--objective is required");
     pfh::detail::require_candidate_list_settings(
@@ -2316,6 +2346,20 @@ pfh::MetricMap collect_metrics(const pfh::ReportSnapshot& report,
     return metrics;
 }
 
+void normalize_window(Options& options, const pfh::Dataset& prices) {
+    if (!options.window)
+        return;
+    const auto given = *options.window;
+    const auto start = normalize_moment_ms("window_start_ms", given.start_ms, prices);
+    const auto end = normalize_moment_ms("window_end_ms", given.end_ms, prices, true,
+                                         options.input_timeframe);
+    if (start >= end)
+        usage_error("--window-start-ms " + std::to_string(given.start_ms) +
+                    " must lie before --window-end-ms " + std::to_string(given.end_ms) +
+                    "; read as " + std::to_string(start) + " and " + std::to_string(end) + " ms");
+    options.window = pfh::TimeWindow{start, end};
+}
+
 void validate_metric_identifiers(const std::vector<const pfh::MetricExpression*>& expressions) {
     const pfh::ReportSnapshot schema;
     for (const auto* expression : expressions) {
@@ -2640,6 +2684,10 @@ pfh::detail::ResultDocument render_results(
         applied_runtime("symbol_feeds", pfh::detail::dump_json(*options.symbol_feeds_record));
     if (options.trade_start_ms)
         applied_runtime("trade_start_ms", std::to_string(*options.trade_start_ms));
+    if (options.window)
+        applied_runtime("window",
+                        "{\"start_ms\": " + std::to_string(options.window->start_ms) +
+                            ", \"end_ms\": " + std::to_string(options.window->end_ms) + "}");
     if (!runtime.empty())
         out << "  \"applied_runtime\": {" << runtime << "},\n";
     if (options.symbol_feeds_record)
@@ -3187,6 +3235,23 @@ bool overwrites(const Options& options, const std::filesystem::path& path) {
     return same(options.trials_file) || same(options.output) || same(options.scheduler_stats);
 }
 
+// The figures of a trial are those of its window. So a search can't learn from older trials with
+// another one, and a grid can't leave their points out.
+void require_same_window(const pfh::detail::WarmHistory& history,
+                         const std::optional<pfh::TimeWindow>& window) {
+    const auto from_to = [](std::int64_t start_ms, std::int64_t end_ms) {
+        return "the window from " + std::to_string(start_ms) + " to " + std::to_string(end_ms);
+    };
+    const std::string none = "no window";
+    const auto theirs =
+        history.window ? from_to(history.window->first, history.window->second) : none;
+    const auto ours = window ? from_to(window->start_ms, window->end_ms) : none;
+    if (history.tells_window && theirs != ours)
+        throw pfh::detail::WarmStartError(
+            "the older trials had " + theirs + " and this run has " + ours +
+            "; go on with the same window, or begin a new study");
+}
+
 void refuse_mapped_output_aliases(
     const Options& options, const std::vector<std::filesystem::path>& inputs) {
     const std::pair<const char*, const std::filesystem::path*> outputs[] = {
@@ -3566,6 +3631,9 @@ PreparedStudy prepare(Options options) {
     if (options.trade_start_ms)
         options.trade_start_ms =
             normalize_moment_ms("trade_start_ms", *options.trade_start_ms, *dataset);
+    normalize_window(options, *dataset);
+    if (options.warm_history)
+        require_same_window(*options.warm_history, options.window);
     pfh::BacktestConfiguration configuration;
     configuration.input_timeframe = options.input_timeframe;
     configuration.script_timeframe = options.script_timeframe;
@@ -3583,6 +3651,7 @@ PreparedStudy prepare(Options options) {
     configuration.pbo_blocks = options.pbo_blocks;
     configuration.symbol_feeds = options.symbol_feeds;
     configuration.trade_start_ms = options.trade_start_ms;
+    configuration.window = options.window;
     configuration.aux_security_feed = options.aux_security_feed.bars;
     configuration.aux_security_input_timeframe = options.aux_security_feed.input_tf;
     if (!options.syminfo.empty())
@@ -3600,10 +3669,19 @@ PreparedStudy prepare(Options options) {
             std::move(plugin), std::move(dataset), std::move(configuration), context_selector};
 }
 
+// How many bars each run of a trial gets. The parts of a pruner are parts of the study's window,
+// and all earlier bars come with each of them.
+std::vector<std::size_t> bars_of_each_run(const pfh::TrialExecutor& executor,
+                                          const pfh::Pruner& pruner) {
+    auto counts = pruner.bar_counts(executor.view().size() - executor.earlier_bars());
+    for (auto& count : counts)
+        count += executor.earlier_bars();
+    return counts;
+}
+
 struct TrialContextPlan {
     TrialContextPlan(RunRoom::Executors executors, const pfh::Pruner& pruner)
-        : runs(std::move(executors)),
-          bar_counts(pruner.bar_counts(runs.beside_others.view().size())) {}
+        : runs(std::move(executors)), bar_counts(bars_of_each_run(runs.beside_others, pruner)) {}
 
     const RunRoom::Executors runs;
     const std::vector<std::size_t> bar_counts;
@@ -3823,6 +3901,7 @@ void admit_context_continuation(Options& options, const pfh::SearchSpace& space,
             pfh::detail::load_warm_history(options.warm_start, space, recorded, &context,
                                            options.output,
                                            overwrites(options, options.warm_start)));
+        require_same_window(*history, options.window);
         for (const auto& scores : history->rung_scores)
             pruner.observe(scores);
         options.warm_history = std::move(history);

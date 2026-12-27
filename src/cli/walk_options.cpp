@@ -45,7 +45,8 @@ void refuse(bool given, const std::string& option, const std::string& reason) {
 
 const char* walk_forward_help() {
     return "Walk-forward options (walk-forward also takes the options of run, but not --output,\n"
-           "--trials-file, --trade-start-ms, --warm-start and --scheduler-stats):\n"
+           "--trials-file, --trade-start-ms, --window-start-ms, --window-end-ms, --warm-start and\n"
+           "--scheduler-stats):\n"
            "  --output-dir DIR            folder for the results of every window; after a break\n"
            "                              the same command goes on where it stopped\n"
            "  --wf-mode rolling|anchored|both\n"
@@ -108,6 +109,8 @@ WalkOptions parse_walk_options(int argc, char** argv) {
     const Options& study = out.study;
     refuse(study.trade_start_ms.has_value(), "--trade-start-ms",
            "every window has its own start of trading");
+    refuse(study.window.has_value(), "--window-start-ms and --window-end-ms",
+           "it cuts windows of its own, and --wf-start-ms and --wf-end-ms say from which bars");
     refuse(!study.warm_start.empty(), "--warm-start", "every window searches from the beginning");
     refuse(!study.output.empty(), "--output", "its results go into --output-dir");
     refuse(!study.trials_file.empty(), "--trials-file",

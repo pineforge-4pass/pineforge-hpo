@@ -73,6 +73,8 @@ class DatasetSpec:
     trade_start_ms: int | None = None
     aux_security_feed: Path | None = None
     aux_security_input_tf: str | None = None
+    window_start_ms: int | None = None
+    window_end_ms: int | None = None
 
 
 @dataclass(frozen=True)
@@ -522,6 +524,44 @@ def _parse_strategy(
     )
 
 
+def _parse_window(
+    raw: Mapping[str, Any],
+    trade_start_ms: int | None,
+    path: str,
+    issues: list[ValidationIssue],
+) -> tuple[int | None, int | None]:
+    names = ("window_start_ms", "window_end_ms")
+    seen = len(issues)
+    start, end = (_unix_milliseconds(raw, name, path, issues) for name in names)
+    if len(issues) != seen:
+        return None, None
+    for name, value, other, missing in (
+        (names[0], start, names[1], end),
+        (names[1], end, names[0], start),
+    ):
+        if value is not None and missing is None:
+            issues.append(
+                ValidationIssue(path, f"{name} {value} needs {other} as well")
+            )
+    if start is not None and end is not None:
+        # Different units are ordered only after the runner has read the chart.
+        if start == end:
+            issues.append(
+                ValidationIssue(
+                    path, f"window_start_ms {start} must lie before window_end_ms {end}"
+                )
+            )
+        if trade_start_ms is not None:
+            issues.append(
+                ValidationIssue(
+                    f"{path}.trade_start_ms",
+                    "cannot be combined with window_start_ms and window_end_ms: a "
+                    "window has its own start of trading",
+                )
+            )
+    return start, end
+
+
 def _parse_dataset(
     value: Any, index: int, base_dir: Path, issues: list[ValidationIssue]
 ) -> DatasetSpec:
@@ -538,6 +578,8 @@ def _parse_dataset(
             "script_tf",
             "chart_timezone",
             "trade_start_ms",
+            "window_start_ms",
+            "window_end_ms",
             "aux_security_feed",
             "aux_security_input_tf",
         },
@@ -578,6 +620,7 @@ def _parse_dataset(
         raw.get("chart_timezone", "UTC"), f"{path}.chart_timezone", issues
     )
     trade_start_ms = _unix_milliseconds(raw, "trade_start_ms", path, issues)
+    window_start_ms, window_end_ms = _parse_window(raw, trade_start_ms, path, issues)
     has_finer = "aux_security_feed" in raw
     if has_finer != ("aux_security_input_tf" in raw):
         issues.append(
@@ -594,6 +637,8 @@ def _parse_dataset(
         ohlcv_bin=ohlcv_bin,
         verify_bin=verify_bin,
         trade_start_ms=trade_start_ms,
+        window_start_ms=window_start_ms,
+        window_end_ms=window_end_ms,
         aux_security_feed=(
             _resolve_path(
                 raw["aux_security_feed"], f"{path}.aux_security_feed", base_dir, issues
@@ -1404,15 +1449,18 @@ def load_study_spec(
     walk_forward: WalkForwardSpec | None = None
     if root.get("walk_forward") is not None:
         walk_forward = _parse_walk_forward(root["walk_forward"], issues)
-        issues.extend(
-            ValidationIssue(
-                f"$.datasets[{index}].trade_start_ms",
-                "cannot be combined with walk_forward: every window has its own start "
-                "of trading",
+        for field, reason in (
+            ("trade_start_ms", "every window has its own start of trading"),
+            ("window_start_ms", "it cuts windows of its own"),
+        ):
+            issues.extend(
+                ValidationIssue(
+                    f"$.datasets[{index}].{field}",
+                    f"cannot be combined with walk_forward: {reason}",
+                )
+                for index, dataset in enumerate(datasets)
+                if getattr(dataset, field) is not None
             )
-            for index, dataset in enumerate(datasets)
-            if dataset.trade_start_ms is not None
-        )
     if sampler.kind == "candidates" and execution.pruner != "none":
         # A pruned row has only a prefix score, so a listed vector could end without a
         # full-window score. The native runner refuses the combination as well.

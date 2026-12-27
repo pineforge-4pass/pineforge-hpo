@@ -889,6 +889,10 @@ struct WarmHistory {
     std::optional<ContinuationDataContext> data_context;
     // The builds of the strategy that a complete result names, as it has them (strategy_builds.hpp).
     std::optional<Json> strategies;
+    // Whether the parent says which window its trials had: a complete result does, rows alone and
+    // the binary form don't. And the window's start and end, if they had one.
+    bool tells_window = false;
+    std::optional<std::pair<std::int64_t, std::int64_t>> window;
 
     std::uint64_t size() const { return trials ? trials->size() : 0; }
     std::uint64_t tried_count() const { return trials ? trials->tried_count() : 0; }
@@ -919,6 +923,11 @@ inline WarmHistory admit_json_parent(JsonParent parent, const std::filesystem::p
             }
             if (const auto* builds = document->find("strategies"))
                 history.strategies = *builds;
+            history.tells_window = true;
+            const auto* applied = document->find("applied_runtime");
+            if (const auto* window = applied ? applied->find("window") : nullptr)
+                history.window.emplace(json_integer(field(*window, "start_ms")),
+                                       json_integer(field(*window, "end_ms")));
             if (const auto* mode = document->find("trials_out"); mode && mode->text() != "all")
                 throw TypedHpoError<std::runtime_error>(
                     "hpo_study_spec_invalid", {{"reason", "study"}},

@@ -261,7 +261,9 @@ and watchdog stops truncate at schedule-dependent points. See [Sobol](study-spec
 
 `--pruner median|halving` evaluates quarter, half, then full input windows by
 default. Fractions round up and duplicate prefix counts collapse. Full is
-implicit. The study objective is evaluated on each prefix; constraints only
+implicit. In a study over chosen days (`--window-start-ms` and `--window-end-ms`)
+the fractions are of these days, and every evaluation begins with all earlier
+bars. The study objective is evaluated on each prefix; constraints only
 apply to the full window. A rung warms up until it has eta finite observations
 from eligible earlier batches. Median (and halving eta=2) uses the ordinary
 median; halving eta>2 retains the best ceil(n/eta) threshold. Strictly losing
