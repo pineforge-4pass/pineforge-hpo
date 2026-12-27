@@ -1942,6 +1942,22 @@ steps for a program that keeps the files elsewhere.
 10. Unknown dataset IDs, duplicate strategy/dataset identities, invalid numeric
    bounds, unknown fields, and missing required files are initialization errors.
 
+## What only a single backtest takes
+
+These inputs of the engine's `pineforge-run` have no place in a study:
+
+- `--magnifier-chart`: the exchange's own daily bars, say, beside a price file of minutes. A study
+  builds the days from the minutes, and the exchange's official open and close can differ from
+  those. Search without it, then run the best settings once with `pineforge-run` and that option.
+- `--aux-security-finer-feed`: a second file of finer bars for the script's requests. A study takes
+  one, `aux_security_feed`.
+- `--market-profile`: a ready market by its name. Write it into a file, which the search takes:
+
+  ```bash
+  pineforge-run --show-market-profile us-shares > market.json
+  pineforge-hpo run study.json --syminfo market.json --output result.json
+  ```
+
 ## Explicitly later
 
 - portfolio mode and multiple strategies/datasets;

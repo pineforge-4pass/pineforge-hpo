@@ -44,8 +44,9 @@ The size of a batch belongs to the study, the number of workers doesn't. A later
 `--batch-size` takes the study's.
 
 An output may lie in the study's folder, but not under a name of the study's own files, such as
-`study.json`. That is refused before anything is written, also for a link and for `study export`.
-Only this study's own commands look out for that, so keep the outputs of others out of its folder.
+`study.json`. That is refused before anything is written, also when the folder doesn't exist yet,
+for a link and for `study export`, and `--overwrite` doesn't change it. Only this study's own
+commands look out for that, so keep the outputs of others out of its folder.
 
 A part ends early at `--max-wall-seconds`, at SIGTERM or SIGINT, after `--no-improvement-trials`
 trials without a better one, or at a failed trial with `--fail-fast`. In each case all that has

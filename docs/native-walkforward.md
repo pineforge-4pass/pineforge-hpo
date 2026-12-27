@@ -214,7 +214,13 @@ first difference, the command shows both lists. Use a new folder for a different
 old folder didn't record one.
 
 The number of workers and the limits of time may change. Without a batch size of its own, though,
-a study has as many trials in a batch as it has workers, and another batch size is another search.
+a study has as many trials in a batch as it has workers, and another batch size is another search:
+the command says `identity.batch_size is 2 there and 3 here`. To go on with 3 workers in a folder
+that was begun with 2, write the old number into `execution` of the study file:
+
+```json
+{"workers": 3, "isolation": "threads", "batch_size": 2}
+```
 
 Ctrl-C and SIGTERM end the command after the trials that are running; `--max-wall-seconds`, or
 `execution.timeout_seconds` in the study file, does the same when the time is over. Both keep what

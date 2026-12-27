@@ -18,6 +18,13 @@
   setup with exit 4 and names the differences. Previously, a search could skip points
   tried only on other prices. Results without `scoring_identity`, trials files and binary
   histories still work, with a warning about the checks they cannot support.
+- A study, a market file, a session calendar, an index of other symbols, a list of candidates and
+  a result or trials file to go on from may begin with the mark that some editors on Windows put
+  in front of a text (UTF-8 with BOM). They may also be UTF-16 with its mark, as `>` writes a file
+  in Windows PowerShell 5. Before, both were refused.
+- An index of other symbols with a name that the program doesn't know, such as `own_feed` in place of
+  `own_feeds`, gets a warning with the likely spelling. Before, the files under it were left out
+  without a word.
 - A study can be about chosen days: the dataset's `window_start_ms` and `window_end_ms` say from when
   to when, for the native runner `--window-start-ms` and `--window-end-ms`. The end is the first
   moment that no longer belongs to the window. For June 2024 in UTC use `20240601` to `20240701`;
@@ -31,6 +38,10 @@
 - At the end of a search, the command says when no trial qualified and gives the most common
   reason and its count. It also says when no scored trial traded, or a trial limit covered only
   part of a grid. Before, these facts were left to the reader of the result.
+- It says as well when the best trial closed no trades or still has some open, when all settings
+  gave the same score, and which input made no difference in the settings that were tried.
+- A search that ends early says why, for example its time limit or Ctrl-C, how many trials finished,
+  which one is the best so far and how to go on. A walk-forward counts its finished tests.
 - On Linux each run of a search has a process of its own and an equal part of the free memory. What
   the lists, texts and objects of a script need beyond that goes to files. So a search whose runs
   don't fit into memory side by side gives its result, and says once on standard error that memory
