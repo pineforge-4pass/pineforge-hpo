@@ -69,18 +69,19 @@ void require_candidate_list_budget(std::uint64_t explicit_budget /* 0 = not give
   expansion, no credential. The bytes are kept until the search has ended, in memory up to 32 MiB,
   otherwise in a work file (`src/cli/work_file.hpp`), so the list's own file may change after that.
   Where a work file can't be made or filled, up to 256 MiB stay in memory.
-* UTF-8 JSON Lines. Each line is one flat object whose keys are exactly the search-dimension names
+* UTF-8 or marked UTF-16 JSON Lines. Each line is one flat object whose keys are exactly the search-dimension names
   and whose values are scalars. No header, comment or blank line; one final LF is optional. One
-  UTF-8 BOM at byte zero counts toward the first line's byte limit and the source digest, but
+  BOM at byte zero counts toward the first line's byte limit and the source digest, but
   not the list digest. A trailing CR is JSON whitespace, so CRLF files are accepted (their
-  `source_sha256` differs, their `list_sha256` does not). Strict UTF-8 is checked per line (no
+  `source_sha256` differs, their `list_sha256` does not). UTF-16 is split at LF code units
+  and decoded one line at a time, rejecting unpaired surrogates. Strict UTF-8 is checked per line (no
   overlong forms, no surrogates, nothing above U+10FFFF) before the JSON parser runs; the parser
   adds depth 32, duplicate-key refusal and the RFC number grammar (no NaN, Infinity, `+1`, `.5`,
   `1.`, `01`).
 * Limits, both checked before the plugin or dataset loads: 64 KiB per line (excluding the LF,
-  inclusive) and at least one occurrence. There is no upper limit on the list.
+  before and after decoding) and at least one occurrence. There is no upper limit on the list.
 * Order of checks, so the first failure is deterministic: fixed-input overlap, path and file type,
-  then each line in file order (line length, UTF-8, JSON, vector against the space), then an empty
+  then each line in file order (line length, encoding, JSON, vector against the space), then an empty
   list. The whole file is validated before anything is returned.
 * Vector rules are the importer's (`load_json_warm_history`), applied in the same order: a real
   dimension takes any JSON number as binary64 (`5` and `5.0` alike); any other dimension takes the

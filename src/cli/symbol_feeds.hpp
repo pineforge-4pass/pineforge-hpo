@@ -4,6 +4,7 @@
 
 #include "../engine_adapter/stamp_units.hpp"
 #include "continuation.hpp"
+#include "editor_text.hpp"
 #include "say.hpp"
 #include <pineforge/hpo/dataset.hpp>
 #include <pineforge/hpo/symbol_feeds.hpp>
@@ -677,13 +678,16 @@ inline SymbolFeeds load_symbol_feeds(const std::filesystem::path& path,
     std::ifstream input(path, std::ios::binary);
     if (!input)
         symbol_feed_error(path.string() + ": " + std::strerror(errno));
-    std::ostringstream text;
-    text << input.rdbuf();
+    std::string bytes;
+    char buffer[8192];
+    while (input.read(buffer, sizeof(buffer)) || input.gcount() != 0)
+        bytes.append(buffer, static_cast<std::size_t>(input.gcount()));
+    if (input.bad())
+        symbol_feed_error(path.string() + ": cannot read symbol index");
     JsonMemberOrder order;
     Json document;
     try {
-        const auto bytes = text.str();
-        document = JsonParser(json_file_text(bytes), bytes.size()).run(&order);
+        document = parse_editor_json(bytes, std::numeric_limits<std::size_t>::max(), &order);
     } catch (const std::exception& error) {
         symbol_feed_error(path.string() + " is not JSON: " + error.what());
     }

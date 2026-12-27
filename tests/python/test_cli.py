@@ -22,6 +22,7 @@ from native_run_mock import native_completion
 
 from pineforge_hpo.artifact import StrategyArtifact
 from pineforge_hpo import __version__
+from pineforge_hpo.error import failure_document
 from pineforge_hpo.cli import (
     CliError,
     _artifact_input_metadata,
@@ -1866,6 +1867,18 @@ class CliTests(unittest.TestCase):
         self.assertTrue(json.loads(refreshed)["artifact"]["cache_hit"])
         self.assertEqual(json.loads(refreshed)["trials"], json.loads(native)["trials"])
 
+        failed = json.dumps(failure_document(CliError("bad option"), 1)).encode()
+        result.write_bytes(failed)
+        self._run_argv(run, *options, result=native)
+        self.assertEqual(result.read_bytes(), refreshed)
+        for prefix in (b"\xef\xbb\xbf", b" \t\r\n", b" " * 65537):
+            with self.subTest(prefix=prefix[:4]):
+                marked = prefix.startswith(b"\xef")
+                result.write_bytes(prefix + (previous if marked else b""))
+                rows.write_bytes(prefix + ((fixtures / "rows.jsonl").read_bytes() if marked else b""))
+                self._run_argv(run, *options, result=native)
+                self.assertEqual(result.read_bytes(), refreshed)
+        rows.write_bytes((fixtures / "rows.jsonl").read_bytes())
         chart = self.data.read_bytes() + b"2,1,2,1,2,1\n"
         prices = self.root / "other.csv"
         prices.write_bytes(chart)
@@ -1873,6 +1886,11 @@ class CliTests(unittest.TestCase):
         (self.root / "hardlink.csv").hardlink_to(prices)
         for name, contents in (
             ("my notes.txt", b"Keep this note.\n"),
+            ("marked-notes", b"\xef\xbb\xbfKeep this note.\n"),
+            ("failure-with-notes", failed + b"\nkeep these notes"),
+            ("other-failure", b'{"schema_version":1,"ok":false,"failure":{}}'),
+            ("later-notes", b" " * 65537 + b"Keep this note.\n"),
+            ("two-marks", b"\xef\xbb\xbf" * 2 + previous),
             ("saved.pine", self.source.read_bytes()),
             ("saved.json", self.study_path.read_bytes()),
             ("report.json", b'{"engine":"pineforge","input":{"bars":2},"trades":[]}'),
@@ -2064,6 +2082,23 @@ class CliTests(unittest.TestCase):
                         [str(self.native.resolve()), action, *options, *output],
                     )
                     self.assertEqual(self._tree_bytes(), before)
+
+    @mock.patch("pineforge_hpo.cli._run_native")
+    def test_output_pipe_also_used_as_stdout_gets_one_document(self, run: mock.Mock) -> None:
+        self._precompiled_run_artifact()
+        pipe = self.root / "destination"
+        os.mkfifo(pipe)
+        run.side_effect = native_completion(
+            subprocess.CompletedProcess([], 0, stdout='{"ok":true,"trials":[]}', stderr="")
+        )
+        descriptor = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as reader:
+            with pipe.open("w", encoding="utf-8") as writer, contextlib.redirect_stdout(writer):
+                self.assertEqual(main(self._run_arguments("--output", str(pipe))), 0)
+            document = json.loads(reader.read())
+            self.assertEqual(document["study"], str(self.study_path.resolve()))
+            self.assertTrue(document["ok"])
+        self.assertTrue(pipe.is_fifo())
 
     @mock.patch("pineforge_hpo.cli._run_native")
     def test_overwrite_run_writes_new_files_empty_files_and_pipes(

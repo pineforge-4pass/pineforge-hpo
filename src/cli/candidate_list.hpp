@@ -24,6 +24,7 @@
 #include <pineforge/hpo/types.hpp>
 
 #include "continuation.hpp"
+#include "editor_text.hpp"
 #include "json.hpp"
 #include "sha256.hpp"
 #include "work_file.hpp"
@@ -165,24 +166,48 @@ inline KeptBytes read_candidate_list(const std::filesystem::path& path,
                      ".pineforge-hpo-candidates-XXXXXX", "the work file of the candidate list");
 }
 
+struct CandidateListLine {
+    std::string_view text;
+    EditorEncoding encoding;
+    std::size_t source_bytes;  // Includes a file mark on the first line, but never the LF.
+};
+
 // The lines of a list one after the other, without their LF. One final LF is allowed.
 class CandidateListLines final {
 public:
-    explicit CandidateListLines(const KeptBytes& bytes) : bytes_(&bytes), rest_(bytes.view()) {}
+    explicit CandidateListLines(const KeptBytes& bytes)
+        : bytes_(&bytes), rest_(bytes.view()), encoding_(take_editor_mark(rest_)),
+          mark_bytes_(bytes.view().size() - rest_.size()) {}
 
-    std::optional<std::string_view> next() {
-        if (rest_.empty())
+    std::optional<CandidateListLine> next() {
+        if (rest_.empty() && !mark_bytes_)
             return std::nullopt;
-        const auto newline = rest_.find('\n');
-        const auto line = rest_.substr(0, newline);
-        rest_.remove_prefix(newline == std::string_view::npos ? rest_.size() : newline + 1);
-        bytes_->passed(line.size());
+        const auto newline = find_lf();
+        const auto text = rest_.substr(0, newline);
+        const CandidateListLine line{text, encoding_, text.size() + mark_bytes_};
+        mark_bytes_ = 0;
+        const auto width = encoding_ == EditorEncoding::Utf8 ? 1 : 2;
+        rest_.remove_prefix(newline == std::string_view::npos ? rest_.size() : newline + width);
+        bytes_->passed(line.source_bytes);
         return line;
     }
 
 private:
+    std::size_t find_lf() const {
+        // An overlong line is refused before decoding. Include an odd last byte in
+        // the final line so the decoder can report a truncated code unit.
+        if (encoding_ == EditorEncoding::Utf8)
+            return rest_.substr(0, candidate_list_max_line_bytes + 1).find('\n');
+        for (std::size_t i = 0; i <= candidate_list_max_line_bytes && i + 1 < rest_.size(); i += 2)
+            if (utf16_unit(rest_.substr(i), encoding_) == '\n')
+                return i;
+        return std::string_view::npos;
+    }
+
     const KeptBytes* bytes_;
     std::string_view rest_;
+    EditorEncoding encoding_;
+    std::size_t mark_bytes_;
 };
 
 // An admitted list. Its vectors are decoded where they are needed, by a CandidateListCursor.
@@ -255,18 +280,16 @@ inline ParameterValue decode_candidate_list_value(const Dimension& dimension, co
 
 // Validates one line completely and returns its canonical vector; the id is the position.
 inline Candidate decode_candidate_list_line(const SearchSpace& space, bool lattice,
-                                            std::string_view line, std::uint64_t position) {
+                                            CandidateListLine line, std::uint64_t position) {
     const std::string where = "candidate list line " + std::to_string(position + 1);
-    if (line.size() > candidate_list_max_line_bytes)
+    if (line.source_bytes > candidate_list_max_line_bytes)
         candidate_list_input_error(where + " exceeds " +
                                    std::to_string(candidate_list_max_line_bytes) + " bytes");
-    if (position == 0)
-        line = json_file_text(line);
-    if (!candidate_list_valid_utf8(line))
+    if (line.encoding == EditorEncoding::Utf8 && !candidate_list_valid_utf8(line.text))
         candidate_list_input_error(where + " is not valid UTF-8");
     Json document;
     try {
-        document = parse_json(line, candidate_list_max_line_bytes);
+        document = parse_encoded_json(line.text, line.encoding, candidate_list_max_line_bytes);
     } catch (const std::bad_alloc&) {
         throw;
     } catch (const std::exception&) {
@@ -330,8 +353,8 @@ inline Candidate decode_candidate_list_line(const SearchSpace& space, bool latti
 
 // Admits a whole list. Checks run in this order, so the first failure is deterministic:
 // fixed-input overlap (before the file is touched), path and file type, then each line in file
-// order (line length, UTF-8, JSON, vector against the space), and at the end that there was one.
-// Nothing is returned unless every line is valid. One leading UTF-8 mark and one final LF are
+// order (line length, encoding, JSON, vector against the space), and at the end that there was one.
+// Nothing is returned unless every line is valid. One UTF-8 or UTF-16 mark and one final LF are
 // allowed; blank lines, comments and headers are not. CRLF works because CR is JSON whitespace. The
 // work file of a long list goes where the run's other work files go, which `output` decides.
 inline CandidateList load_candidate_list(

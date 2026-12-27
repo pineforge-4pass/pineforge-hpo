@@ -1,4 +1,4 @@
-"""A UTF-8 signature belongs to the file, never to an individual JSON line."""
+"""A byte order mark belongs to the file, never to an individual JSON line."""
 
 from codecs import BOM_UTF8 as BOM
 import hashlib
@@ -29,6 +29,22 @@ class EditorMarks(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name).resolve()
         self.spec = self.root / "study.json"
+
+    def test_powershell_market_and_study(self):
+        path = self.root / "market.json"
+        for encoding in ("utf-16-le", "utf-16-be"):
+            with self.subTest(encoding=encoding):
+                name = "台\ufeff北📊"
+                market = json.dumps({"tickerid": name}, ensure_ascii=False)
+                path.write_bytes(("\ufeff" + market).encode(encoding))
+                self.assertEqual(cli._read_json_input(path, "market"), {"tickerid": name})
+                self.spec.write_bytes(("\ufeff" + EXAMPLE.read_text(encoding="utf-8")).encode(encoding))
+                self.assertEqual(load_study_spec(self.spec).strategy.id,
+                                 load_study_spec(EXAMPLE).strategy.id)
+                for invalid in (market, "\ufeff\ufeff" + market, '\ufeff{"name":"\ud800"}'):
+                    path.write_bytes(invalid.encode(encoding, errors="surrogatepass"))
+                    with self.assertRaises(cli.CliError):
+                        cli._read_json_input(path, "market")
 
     def test_study_keeps_interior_mark_and_forwards_candidate_file(self):
         study = json.loads(EXAMPLE.read_bytes())
@@ -133,9 +149,9 @@ class EditorMarks(unittest.TestCase):
             rows[0]["objective"] = score
             lines = b"\r\n".join(map(encoded, rows))
             for payload in (encoded({"trials": rows}), encoded(rows), lines):
-                for prefix in (b"", BOM):
-                    data = prefix + payload
-                    with self.subTest(score=score, prefix=prefix, start=payload[:15]):
+                for encoding in ("utf-8", "utf-8-sig", "utf-16"):
+                    data = payload.decode().encode(encoding)
+                    with self.subTest(score=score, encoding=encoding, start=payload[:15]):
                         path.write_bytes(data)
                         history = continuation.load_warm_start(study, path)
                         self.assertEqual(history.trials, tuple(rows))

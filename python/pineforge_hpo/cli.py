@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from .native_identity import ProducerValues
 
 from . import __version__
+from ._editor import editor_text
 from .artifact import (
     ArtifactBuildError,
     ArtifactBuilder,
@@ -1235,13 +1236,12 @@ def _read_json_input(path: Path, label: str, *, allow_bom: bool = True) -> Any:
         raise ValueError(f"non-finite number {name}")
 
     try:
-        text = path.read_text(encoding="utf-8")
+        content = path.read_bytes()
+        text = editor_text(content) if allow_bom else content.decode("utf-8")
     except (OSError, UnicodeDecodeError) as error:
         raise _cli_error(
             "hpo_input_file_invalid", {}, f"cannot read {label} {path}: {error}"
         ) from error
-    if allow_bom:
-        text = text.removeprefix("\ufeff")
     try:
         return json.loads(text, object_pairs_hook=unique, parse_constant=constant)
     except (ValueError, RecursionError) as error:
@@ -1423,8 +1423,38 @@ def _trial_prefix(source: BinaryIO) -> bool:
     )
 
 
+def _failure_output(source: BinaryIO) -> bool:
+    # A failure has no artifact key. Accept only a complete failure report,
+    # within the same small read used for other output signatures.
+    raw = source.read(65537)
+    if len(raw) > 65536:
+        return False
+
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("duplicate failure field")
+        return fields
+
+    report = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+    if not isinstance(report, dict) or set(report) != {"schema_version", "ok", "failure"}:
+        return False
+    detail = report["failure"]
+    if not isinstance(detail, dict) or set(detail) != {"origin", "code", "args", "exit_code"}:
+        return False
+    code = detail["code"]
+    return (
+        report["ok"] is False
+        and detail["origin"] in ("hpo", "engine")
+        and (code is None or (isinstance(code, str) and bool(code)))
+        and (detail["args"] is None or isinstance(detail["args"], dict))
+        and type(detail["exit_code"]) is int and detail["exit_code"] > 0
+    )
+
+
 def _result_prefix(source: BinaryIO) -> bool:
     """Recognize the native header or the Python writer's sorted artifact fields."""
+    beginning = source.tell()
     reader = _ResultJson(source, chunk_bytes=65536, diagnostic_bytes=65536)
 
     def key() -> str:
@@ -1452,6 +1482,9 @@ def _result_prefix(source: BinaryIO) -> bool:
             reader.take(b",")
             start = reader.tell()
             name = key()
+            if name == "ok":
+                source.seek(beginning)
+                return _failure_output(source)
         for field, kind in (("read_first", b"["), ("applied_runtime", b"{")):
             if name == field and not (native and field == "applied_runtime"):
                 if reader.peek() != kind:
@@ -1488,16 +1521,27 @@ def _check_output(
     path: Path, matches: Callable[[BinaryIO], bool], overwrite: bool
 ) -> None:
     try:
-        resolved = path.resolve()
         try:
-            status = resolved.stat()
+            status = path.stat()
         except FileNotFoundError:
             return
         if stat.S_ISDIR(status.st_mode):
             raise _cli_error("hpo_output_io_failed", {}, f"{path} is a directory")
         if _is_stream(status) or not status.st_size or overwrite:
             return
-        with resolved.open("rb") as source:
+        with path.open("rb") as source:
+            # Editors can leave a signature or several lines of whitespace.
+            # Check through EOF before treating the file as empty.
+            text = matches in (_result_prefix, _trial_prefix)
+            while chunk := source.read(65536):
+                if text and source.tell() == len(chunk):
+                    chunk = chunk.removeprefix(codecs.BOM_UTF8)
+                body = chunk.lstrip(b" \t\r\n")
+                if body:
+                    source.seek(source.tell() - len(body) if text else 0)
+                    break
+            else:
+                return
             if matches(source):
                 return
     except OSError as error:
@@ -2543,13 +2587,20 @@ def _copy_run_stdout(
 
 def _write_run_output(path: Path, source: BinaryIO, *, chunk_bytes: int) -> None:
     try:
-        path = path.expanduser().resolve()
-        # A rename would replace the pipe or device instead of writing to it.
+        path = path.expanduser()
+        # A process substitution names an open descriptor. Resolving that
+        # link returns a description of the pipe, not a path we can open.
         if path.exists() and _is_stream(path.stat()):
+            # The caller publishes the report to stdout next. If both names
+            # refer to that stream, a second copy would make invalid JSON.
+            with contextlib.suppress(AttributeError, OSError, ValueError):
+                if os.path.samestat(path.stat(), os.fstat(sys.stdout.fileno())):
+                    return
             with path.open("wb") as output:
                 source.seek(0)
                 shutil.copyfileobj(source, output, chunk_bytes)
             return
+        path = path.resolve()
         path.parent.mkdir(parents=True, exist_ok=True)
         descriptor, temporary = tempfile.mkstemp(
             prefix=f".{path.name}.", dir=path.parent

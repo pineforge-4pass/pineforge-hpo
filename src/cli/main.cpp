@@ -16,6 +16,7 @@
 #include "candidate_list.hpp"
 #include "continuation.hpp"
 #include "early_stop.hpp"
+#include "editor_text.hpp"
 #include "failure_json.hpp"
 #include "json.hpp"
 #include "moment.hpp"
@@ -1192,7 +1193,7 @@ std::vector<std::pair<std::int64_t, std::int64_t>> read_session_calendar(
     if (input.bad())
         throw pfh::TypedHpoError<std::invalid_argument>(
             "hpo_input_file_invalid", {}, "cannot read session calendar: " + file.string());
-    const auto document = pfh::detail::parse_json(pfh::detail::json_file_text(content), limit);
+    const auto document = pfh::detail::parse_editor_json(content, limit);
     const auto invalid = [&](const std::string& why) {
         return pfh::TypedHpoError<std::invalid_argument>(
             "hpo_study_spec_invalid", {{"reason", "study"}},
@@ -1244,8 +1245,7 @@ pfh::SymbolInfo read_symbol_info(const std::filesystem::path& file, bool calenda
         throw pfh::TypedHpoError<std::invalid_argument>(
             "hpo_input_file_invalid", {}, "cannot read symbol info: " + file.string());
     pfh::detail::JsonMemberOrder member_order;
-    const auto symbol_json = pfh::detail::json_file_text(content);
-    const auto document = pfh::detail::JsonParser(symbol_json).run(&member_order);
+    const auto document = pfh::detail::parse_editor_json(content, 1024 * 1024, &member_order);
     const auto* wrapped = document.find("syminfo");
     const auto& symbol = wrapped ? *wrapped : document;
     using Kind = pfh::detail::Json::Kind;

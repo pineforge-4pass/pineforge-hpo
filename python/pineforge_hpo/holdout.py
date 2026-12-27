@@ -102,6 +102,7 @@ from ._rows import (
     _content_lines,
     _is_one_value,
     _source_from_text,
+    _source_text,
     RowsError,
     check_context,
     common_space,
@@ -351,9 +352,7 @@ def _ancestor_ids(value: Any, source: Any) -> list:
         names=(),
     )
     try:
-        with open(value, "rb") as stream:
-            content = stream.read()
-        text = content.decode("utf-8-sig")
+        text = _source_text(value)
         reread = _source_from_text(text, source.index)
         document = _document_of_text(text)
     except (OSError, UnicodeDecodeError, RowsError):
