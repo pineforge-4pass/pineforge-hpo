@@ -86,6 +86,7 @@ struct Options {
     std::filesystem::path trials_file;
     std::filesystem::path warm_start;
     std::shared_ptr<const detail::WarmHistory> warm_history;
+    bool warm_feeds_differ = false;
     std::filesystem::path candidates;
     std::shared_ptr<const detail::CandidateList> candidate_list;
     std::shared_ptr<const std::string> space_json;
@@ -126,6 +127,8 @@ struct Options {
     std::string artifact_key;
     // Which builds of the strategy have made the trials, for the result (strategy_builds.hpp).
     detail::Json strategies;
+    detail::Json script_identity;
+    detail::Json scoring_identity;
     std::string input_timeframe;
     std::string script_timeframe;
     std::string chart_timezone;
@@ -188,6 +191,9 @@ struct Options {
     // A study that keeps its own folder (docs/study-folder.md). Without the folder nothing below
     // has a meaning.
     std::filesystem::path study_dir;
+    std::filesystem::path walk_directory;
+    std::filesystem::path walk_planner;
+    std::vector<std::string> walk_modes;
     double study_commit_seconds = 60.0;
     bool keep_replaced = false;
     bool no_join = false;

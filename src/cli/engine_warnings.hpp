@@ -10,6 +10,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -102,6 +103,18 @@ public:
             out.codes_[field(item, "code").text()] = {
                 number(field(item, "trials")), number(field(item, "first_trial_id")),
                 field(item, "best_trial").value == "true", field(item, "args")};
+        return out;
+    }
+
+    static EngineWarnings from_parent(const detail::WarmHistory& parent,
+                                      std::optional<std::uint64_t> winner) {
+        auto out = from_json(parent.engine_warnings, detail::json_id);
+        const bool same = winner && parent.warning_best_id == std::to_string(*winner);
+        for (auto& [code, seen] : out.codes_) {
+            if (!seen.trials || seen.trials > parent.size() || seen.first_trial >= parent.next_id)
+                throw detail::WarmStartError("invalid engine warning counts for " + code);
+            seen.best = winner && (seen.first_trial == *winner || (same && seen.best));
+        }
         return out;
     }
 

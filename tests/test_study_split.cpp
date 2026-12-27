@@ -9,6 +9,7 @@
 #include <sys/resource.h>
 #include <sys/wait.h>
 
+#include <cstring>
 #include <iterator>
 
 namespace {
@@ -222,6 +223,40 @@ std::vector<std::string> ordinary_command(const Path& native, const Path& plugin
         "--fixed-input", "ChartBarsTest", "1"};
 }
 
+std::string fixture_scoring(const std::string& library_sum) {
+    std::string packed = "pineforge:ohlcv:barc-le:v1";
+    packed.push_back('\0');
+    const auto append = [&](std::uint64_t bits) {
+        for (unsigned shift = 0; shift < 64; shift += 8)
+            packed.push_back(static_cast<char>((bits >> shift) & 255));
+    };
+    for (std::uint64_t value = 1; value <= 9; ++value) {
+        for (double price : {value, value + 2, value - 1, value + 1, value + 3}) {
+            std::uint64_t bits;
+            std::memcpy(&bits, &price, sizeof(bits));
+            append(bits);
+        }
+        append(value * 100'000'000'000ULL);
+    }
+    const std::string chart =
+        R"({"bars":"9","first_ms":100000000000,"last_ms":900000000000,"sha256":")" +
+        detail::sha256(packed) + "\"}";
+    const auto digest = [](const std::string& value) { return '"' + detail::sha256(value) + '"'; };
+    const auto empty = digest("null");
+    const auto fixed =
+        R"({"BatchPrefixJitter":"0","BatchPrefixTest":"1","ChartBarsTest":"1"})";
+    const auto magnifier = R"({"distribution":"triangle","on":true,"samples":6})";
+    const auto policy = R"({"division_by_zero":"reject","non_finite":"reject"})";
+    return "{\"bar_magnifier\":" + digest(magnifier) + ",\"chart_bars\":" + digest(chart) +
+        ",\"chart_timezone\":" + digest("\"\"") + ",\"evaluation_policy\":" + digest(policy) +
+        ",\"finer_bars\":" + empty + ",\"fixed_inputs\":" + digest(fixed) +
+        ",\"input_timeframe\":" + digest("\"1\"") +
+        ",\"script\":{\"library_sha256\":\"" + library_sum + "\"},\"script_timeframe\":" +
+        digest("\"5\"") + ",\"session_calendar\":" + digest("[]") +
+        ",\"strategy_overrides\":" + digest("{}") + ",\"symbol_facts\":" + digest("{}") +
+        ",\"symbol_feeds\":" + empty + ",\"trade_start\":" + empty + ",\"window\":" + empty + "}";
+}
+
 // Independent wire pin, not rendered by production code and never recorded from a runner.
 // For v=1..9 the fixture contributes 16*v+20 per bar: sum=900. With capital=100000,
 // candidate Length=L scores 1000+L; IDs are L-1. Every number below is integer-exact.
@@ -250,6 +285,7 @@ std::string ordinary_expected(const Path& plugin) {
         << "  \"strategies\": [{\"artifact_key\":null,\"codegen\":\"unknown\","
            "\"engine\":\"unknown\",\"from_id\":\"0\",\"library_sha256\":\""
         << library_sum << "\",\"pineforge_hpo_version\":\"" << PINEFORGE_HPO_VERSION << "\"}],\n"
+        << "  \"scoring_identity\": " << fixture_scoring(library_sum) << ",\n"
         << "  \"sampler\": \"grid\",\n"
         << "  \"candidate_policy\": \"sampler_default\",\n"
         << "  \"candidate_policy_implementation\": \"sampler_default\",\n"

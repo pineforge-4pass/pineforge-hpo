@@ -16,6 +16,7 @@ import re
 import selectors
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1398,6 +1399,189 @@ def _validate_trial_limit(study: StudySpec) -> None:
         )
 
 
+_STUDY_FILE = re.compile(
+    r"(study\.json|rows-\d+-\d+\.pfr|tried-\d+-\d+\.(bits|points)"
+    r"|state-\d+(-\d+)?\.json)(\.tmp)?"
+)
+
+
+def _is_stream(status: os.stat_result) -> bool:
+    return not (stat.S_ISREG(status.st_mode) or stat.S_ISDIR(status.st_mode))
+
+
+class _OutputPaths:
+    """Check destinations before creating them, including files with several names."""
+
+    def __init__(self) -> None:
+        self.names: dict[Path | tuple[int, int], str] = {}
+
+    @staticmethod
+    def _keys(path: Path) -> Iterator[Path | tuple[int, int]]:
+        try:
+            resolved = path.resolve()
+            try:
+                status = resolved.stat()
+            except (FileNotFoundError, NotADirectoryError):
+                yield resolved
+                return
+        except (FileNotFoundError, NotADirectoryError):
+            return
+        except (OSError, RuntimeError) as error:
+            raise _cli_error(
+                "hpo_output_io_failed", {}, f"cannot check {path}: {error}"
+            ) from error
+        if not _is_stream(status):
+            yield resolved
+            yield status.st_dev, status.st_ino
+
+    def add(self, option: str, path: Path) -> None:
+        name = f"{option} {path}"
+        for key in self._keys(path):
+            if key in self.names:
+                raise CliError(
+                    f"{name} and {self.names[key]} name the same file; "
+                    "give another name"
+                )
+            self.names[key] = name
+
+    def protect(self, path: Path | None, role: str) -> None:
+        if path is None or not self.names:
+            return
+        for key in self._keys(path):
+            if key in self.names:
+                raise CliError(
+                    f"{self.names[key]} is {role} ({path}); give another name"
+                )
+
+    def study_files(self, folder: Path, *, export: bool = False) -> None:
+        directory = folder.resolve()
+        for path, output in self.names.items():
+            if (
+                isinstance(path, Path)
+                and path.parent == directory
+                and _STUDY_FILE.fullmatch(path.name)
+            ):
+                option = output.split(" ", 1)[0]
+                raise CliError(
+                    f"{option} must not name a file of the study itself: {path}"
+                )
+        if not export:
+            self.add("--study-dir", folder / "study.json")
+            self.add("--study-dir", folder / "study.json.tmp")
+        for path in _folder_entries(folder):
+            if not _STUDY_FILE.fullmatch(path.name):
+                continue
+            if export:
+                self.protect(path, "a file of the study itself")
+            elif path.name not in ("study.json", "study.json.tmp"):
+                self.add("--study-dir", path)
+
+    def walk_files(self, folder: Path, walk: WalkForwardSpec) -> None:
+        for name in ("walk-forward.json", ".walk-forward.json.new"):
+            self.add("--output-dir", folder / name)
+        for mode in ("rolling", "anchored"):
+            if walk.mode not in (mode, "both"):
+                continue
+            directory = folder / mode
+            for name in ("curve.jsonl", "trades.jsonl"):
+                self.add("--output-dir", directory / name)
+            for window in _folder_entries(directory):
+                if re.fullmatch(r"window-\d{4,}", window.name):
+                    for name in (
+                        "study.json",
+                        "trials.jsonl",
+                        "test.json",
+                        ".test.json.new",
+                    ):
+                        self.add("--output-dir", window / name)
+
+
+def _folder_entries(folder: Path) -> Iterator[Path]:
+    try:
+        yield from folder.iterdir()
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        raise _cli_error(
+            "hpo_output_io_failed", {}, f"cannot check {folder}: {error}"
+        ) from error
+
+
+def _protect_feeds(
+    outputs: _OutputPaths, index: Path | Mapping[str, Any] | None, directory: Path
+) -> None:
+    if isinstance(index, Path):
+        outputs.protect(index, "the symbol feed index")
+        directory = index.parent
+        index = _read_json_input(index, "symbol feed index")
+    if not isinstance(index, Mapping):
+        return
+
+    def protect_bars(feeds: Any) -> None:
+        if isinstance(feeds, dict):
+            for value in feeds.values():
+                if isinstance(value, str) and value:
+                    outputs.protect(directory / value, "a price file in the feed index")
+
+    protect_bars(index.get("own_feeds"))
+    symbols = index.get("symbols")
+    if isinstance(symbols, dict):
+        for symbol in symbols.values():
+            if isinstance(symbol, dict):
+                protect_bars(symbol.get("feeds"))
+
+
+def _protect_strategy(outputs: _OutputPaths, plugin: Path) -> None:
+    outputs.protect(plugin, "the compiled strategy")
+    outputs.protect(plugin.parent / "manifest.json", "the strategy manifest")
+    for name in ("provenance.json", "generated.cpp"):
+        path = plugin.parent / name
+        if path.is_file():
+            outputs.protect(path, f"the strategy's {name}")
+
+
+def _protect_prices(
+    outputs: _OutputPaths, csv: Path | None, binary: Path | None, finer: Path | None
+) -> None:
+    outputs.protect(csv, "this study's price file")
+    if binary is not None:
+        outputs.protect(binary, "this study's binary price file")
+        outputs.protect(Path(f"{binary}.json"), "the price file sidecar")
+    outputs.protect(finer, "the finer bars file")
+
+
+def _protect_study(
+    outputs: _OutputPaths,
+    study: StudySpec,
+    symbol_feeds: str | Path | None,
+    syminfo: str | Path | None,
+    session_calendar: str | Path | None,
+    window_plan: str | Path | None,
+) -> None:
+    if not outputs.names:
+        return
+    outputs.protect(study.spec_path, "the study file")
+    outputs.protect(study.strategy.source, "the Pine script")
+    if study.strategy.artifact is not None:
+        _protect_strategy(outputs, study.strategy.artifact)
+    for dataset in study.datasets:
+        _protect_prices(
+            outputs, dataset.ohlcv, dataset.ohlcv_bin, dataset.aux_security_feed
+        )
+    outputs.protect(study.sampler.candidates_file, "the candidate list")
+    for path, role in (
+        (syminfo, "the market file"),
+        (session_calendar, "the session calendar"),
+        (window_plan, "the window planner"),
+    ):
+        if path is not None:
+            outputs.protect(Path(path).expanduser(), role)
+    index = study.symbol_feeds
+    if symbol_feeds is not None:
+        index = Path(symbol_feeds).expanduser().resolve()
+    _protect_feeds(outputs, index, study.spec_path.parent)
+
+
 def prepare_run(
     study_path: str | Path,
     engine_root: str | Path | None = None,
@@ -1416,6 +1600,7 @@ def prepare_run(
     wrapper_launched: bool = False,
     producer_values_sink: Callable[[ProducerValues], None] | None = None,
     producer_identity_sink: Callable[[bytes], None] | None = None,
+    _outputs: _OutputPaths | None = None,
 ) -> tuple[list[str], dict[str, Any]]:
     """Validate/build once and return native argv and artifact JSON without launching.
 
@@ -1441,10 +1626,16 @@ def prepare_run(
     # As a path an empty name is the current folder, and nobody meant that one.
     if study_dir is not None and not str(study_dir):
         raise CliError("--study-dir takes a folder")
+    outputs = _outputs if _outputs is not None else _OutputPaths()
+    if study_dir is not None:
+        outputs.study_files(Path(study_dir).expanduser())
     if wrapper_launched:
         _require_wrapper_codegen_identity()
     if warm_start is not None and study_dir is None:
         preflight = load_study_spec(study_path, continuation=True)
+        _protect_study(
+            outputs, preflight, symbol_feeds, syminfo, session_calendar, window_plan
+        )
         _validate_trial_limit(preflight)
         if preflight.sampler.kind == "dlib_global":
             raise WarmStartError(
@@ -1495,6 +1686,15 @@ def prepare_run(
     )
     _validate_trial_limit(study)
     _require_matching_command(study, output_dir)
+    if output_dir is not None:
+        assert study.walk_forward is not None
+        outputs.walk_files(Path(output_dir).expanduser(), study.walk_forward)
+    if warm_start is None or study_dir is not None or output_dir is not None:
+        _protect_study(
+            outputs, study, symbol_feeds, syminfo, session_calendar, window_plan
+        )
+    if native is not None:
+        outputs.protect(Path(native).expanduser(), "the native runner")
     symbol_options = _symbol_options(syminfo, session_calendar)
     planner = None if window_plan is None else Path(window_plan).expanduser().resolve()
     planner_engine: Path | None = None
@@ -1520,6 +1720,11 @@ def prepare_run(
             wrapper_launched=wrapper_launched,
         )
         built = builder.build(source, filename=str(source_path))
+        if outputs.names:
+            outputs.protect(built.plugin_path, "the compiled strategy")
+            outputs.protect(built.manifest_path, "the strategy manifest")
+            outputs.protect(built.provenance_path, "the strategy provenance")
+            outputs.protect(built.generated_cpp_path, "the generated strategy")
         if output_dir is not None:
             # An artifact from the cache may be older than the planner library.
             builder.enrich_window_plan(built, explicit_path=planner)
@@ -1563,6 +1768,7 @@ def prepare_run(
         )
 
     native_path = _resolve_native(None if native is None else str(native))
+    outputs.protect(native_path, "the native runner")
     command = _native_command(
         study,
         native=native_path,
@@ -2193,6 +2399,12 @@ def _copy_run_stdout(
 def _write_run_output(path: Path, source: BinaryIO, *, chunk_bytes: int) -> None:
     try:
         path = path.expanduser().resolve()
+        # A rename would replace the pipe or device instead of writing to it.
+        if path.exists() and _is_stream(path.stat()):
+            with path.open("wb") as output:
+                source.seek(0)
+                shutil.copyfileobj(source, output, chunk_bytes)
+            return
         path.parent.mkdir(parents=True, exist_ok=True)
         descriptor, temporary = tempfile.mkstemp(
             prefix=f".{path.name}.", dir=path.parent
@@ -2414,25 +2626,6 @@ def _part_options(args: argparse.Namespace) -> list[str]:
     return options
 
 
-# The names that a study gives the files of its folder, also while it writes them.
-_STUDY_FILE = re.compile(
-    r"(study\.json|rows-\d+-\d+\.pfr|tried-\d+-\d+\.(bits|points)"
-    r"|state-\d+(-\d+)?\.json)(\.tmp)?"
-)
-
-
-def _refuse_study_file(study_dir: str, output: str) -> None:
-    """The native runner refuses this for the outputs that it writes, but not all are its own."""
-    path = Path(output).expanduser().resolve()
-    inside = path.parent == Path(study_dir).expanduser().resolve()
-    if inside and _STUDY_FILE.fullmatch(path.name):
-        raise _cli_error(
-            "hpo_cli_usage",
-            {},
-            f"--output must not name a file of the study itself: {output}",
-        )
-
-
 def _run(
     args: argparse.Namespace,
     *,
@@ -2446,8 +2639,11 @@ def _run(
     jailed = _is_jailed()
     inherited_fds = _inherited_fds(args.progress_fd)
     part_options = _part_options(args)
-    if args.study_dir and args.output:
-        _refuse_study_file(args.study_dir, args.output)
+    outputs = _OutputPaths()
+    if args.output:
+        outputs.add("--output", Path(args.output).expanduser())
+    if args.trials_file:
+        outputs.add("--trials-file", Path(args.trials_file).expanduser())
     study = load_study_spec(
         args.study,
         continuation=args.warm_start is not None or args.study_dir is not None,
@@ -2464,6 +2660,7 @@ def _run(
         syminfo=args.syminfo,
         session_calendar=args.session_calendar,
         study_dir=args.study_dir,
+        _outputs=outputs,
     )
     _note_other_engine(artifact, args.engine_root)
     if args.max_trials is not None:
@@ -2663,13 +2860,54 @@ def _space_info(
     return 0
 
 
+def _protect_encoding_inputs(outputs: _OutputPaths, spec: Path) -> None:
+    """The encoder also accepts a recorded space without a full executable study."""
+    outputs.protect(spec, "the study file")
+    document = _read_json_input(spec, "study")
+    if not isinstance(document, dict):
+        return
+
+    def path(value: Any) -> Path | None:
+        return spec.parent / value if isinstance(value, str) and value else None
+
+    index = document.get("symbol_feeds")
+    _protect_feeds(outputs, path(index) or index, spec.parent)
+    datasets = document.get("datasets")
+    for dataset in datasets if isinstance(datasets, list) else ():
+        if isinstance(dataset, dict):
+            _protect_prices(
+                outputs,
+                path(dataset.get("ohlcv")),
+                path(dataset.get("ohlcv_bin")),
+                path(dataset.get("aux_security_feed")),
+            )
+    strategies = document.get("strategies")
+    for strategy in strategies if isinstance(strategies, list) else ():
+        if isinstance(strategy, dict):
+            outputs.protect(path(strategy.get("source")), "the Pine script")
+            plugin = path(strategy.get("artifact"))
+            if plugin is not None:
+                _protect_strategy(outputs, plugin)
+    sampler = document.get("sampler")
+    if isinstance(sampler, dict) and isinstance(sampler.get("config"), dict):
+        outputs.protect(
+            path(sampler["config"].get("candidates_file")), "the candidate list"
+        )
+
+
 def _warm_encode(
     args: argparse.Namespace,
     *,
     publication_state: _PublicationState | None = None,
 ) -> int:
+    outputs = _OutputPaths()
+    outputs.add("--output", Path(args.output))
+    outputs.protect(Path(args.input), "the input history")
+    _protect_encoding_inputs(outputs, Path(args.spec))
+    native = _resolve_native(args.native)
+    outputs.protect(native, "the native runner")
     command = [
-        str(_resolve_native(args.native)),
+        str(native),
         "warm-encode",
         "--spec",
         args.spec,
@@ -2690,7 +2928,16 @@ def _study(
     *,
     publication_state: _PublicationState | None = None,
 ) -> int:
-    command = [str(_resolve_native(args.native)), "study", *args.arguments]
+    arguments = args.arguments
+    outputs = _OutputPaths()
+    if arguments[:1] == ["export"] and len(arguments) >= 4:
+        options = dict(zip(arguments[2::2], arguments[3::2], strict=False))
+        if options.get("--output"):
+            outputs.add("--output", Path(options["--output"]))
+            outputs.study_files(Path(arguments[1]), export=True)
+    native = _resolve_native(args.native)
+    outputs.protect(native, "the native runner")
+    command = [str(native), "study", *arguments]
     return subprocess.run(command, check=False).returncode
 
 

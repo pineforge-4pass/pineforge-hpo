@@ -1499,8 +1499,24 @@ to `run` or `space-info --spec STUDY`. The new study must have the same paramete
 names, kinds, numeric bounds/steps, categorical choice order/types, log flags,
 objective expression, direction and constraints. Changing the trial budget, seed,
 workers, batch size, HPO version or engine/codegen pins does not change its space hash.
-This identity does **not** certify unchanged market data, fixed inputs or strategy
-behavior: the caller is responsible for keeping observations semantically comparable.
+`space-info` checks the space. Before using a complete result, `run` also compares its
+`scoring_identity`, including when a new study folder takes over the older trials.
+It names all scoring changes and exits with code 4 before writing new trials.
+Start a new study if the scores would differ. Grid, random and TPE can also take a
+trials file if you know the scores are comparable. Any feeds recorded in those rows
+must still match. Sobol needs the complete result.
+
+Each entry except `script` is the SHA-256 of one [study folder](study-folder.md)
+setting in compact JSON: `chart_bars`, `input_timeframe`, `script_timeframe`,
+`chart_timezone`, `symbol_facts`, `session_calendar`, `trade_start`, `window`
+(`null` if absent), `finer_bars`, `symbol_feeds`, `fixed_inputs`, `strategy_overrides`,
+`bar_magnifier` and `evaluation_policy`. Moving files leaves these entries unchanged.
+`script` holds `source_sha256` from the matching artifact manifest, or `library_sha256`
+when the source digest is unavailable. In the latter case a rebuild may need a new study.
+The record belongs to the result, not to the space hash, trial rows or binary v2 blocks.
+For a result without it, standalone rows or binary histories the runner warns that it
+cannot check the original prices, timeframe and inputs. Check them before continuing.
+
 Engine 2.0.0 gives some strategies other trades than 1.16.0, so start a new study after
 that upgrade instead of continuing an old one.
 
