@@ -510,7 +510,23 @@ void child_output_scope(const Path& plugin, const Path& csv) {
     files("explicit study inputs and inherited outputs",
           {plugin, manifest, plugin.parent_path() / "provenance.json", csv,
            inherited_trials, inherited_proof, descriptors, spool_directory()});
-    write_file(inherited_trials, "reserved ordinary trial destination\n");
+    const auto reserved = root / "reserved.txt";
+    write_file(reserved, "reserved ordinary trial destination\n");
+    auto blocked = study_options(plugin, csv);
+    blocked.trials_file = reserved;
+    blocked.proof_curves = inherited_proof;
+    bool refused = false;
+    try {
+        (void)cli::prepare(std::move(blocked));
+    } catch (const pfh::HpoError& error) {
+        refused = error.code() == "hpo_cli_usage" &&
+                  std::string(error.what()).find(reserved.string()) != std::string::npos;
+    }
+    require(refused && read_file(reserved) == "reserved ordinary trial destination\n" &&
+                !std::filesystem::exists(inherited_proof),
+            "an unrelated destination must stop preparation before any output");
+    check_output_trials(inherited_trials, 1, 9);
+    const auto original_trials = read_file(inherited_trials);
     auto options = study_options(plugin, csv);
     options.trials_file = inherited_trials;
     options.proof_curves = inherited_proof;
@@ -530,7 +546,8 @@ void child_output_scope(const Path& plugin, const Path& csv) {
                     prepared.options.proof_curves == inherited_proof &&
                     prepared.options.proof_curve_writer.get() == inherited_writer &&
                     prepared.configuration.capture_equity_curve &&
-                    read_file(inherited_trials) == "reserved ordinary trial destination\n" &&
+                    read_file(reserved) == "reserved ordinary trial destination\n" &&
+                    read_file(inherited_trials) == original_trials &&
                     read_file(inherited_proof).empty(),
                 "explicit study changed admitted defaults or used the inherited writer");
         require(read_file(csv) == csv_bytes && read_file(plugin) == plugin_bytes &&
@@ -863,8 +880,10 @@ void suite(const Path& self, const Path& native, const Path& plugin, const Path&
     // (a) Proves all stdout/result bytes, empty stderr and exit 0. False pass: comparing parent
     // and head only, using production renderers for expected bytes, or checking best_value only.
     const auto output = root / "ordinary.json";
-    const auto pin = run_child(root, "ordinary", ordinary_command(native, plugin, csv, output),
-                               {plugin, manifest, csv, output});
+    auto ordinary = ordinary_command(native, plugin, csv, output);
+    const auto inherited = root / "inherited.trials.jsonl";
+    ordinary.insert(ordinary.end(), {"--trials-file", inherited.string()});
+    const auto pin = run_child(root, "ordinary", ordinary, {plugin, manifest, csv, output, inherited});
     const auto expected = ordinary_expected(plugin);
     write_file(root / "ordinary.expected.json", expected);
     require(pin.code == 0 && read_file(pin.errors).empty(), "ordinary study changed exit/stderr");

@@ -190,8 +190,10 @@ class StrategyBuildsTests(unittest.TestCase):
         together = ("chart_bars", "script", "symbol_facts", "fixed_inputs", "strategy_overrides",
                     "script_timeframe", "finer_bars", "symbol_feeds")
         outputs = [self.root / name for name in ("result.json", "rows.jsonl", "stats.json")]
-        for path in outputs:
-            path.write_bytes(b"keep this file")
+        self.run_study(library, *RANDOM, "--output", outputs[0], "--trials-file", outputs[1],
+                       "--scheduler-stats", outputs[2], key=OLD, engine="2.0.2")
+        previous = {path: path.read_bytes() for path in outputs}
+        self.assertTrue(all(previous.values()))
         for names in [*((name,) for name in changes), together]:
             with self.subTest(names=names), (self.root / "progress").open("wb") as progress:
                 options = [item for name in names for item in changes[name]]
@@ -203,12 +205,16 @@ class StrategyBuildsTests(unittest.TestCase):
                 self.assertEqual(result["failure"]["code"], "hpo_warm_start_rejected")
                 message = " ".join(said)
                 for name in names:
-                    self.assertRegex(message, rf"\b{name}\b")
+                    if name == "chart_bars":
+                        self.assertIn("differ in the price file", message)
+                        self.assertNotIn("chart_bars", message)
+                    else:
+                        self.assertRegex(message, rf"\b{name}\b")
                 self.assertIn("new study", message)
                 self.assertIn("trials file", message)
                 self.assertEqual(progress.tell(), 0)
                 for path in outputs:
-                    self.assertEqual(path.read_bytes(), b"keep this file")
+                    self.assertEqual(path.read_bytes(), previous[path])
 
     def test_result_uses_the_folder_values_without_copying_inputs(self) -> None:
         folder = self.root / "study"

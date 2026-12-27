@@ -71,6 +71,169 @@ def invoke(
     return subprocess.run(command, text=True, capture_output=True, check=False, env=env)
 
 
+OutputSnapshot = dict[Path, tuple[int, int, bytes | None]]
+
+
+def output_snapshot(root: Path) -> OutputSnapshot:
+    files = {}
+    for path in root.rglob("*"):
+        info = path.lstat()
+        files[path] = (info.st_ino, info.st_mtime_ns, path.read_bytes() if path.is_file() else None)
+    return files
+
+
+def require_output_failure(
+    done: subprocess.CompletedProcess[str], target: Path, root: Path,
+    before: OutputSnapshot, code: str = "hpo_cli_usage",
+) -> None:
+    after = output_snapshot(root)
+    changed = [str(path) for path in before.keys() | after.keys()
+               if before.get(path) != after.get(path)]
+    require(not changed, f"refusing {target} changed {changed} (exit {done.returncode})")
+    require(done.returncode == 1 and str(target) in done.stderr,
+            f"expected exit 1 naming {target}, got {done.returncode}: {done.stderr}")
+    document = json.loads(done.stdout)
+    require(set(document) == {"schema_version", "ok", "failure"} and document["ok"] is False
+            and document["failure"]["code"] == code and document["failure"]["exit_code"] == 1,
+            f"expected only a {code} failure for {target}: {done.stdout}")
+
+
+def require_overwrite_refusal(
+    done: subprocess.CompletedProcess[str], target: Path, root: Path,
+    before: OutputSnapshot,
+) -> None:
+    require_output_failure(done, target, root, before)
+    message = (f"{target} is there already and isn't a result of pineforge-hpo; "
+               "name another file, or add --overwrite")
+    require(done.stderr.strip().removeprefix("pineforge-hpo-native: ") == message,
+            f"expected {message!r}, got {done.stderr!r}")
+
+
+def test_run_overwrite(native: Path, plugin: Path, prices: Path, script: Path, spec: Path) -> None:
+    root = prices.parent / "outputs"
+    root.mkdir()
+    result, rows, stats = root / "result.json", root / "rows.jsonl", root / "stats.json"
+    destinations = {"--output": result, "--trials-file": rows, "--scheduler-stats": stats}
+
+    def run(paths: dict[str, Path], *extra: str, count: int = 1) -> subprocess.CompletedProcess[str]:
+        options = [word for option, path in paths.items() for word in (option, str(path))]
+        return invoke(native, plugin, prices, "--progress-fd", "2", *options, *extra,
+                      max_trials=count, length_high=15)
+
+    def written(paths: dict[str, Path], *extra: str, count: int = 1) -> None:
+        done = run(paths, *extra, count=count)
+        require(done.returncode == 0, f"writing {paths}: {done.stderr}")
+        report = paths["--output"].read_bytes()
+        records = paths["--trials-file"].read_bytes()
+        lines = records.splitlines()
+        require(report == done.stdout.encode() and records in done.stderr.encode(),
+                f"result or progress differs from the files: {done.stderr}")
+        require(len(lines) == count
+                and json.loads(report)["trials"] == [json.loads(line) for line in lines],
+                f"wrong trials after writing {paths}")
+        require(json.loads(paths["--scheduler-stats"].read_bytes())["final_json_bytes"]
+                == len(report), "stats did not describe the new result")
+
+    written(destinations)
+    parent = root / "parent.json"
+    parent.write_bytes(result.read_bytes())
+    prior = json.loads(parent.read_bytes())["trials"]
+    for flags in ((), ("--overwrite",)):
+        link = root / f"linked-parent-{len(flags)}"
+        link.hardlink_to(parent)
+        before = output_snapshot(root)
+        done = run({"--output": link}, "--warm-start", str(parent), "--trials-out", "none", *flags)
+        require_output_failure(done, link, root, before)
+        require("--warm-start" in done.stderr, done.stderr)
+        for option, retention in (("--output", "none"), ("--output", "best-k"),
+                                  ("--trials-file", "all"), ("--scheduler-stats", "all")):
+            before = output_snapshot(root)
+            done = run({option: parent}, "--warm-start", str(parent),
+                       "--trials-out", retention, *flags)
+            require_output_failure(done, parent, root, before)
+            require(option in done.stderr and "--warm-start" in done.stderr, done.stderr)
+        for source in (parent, rows):
+            continued = root / f"{source.name}-{len(flags)}"
+            continued.write_bytes(source.read_bytes())
+            done = run({"--output": continued}, "--warm-start", str(continued), *flags)
+            require(done.returncode == 0 and continued.read_bytes() == done.stdout.encode(),
+                    done.stderr)
+            latest = json.loads(done.stdout)
+            require(latest["warm_start_trials"] == prior
+                    and [trial["trial_id"] for trial in latest["trials"]] == [1],
+                    "continuing in place lost a trial")
+    written(destinations, count=2)
+    # A wrapper writes applied_runtime before artifact. A large index must
+    # neither hide the real signature nor count as one in its own right.
+    runtime = {"symbols": {f"XNAS:{i}": {"description": 'quoted "}, {' * 32}
+                           for i in range(256)}}
+    prefix = {"read_first": ["Check the market."], "applied_runtime": runtime}
+    wrapped = {**prefix, "artifact": {"artifact_key": "a" * 64, "cache_hit": True},
+               **json.loads(result.read_bytes())}
+    result.write_text(json.dumps(wrapped))
+    require(result.read_bytes().index(b'"artifact"') > 65536, "short runtime fixture")
+    written(destinations)
+    result.write_text(json.dumps({**prefix, "notes": "unrelated"}))
+    before = output_snapshot(root)
+    require_output_failure(run(destinations), result, root, before)
+    written(destinations, "--overwrite", count=2)
+    for option, name, contents in (
+        ("--output", "other.csv", prices.read_bytes()),
+        ("--output", "backtest.json", b'{"engine":"pineforge","input":{"bars":2},"trades":[]}'),
+        ("--output", "different.json", b'{"schema_version":1,"notes":"do not replace"}'),
+        ("--output", "other-space.json",
+         b'{"schema_version":1,"space_hash_version":1,"space_hash":"handwritten"}'),
+        ("--output", "other-artifact.json",
+         b'{"artifact":{"artifact_key":"a movie","cache_hit":false,"notes":"keep"}}'),
+        ("--output", "strategy.pine", script.read_bytes()),
+        ("--output", "study.json", spec.read_bytes()),
+        ("--output", "old-rows.jsonl", rows.read_bytes()),
+        ("--output", "old-stats.json", stats.read_bytes()),
+        ("--trials-file", "old-result.json", result.read_bytes()),
+        ("--scheduler-stats", "notes.txt", b"Keep the second chart.\n"),
+    ):
+        target = root / name
+        target.write_bytes(contents)
+        paths = {**destinations, option: target}
+        if option == "--scheduler-stats":
+            paths["--trials-file"] = root / "new.jsonl"
+            paths["--study-dir"] = root / "parts"
+        before = output_snapshot(root)
+        require_overwrite_refusal(run(paths), target, root, before)
+        written(paths, "--overwrite")
+
+    child = root / "continued.json"
+    continued = run({"--output": child}, "--warm-start", str(parent), "--overwrite")
+    require(continued.returncode == 0 and child.read_bytes() == continued.stdout.encode()
+            and json.loads(continued.stdout)["trials"][0]["trial_id"] == 1,
+            continued.stderr)
+
+    for name in ("symlink", "hardlink"):
+        chart = root / f"{name}.csv"
+        chart.write_bytes(prices.read_bytes())
+        target = root / name
+        if name == "symlink":
+            target.symlink_to(chart.name)
+        else:
+            target.hardlink_to(chart)
+        paths = {**destinations, "--output": target}
+        before = output_snapshot(root)
+        require_overwrite_refusal(run(paths), target, root, before)
+        require(target.samefile(chart), f"detached {target} from {chart}")
+        written(paths, "--overwrite")
+
+    folder = root / "folder"
+    folder.mkdir()
+    (folder / "notes").write_bytes(b"keep")
+    for flags in ((), ("--overwrite",)):
+        for path in destinations.values():
+            path.write_bytes(b"")
+        written(destinations, *flags)
+        before = output_snapshot(root)
+        done = run({"--output": folder}, *flags)
+        require_output_failure(done, folder, root, before, "hpo_output_io_failed")
+
+
 def test_output_inputs(native: Path, plugin: Path, csv: Path) -> None:
     root = csv.parent / "output-inputs"
     root.mkdir()
@@ -91,7 +254,7 @@ def test_output_inputs(native: Path, plugin: Path, csv: Path) -> None:
     require(distinct.returncode == 0, distinct.stderr)
     require(json.loads(result.read_bytes())["trials"] == [json.loads(rows.read_bytes())],
             "separate destinations did not receive the trial")
-    for target, option, extra in (
+    collisions = (
         (prices, "--output", []), (link, "--trials-file", []), (hard, "--scheduler-stats", []),
         (foreign, "--output", ["--symbol-feeds", str(index)]),
         (foreign, "--output", ["--symbol-feeds", str(index), "--study-dir", str(root / "parts"),
@@ -99,18 +262,10 @@ def test_output_inputs(native: Path, plugin: Path, csv: Path) -> None:
         (index, "--trials-file", ["--symbol-feeds", str(index)]),
         (foreign, "--output", ["--aux-security-feed", str(foreign), "--aux-security-input-tf", "15S"]),
         (result, "--output", ["--trials-file", str(result)]),
-    ):
-        before = {p.name: p.read_bytes() for p in root.iterdir()}
-        done = invoke(native, plugin, prices, *extra, option, str(target))
-        require(set(root.iterdir()) == {root / name for name in before},
-                f"{option} created files before refusing {target}")
-        require(all((root / name).read_bytes() == data for name, data in before.items()),
-                f"{option} overwrote an input or output: {target}")
-        require(done.returncode == 1 and json.loads(done.stdout)["failure"]["code"] == "hpo_cli_usage"
-                and option in done.stderr and str(target) in done.stderr, done.stderr)
+    )
     spec = root / "study.json"
     script = root / "strategy.pine"
-    script.write_text("// source retained for later studies\n")
+    script.write_text('//@version=6\nstrategy("Sample")\nplot(input.int(14, "Length"))\n')
     spec.write_text(json.dumps({
         "strategies": [{"source": script.name, "search_space": {
             "Length": {"kind": "integer", "low": 14, "high": 14}}}],
@@ -122,14 +277,53 @@ def test_output_inputs(native: Path, plugin: Path, csv: Path) -> None:
     encode = [native, "warm-encode", "--input", result, "--spec", spec, "--output"]
     done = subprocess.run([*encode, encoded], capture_output=True, text=True, check=False)
     require(done.returncode == 0 and encoded.stat().st_size > 0, done.stderr)
-    for target in (spec, result, hard, script):
-        before = {p.name: p.read_bytes() for p in root.iterdir()}
-        done = subprocess.run([*encode, target], capture_output=True, text=True, check=False)
-        require({p.name: p.read_bytes() for p in root.iterdir()} == before,
-                f"warm-encode changed the study's files for {target}")
-        require(done.returncode == 1 and
-                json.loads(done.stdout)["failure"]["code"] == "hpo_cli_usage" and
-                str(target) in done.stderr, done.stderr)
+    test_run_overwrite(native, plugin, prices, script, spec)
+    before = output_snapshot(root)
+    for flags in ((), ("--overwrite",)):
+        done = invoke(native, plugin, prices, "--warm-start", str(encoded),
+                      "--output", str(encoded), *flags)
+        require_output_failure(done, encoded, root, before)
+        require("--warm-start" in done.stderr, done.stderr)
+        for target, option, extra in collisions:
+            done = invoke(native, plugin, prices, *extra, option, str(target), *flags)
+            require_output_failure(done, target, root, before)
+            require(option in done.stderr, done.stderr)
+        for target in (spec, result, hard, script):
+            done = subprocess.run([*encode, target, *flags], capture_output=True, text=True)
+            require_output_failure(done, target, root, before)
+
+    study = root / "parts"
+    done = invoke(native, plugin, prices, "--study-dir", str(study), "--trials-file", str(rows))
+    require(done.returncode == 0 and json.loads(rows.read_bytes())["trial_id"] == 0, done.stderr)
+    export = [native, "study", "export", study, "--output"]
+    for command, expected, foreign_bytes in (
+        (encode, encoded.read_bytes(), rows.read_bytes()),
+        (export, rows.read_bytes(), encoded.read_bytes()),
+    ):
+        target = root / f"{command[1]}.out"
+        for contents in (original, foreign_bytes):
+            target.write_bytes(contents)
+            before = output_snapshot(root)
+            done = subprocess.run([*command, target], capture_output=True, text=True)
+            require_overwrite_refusal(done, target, root, before)
+            subprocess.run([*command, target, "--overwrite"], check=True)
+            require(target.read_bytes() == expected, f"wrong replacement at {target}")
+        with target.open("rb") as previous:
+            subprocess.run([*command, target], check=True)
+            require(not os.path.samestat(os.fstat(previous.fileno()), target.stat())
+                    and target.read_bytes() == expected, f"did not publish a fresh {target}")
+        for flags in ((), ("--overwrite",)):
+            fresh = root / f"{command[1]}-new{len(flags)}.out"
+            subprocess.run([*command, fresh, *flags], check=True)
+            require(fresh.read_bytes() == expected, f"did not create {fresh}")
+            fresh.write_bytes(b"")
+            subprocess.run([*command, fresh, *flags], check=True)
+            require(fresh.read_bytes() == expected, f"did not fill empty {fresh}")
+    protected = study / "study.json"
+    before = output_snapshot(root)
+    done = subprocess.run([*export, protected, "--overwrite"], capture_output=True, text=True)
+    require_output_failure(done, protected, root, before)
+    require("must not name a file of the study itself" in done.stderr, done.stderr)
 
 
 def test_binary_chart(native: Path, plugin: Path, csv: Path) -> None:
@@ -314,16 +508,20 @@ def test_recorded_space_bound(native: Path, plugin: Path, csv: Path) -> None:
     )
     require(exact.returncode == 0, "recorded-space bound rejected an exact fit")
     require(exact.stdout == measured.stdout, "recorded-space bound changed result bytes")
+    output = csv.parent / "refusal-output.json"
+    rows = csv.parent / "bound-trials.jsonl"
     metadata = invoke(
         native, plugin, csv, *dimensions(64),
         "--max-recorded-space-bytes", str(space_bytes),
         "--artifact-key", "unrecorded metadata" * 1000,
+        "--output", str(output), "--trials-file", str(rows),
         max_trials=1, sampler="random",
     )
     require(metadata.returncode == 0, "recorded-space bound counted unrelated input bytes")
-
-    output = csv.parent / "refusal-output.json"
-    output.write_bytes(b"keep this result")
+    prior_result, prior_rows = output.read_bytes(), rows.read_bytes()
+    require(prior_result == metadata.stdout.encode()
+            and json.loads(prior_result)["trials"] == [json.loads(prior_rows)],
+            "missing prior result or trial")
     refused = invoke(
         native,
         plugin,
@@ -348,7 +546,7 @@ def test_recorded_space_bound(native: Path, plugin: Path, csv: Path) -> None:
         },
         "recorded-space overflow was not typed from the emitted space",
     )
-    require(output.read_bytes() == b"keep this result", "refusal touched --output")
+    require(output.read_bytes() == prior_result, "refusal touched --output")
     require("trials" not in refusal, "recorded-space refusal published a result")
 
     unlimited = invoke(
@@ -404,8 +602,6 @@ def test_recorded_space_bound(native: Path, plugin: Path, csv: Path) -> None:
         "symbol_feeds" in json.loads(feed_control.stdout)["space"],
         "feed control did not record feed metadata",
     )
-    rows = csv.parent / "bound-trials.jsonl"
-    rows.write_bytes(b"keep these rows")
     for mode, retention in (("full", "all"), ("hash", "best-k"), ("none", "none")):
         missing_output = csv.parent / f"refused-{mode}.json"
         refused = invoke(
@@ -421,7 +617,7 @@ def test_recorded_space_bound(native: Path, plugin: Path, csv: Path) -> None:
             "recorded-space count omitted emitted feed metadata",
         )
         require(
-            not missing_output.exists() and rows.read_bytes() == b"keep these rows",
+            not missing_output.exists() and rows.read_bytes() == prior_rows,
             "bound refusal opened an output or trial destination",
         )
 
@@ -533,7 +729,7 @@ def test_recorded_space_bound(native: Path, plugin: Path, csv: Path) -> None:
             "explicit feed bound lost the typed refusal or actual emitted byte count",
         )
         require(
-            output.read_bytes() == b"keep this result" and rows.read_bytes() == b"keep these rows",
+            output.read_bytes() == prior_result and rows.read_bytes() == prior_rows,
             "explicit feed bound touched an output or trial file",
         )
 
@@ -598,9 +794,9 @@ def test_recorded_space_bound(native: Path, plugin: Path, csv: Path) -> None:
         "text-heavy bound lost the typed refusal or raw emitted byte count",
     )
     require(
-        output.read_bytes() == b"keep this result"
+        output.read_bytes() == prior_result
         and output.stat().st_mtime_ns == text_output_mtime
-        and rows.read_bytes() == b"keep these rows",
+        and rows.read_bytes() == prior_rows,
         "explicit text-heavy bound touched an output or trial file",
     )
 
@@ -817,7 +1013,7 @@ def test_recorded_space_bound_wrapper(native: Path, plugin: Path, csv: Path) -> 
         "--native", str(runner), "--result-chunk-bytes", "7", "--diagnostic-bytes", "256",
     ]
     output = fixture / "result.json"
-    output.write_bytes(b"keep this result")
+    output.write_bytes(control.stdout.encode())
     before = output.stat()
     refused = subprocess.run(
         [*command, "--max-recorded-space-bytes", str(space_bytes - 1), "--output", str(output)],
@@ -840,7 +1036,7 @@ def test_recorded_space_bound_wrapper(native: Path, plugin: Path, csv: Path) -> 
         f"{refused.stdout} {refused.stderr}",
     )
     require(
-        output.read_bytes() == b"keep this result"
+        output.read_bytes() == control.stdout.encode()
         and output.stat().st_mtime_ns == before.st_mtime_ns,
         "wrapper refusal touched --output",
     )
@@ -1368,8 +1564,10 @@ def main() -> int:
     if sys.argv[1:2] == ["--session-calendar"]:
         session_calendar_case(*sys.argv[2:])
         return 0
-    native = Path(sys.argv[1]).resolve()
-    plugin = Path(sys.argv[2]).resolve()
+    outputs_only = sys.argv[1:2] == ["--output-files"]
+    arguments = sys.argv[2:] if outputs_only else sys.argv[1:]
+    native = Path(arguments[0]).resolve()
+    plugin = Path(arguments[1]).resolve()
     with tempfile.TemporaryDirectory() as directory:
         csv = Path(directory) / "bars.csv"
         csv.write_text(
@@ -1380,6 +1578,8 @@ def main() -> int:
         )
 
         test_output_inputs(native, plugin, csv)
+        if outputs_only:
+            return 0
         test_binary_chart(native, plugin, csv)
         test_recorded_space_bound(native, plugin, csv)
         test_recorded_space_bound_wrapper(native, plugin, csv)

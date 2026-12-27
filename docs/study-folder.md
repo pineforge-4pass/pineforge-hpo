@@ -355,7 +355,7 @@ unchanged as `pineforge-hpo study ...`.
 | `study plan DIR --trials N` | Says what a part of N trials needs and takes, from `study.json` alone. |
 | `study check DIR` | Reads every file that is there from end to end. A damaged one is refused by its name; `right` lists the others, and `missing` those that aren't there. With `--needed` it reads what the next part needs, and there a missing file is refused too. A file that a running part replaced before it was read is in neither list. |
 | `study join DIR` | Makes the joins that are due. Takes `--keep-replaced`. |
-| `study export DIR` | Prints the rows as JSON lines, as `--trials-file` has them. `--from ID` and `--to ID` choose some, `--output FILE` writes them into a file. |
+| `study export DIR` | Prints the rows as JSON lines, as `--trials-file` has them. `--from ID` and `--to ID` choose some, `--output FILE` writes them into a file. If another kind of file has that name, it is refused; `--overwrite` replaces it. |
 
 `info`, `plan`, `check` and `export` work while a part runs, and don't change anything.
 
