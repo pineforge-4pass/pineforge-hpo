@@ -589,6 +589,7 @@ class WalkForwardTests(unittest.TestCase):
         usage = "hpo_cli_usage"
         chart = ("--input-tf", "240", "--script-tf", "60")
         no_trade_start = "every window has its own start of trading"
+        no_window = "it cuts windows of its own"
         no_parent = "every window searches from the beginning"
         no_output = "its results go into --output-dir"
         no_trials_file = "the trials of every window go into --output-dir"
@@ -596,6 +597,7 @@ class WalkForwardTests(unittest.TestCase):
         no_such_chart = "no `60` chart can be built from a price file of `240` bars"
         for options, code, sentence in (
             (("--trade-start-ms", "0"), usage, no_trade_start),
+            (("--window-start-ms", "0", "--window-end-ms", "1"), usage, no_window),
             (("--warm-start", "parent.json"), usage, no_parent),
             (("--output", "study.json"), usage, no_output),
             (("--trials-file", "trials.jsonl"), usage, no_trials_file),

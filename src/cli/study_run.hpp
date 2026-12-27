@@ -281,6 +281,12 @@ inline detail::Json study_identity(const cli::PreparedStudy& prepared) {
     add("session_calendar", std::move(days));
     add("trade_start",
         configuration.trade_start_ms ? integer_json(*configuration.trade_start_ms) : Json{});
+    if (configuration.window) {
+        auto window = detail::object_json();
+        window.members["start_ms"] = integer_json(configuration.window->start_ms);
+        window.members["end_ms"] = integer_json(configuration.window->end_ms);
+        add("window", std::move(window));
+    }
     Json finer;
     Json others;
     if (options.symbol_feeds_record) {

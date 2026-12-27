@@ -151,7 +151,7 @@ differs, with both values.
 - The sampler with its settings and seed, the candidate policy, the candidate list.
 - The schedule, batch size and batch lag, the pruner, the number of return blocks.
 - The chart bars, both timeframes, the chart's time zone, the facts of the symbol, the session
-  calendar, the trade start, the finer bars, the feeds of other symbols.
+  calendar, the trade start, the window, the finer bars, the feeds of other symbols.
 - Fixed inputs, strategy overrides, the bar magnifier.
 - The strategy: the key of its artifact, or the SHA-256 of the library if there is no key.
 

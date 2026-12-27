@@ -4,6 +4,8 @@
 #include "../src/cli/main.cpp"
 #undef main
 
+#include "../src/cli/walk_account.hpp"
+
 #include <sys/resource.h>
 #include <sys/wait.h>
 
@@ -1088,11 +1090,35 @@ void trade_prices(const Path& library, const Path& chart, const Path& symbol,
     std::cout << "]\n";
 }
 
+// Prints what each trial of a grid trades, one line a trial, with the executor and the options of
+// the native `run`. A result has only figures.
+void study_trades(int argc, char** argv) {
+    auto prepared = cli::prepare(cli::parse_options(argc, argv));
+    prepared.configuration.capture_trades = true;
+    const pfh::TrialExecutor executor(prepared.plugin, pfh::DatasetView(prepared.dataset),
+                                      prepared.configuration);
+    pfh::GridSampler grid(prepared.space);
+    while (const auto candidate = grid.next()) {
+        auto inputs = prepared.space.serialize_candidate(*candidate);
+        inputs.insert(prepared.options.fixed_inputs.begin(), prepared.options.fixed_inputs.end());
+        const auto trial = executor.execute(inputs, prepared.options.strategy_overrides);
+        require(trial.succeeded(), trial.error);
+        std::vector<std::string> rows;
+        for (const auto& trade : trial.report.trades)
+            rows.push_back(cli::trade_row(0, rows.size() + 1, trade, {}));
+        std::cout << cli::json_list(rows) << '\n';
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     Path root;
     try {
+        if (argc > 2 && std::string(argv[1]) == "study-trades") {
+            study_trades(argc - 1, argv + 1);
+            return 0;
+        }
         if ((argc == 6 || argc == 7) && std::string(argv[1]) == "trade-prices") {
             trade_prices(checked(argv[2]), checked(argv[3]), checked(argv[4]), argv[5],
                          argc == 7 ? checked(argv[6]) : Path());

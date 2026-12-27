@@ -223,7 +223,8 @@ The finer bars of a dataset (`aux_security_feed`, see [Dataset](#dataset)) stand
 under that name: `input_tf`, `bars`, `first_ts`, `last_ts` and `source_values_sha256`, here the value
 hash of the engine's own report (SHA-256 of `pineforge:ohlcv:barc-le:v1` plus NUL, then rows packed
 as `<5dq`). A dataset's `trade_start_ms` is recorded as `applied_runtime.trade_start_ms`; warm
-continuation doesn't compare it.
+continuation doesn't compare it. It does compare a [window](#dataset-window), which is recorded as
+`applied_runtime.window`.
 `space_hash` remains parameters/objective-only; feed identity is separate. No feeds add no
 feed-specific fields; TPE's numeric-identity provenance is independent of symbol feeds.
 
@@ -432,11 +433,18 @@ the bars stand a thousandth of their timeframe apart.
 - `script_tf`: script timeframe; defaults to `input_tf` in the loader;
 - `chart_timezone`: chart timezone; defaults to `UTC`. A name of the machine's time-zone database
   (`America/New_York`), an offset (`UTC+8`, `GMT-0530`; plus is east) or a POSIX TZ string;
-- `trade_start_ms`: optional Unix milliseconds. The script runs and warms up on earlier bars,
-  but its order commands have no effect there. Forwarded as `--trade-start-ms`. Refused beside
-  `walk_forward`, where every window has its own start of trading, and when it is in another unit:
-  when the number times 1000, or a thousandth or a millionth of it, lies within the price file and
-  the number itself doesn't;
+- `trade_start_ms`: optional start of trading. The script warms up on earlier bars, but its orders
+  have no effect there. A start before the first bar allows trading from that bar. A start after
+  the last opening gives no trades. Forwarded as `--trade-start-ms`. Refused beside `walk_forward`,
+  where every window has its own start of trading. The same [time formats](#dataset-window)
+  apply to all three fields;
+- `window_start_ms` and `window_end_ms`: optional times, both or neither, and the start
+  before the end. The study is then about the bars that open from the start on and before the end;
+  earlier ones only warm the script up. See [A study over chosen days](#dataset-window). Forwarded
+  as `--window-start-ms` and `--window-end-ms`. Refused beside `trade_start_ms`, because a window has
+  its own start of trading, and beside `walk_forward`, which cuts windows of its own; when no bar of
+  the file lies in the window; and when the strategy was built with
+  an engine before 1.6.2, which can't run a window;
 - `aux_security_feed` and `aux_security_input_tf`: optional, both or neither. A CSV path relative
   to the StudySpec with finer bars of the chart's own symbol, which only the script's
   `request.security` calls read, and their timeframe, which must divide the chart's evenly. The
@@ -503,6 +511,71 @@ Optional `symbol_feeds` remain CSV and can accompany a binary chart.
 
 Several datasets with train, validation and test roles are not executable yet. One dataset can be
 cut into trainings and tests; see [Walk-forward](#walk-forward-study).
+
+### A study over chosen days {#dataset-window}
+
+A price file often begins long before the days that a study is about. With a window the script warms
+up on the earlier bars, and the study is about the chosen days alone, here June 2024:
+
+```json
+{
+  "id": "ethusdt-1h",
+  "ohlcv": "data/ETHUSDT-1h.csv",
+  "input_tf": "60",
+  "window_start_ms": 1717200000000,
+  "window_end_ms": 1719792000000
+}
+```
+
+You can also write these two bounds as `20240601` and `20240701`. The end is the first moment
+that no longer belongs to the window. An end of `20240630` leaves out June 30.
+
+The runner reads `trade_start_ms`, `window_start_ms` and `window_end_ms` in this order of preference:
+
+1. Unix milliseconds within the chart keep their meaning. Zero stays zero.
+2. A real date written as `YYYYMMDD` (1900–2099) means midnight UTC, even on a day outside the file.
+3. If the chart begins in 1990 or later, the runner recognizes Unix seconds, microseconds and
+   nanoseconds for 1990–2099 even outside the chart. On an older chart the converted time
+   must lie within the chart.
+4. For numbers too large to be milliseconds through 2099, the runner tries microseconds, then
+   nanoseconds. A fraction of a millisecond rounds up for a start and down for an end.
+   The exclusive end `4102444800000` is January 1, 2100 in milliseconds.
+
+Other numbers stay in milliseconds. For example, on a chart of 2024, `9999999999999` as a
+start of trading gives no trades. As a window end it includes the last bar. Even a later end
+than the engine can represent keeps its original value in the saved study.
+Each conversion is reported once. The runner compares the
+bounds after conversion and saves them in milliseconds, so a result or folder can be reopened
+with the same times written in another unit.
+
+Every trial is what the engine's own report gives for its settings over the same bars and the same
+window (`run_json.py --report-policy selected-window/v1`), to the last bit of every figure:
+
+- When the window begins, the strategy has no position and its first capital. What it orders on the
+  earlier bars is dropped, on the last one of them too: a signal there opens nothing, and the first
+  order that counts comes from a bar of the window. A library built with an engine before 2.0.0
+  fills what the last earlier bar has ordered, at the window's first open.
+- Every trade and figure is of the window alone. So are the objective, the constraints and recorded
+  metrics, the return statistics with their months, and the return blocks.
+- The account begins with the window, also where the first bar opens later. So the gain a year and
+  other yearly figures count from the window's start on.
+- All earlier bars of the file come first, so the file decides how many there are. It may also begin
+  with the window. Every trial runs these bars, so more of them take more time.
+- Bars that open at or behind the end aren't used.
+- Where `script_tf` is longer than `input_tf`, a bound can lie inside a bar of the script. That bar
+  isn't in the window: the one that the start cuts is an earlier bar, and the one that the end cuts
+  isn't calculated.
+- Finer bars and the bars of other symbols stay whole. The script reads them up to the bar that it
+  calculates, as without a window.
+- The parts of a pruner are parts of the window, and each of them runs all earlier bars first.
+
+In a trial's `backtest`, `input_bars_processed` and `script_bars_processed` count all bars that the
+run has gone through, the earlier ones and the window's. With 5,000 earlier rows and 720 in the
+window, `input_bars_processed` is 5,720.
+
+A result names its window as `applied_runtime.window`, an object with `start_ms` and `end_ms`. A
+study over another window is another study: its [folder](study-folder.md) refuses to go on, and so
+does [`--warm-start`](#continuation-and-space-identity-050) with a complete result.
 
 ## Objective
 
@@ -1046,7 +1119,9 @@ TPE requires constant liar enabled. Cancellation/deadline/timeout truncation and
 progress-line arrival order are not deterministic replay inputs.
 
 Pruning reruns the exact engine batch path on ceil(fraction * input bars),
-deduplicating prefixes that round to the same count. Cuts are frozen from
+deduplicating prefixes that round to the same count. With a
+[window](#dataset-window) of the dataset these are the window's bars, and every
+rerun goes through all earlier bars first. Cuts are frozen from
 committed earlier batches at that rung; ties survive. Under the `rolling`
 schedule a trial's cuts are taken from the rung scores of exactly the trials in
 its logged prefix, and the pruner is fed once per fed-back trial in
@@ -1417,6 +1492,13 @@ This identity does **not** certify unchanged market data, fixed inputs or strate
 behavior: the caller is responsible for keeping observations semantically comparable.
 Engine 2.0.0 gives some strategies other trades than 1.16.0, so start a new study after
 that upgrade instead of continuing an old one.
+
+The [window](#dataset-window) of a dataset is compared, because every figure of a trial is of its
+window. A complete result with another window than the study's, with one where the study has none, or
+without one where the study has one, is refused before the first trial with exit 4
+(`hpo_warm_start_rejected`). Results of earlier versions have no window and go on as before. Rows
+alone, that is a trials file or an array of trials, and binary v2 don't say which window their trials
+had. There it is up to the caller that it's the same.
 
 A result says which engine and codegen its trials come from, and which version of the
 optimizer ran them. `strategies` has an entry for each build of the strategy that has made

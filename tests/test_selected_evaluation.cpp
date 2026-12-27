@@ -372,7 +372,10 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t* bars, int count,
     auto& state = selected_fake(strategy);
     event("run");
     selected_bars = bars;
-    if (state.ran || !state.selected || !state.observer.before_results || count != 6 ||
+    // A trial of a study has no observer.
+    const bool observed = !selected_faults.count("unobserved");
+    if (state.ran || !state.selected || observed != (state.observer.before_results != nullptr) ||
+        count != 6 ||
         std::strcmp(input, "1") != 0 || std::strcmp(script, "2") != 0 || magnifier != 0 ||
         samples != 4 || distribution != PF_MAGNIFIER_ENDPOINTS) {
         state.error = "selected execution configuration was not forwarded";
@@ -401,7 +404,7 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t* bars, int count,
         report->equity_curve[index].time_ms =
             1'704'067'320'000LL + index * 60'000;
     event("allocate_report");
-    if (!hit("never_callback")) {
+    if (observed && !hit("never_callback")) {
         dispatch_boundary(state);
         if (hit("duplicate_callback"))
             dispatch_boundary(state);
@@ -886,6 +889,10 @@ void test_request_validation(const char* path) {
          [](Request& request) { request.expected = {5, 6, 1, 1, 4, 5}; }},
         {"trade_start", "a selected window sets its own trade start",
          [](Request& request) { request.config.trade_start_ms = request.start_ms; }},
+        {"window", "a selected window is given by its own bounds",
+         [](Request& request) {
+             request.config.window = TimeWindow{request.start_ms, request.end_ms};
+         }},
         {"zero_magnifier_samples", "magnifier_samples must be positive",
          [](Request& request) { request.config.magnifier_samples = 0; }},
         {"negative_magnifier_samples", "magnifier_samples must be positive",
@@ -1149,6 +1156,93 @@ void test_settings(const char* path, const char* no_settings) {
     require_cleanup(absent);
 }
 
+// The trials of a study over a window: its executor sets the window ahead of every run, and what a
+// run gives counts only if it is the window's.
+void test_trials_over_a_window(const char* path, const char* default_fake,
+                               const char* no_setter) {
+    Fixture fixture(path);
+    const auto plugin = std::make_shared<const StrategyPlugin>(path);
+    const auto bars = input_bars();
+    const auto owner =
+        std::make_shared<const Dataset>(std::vector<pf_bar_t>(bars.begin(), bars.end()));
+    const DatasetView rows(owner, 1, 7);
+    auto config = configuration();
+    config.window = TimeWindow{1'704'067'320'000LL, 1'704'067'560'000LL};
+    const auto run = [&](const TrialExecutor& executor) {
+        return executor.execute({{"Length", "7"}}, {{"initial_capital", "1000"}});
+    };
+
+    fixture.reset("unobserved");
+    const TrialExecutor executor(plugin, rows, config);
+    require(fixture.counter("select") == 1 && fixture.counter("run") == 0,
+            "the engine was not asked for the window before the first trial");
+    // Two of the seven bars lie before the window, and the last one opens at its end.
+    require(executor.view().size() == 6 && executor.view().data() == owner->data() + 1 &&
+                executor.earlier_bars() == 2,
+            "the bars of the study do not end with its window");
+    for (int repeat = 0; repeat != 2; ++repeat) {
+        fixture.reset("unobserved");
+        const auto trial = run(executor);
+        require(trial.succeeded() && trial.report.net_profit == 12.5,
+                "a trial over a window failed: " + trial.error);
+        require(fixture.bars() == owner->data() + 1, "the bars were copied or their offset lost");
+        const std::string order =
+            "create,timezone,override,input,qty_step,mincontract,mintick,pointvalue,"
+            "symbol_timezone,session,select,run,allocate_report,counts";
+        require(std::string(fixture.events()).find(order) == 0,
+                "the window was not set behind the settings, or its counts were not read: " +
+                    std::string(fixture.events()));
+    }
+    for (const char* fault : {"counts_minus2", "curve_short"}) {
+        // Poisoning the report makes a copy ahead of the check another failure, never a pass.
+        fixture.reset((std::string("unobserved,poison_report,") + fault).c_str());
+        const auto message = expect_failure([&] { (void)run(executor); }, "hpo_invariant");
+        require(fixture.counter(fault) == 1, std::string("fault was not injected: ") + fault);
+        require(message.find("the window had no effect on this run") != std::string::npos,
+                "a run without its window was not named: " + message);
+    }
+
+    // What is refused before the first trial, and without a handle.
+    const auto refused = [&](const char* what, const char* code, const char* reason,
+                             std::optional<TimeWindow> window, std::optional<std::int64_t> start,
+                             const std::string& sentence) {
+        auto wrong = config;
+        wrong.window = window;
+        wrong.trade_start_ms = start;
+        const auto message = expect_failure(
+            [&] { TrialExecutor never(plugin, rows, wrong); }, code, reason);
+        require(message.find(sentence) != std::string::npos,
+                std::string(what) + ": unexpected words: " + message);
+        require(fixture.counter("create") == 0, std::string(what) + ": a handle was created");
+    };
+    fixture.reset("");
+    refused("no bar", "hpo_study_spec_invalid", "study", TimeWindow{5, 1'704'067'200'000LL}, {},
+            "no bar of the chart lies in the window from 5 to 1704067200000; the chart's first bar "
+            "opens at 1704067200000 and its last one at 1704067560000");
+    refused("reversed", "hpo_study_spec_invalid", "backtest",
+            TimeWindow{1'704'067'560'000LL, 1'704'067'320'000LL}, {},
+            "a window has to start before it ends");
+    refused("trade start", "hpo_study_spec_invalid", "backtest", config.window,
+            1'704'067'320'000LL, "a window has its own start of trading");
+    fixture.reset("engine_revision_old");
+    refused("old engine", "hpo_plugin_invalid", "setter_missing", config.window, {},
+            "this strategy library can't run a window of its chart");
+    for (const char* library : {default_fake, no_setter}) {
+        const auto without = std::make_shared<const StrategyPlugin>(library);
+        const auto message =
+            expect_failure([&] { TrialExecutor never(without, rows, config); },
+                           "hpo_plugin_invalid", "setter_missing");
+        require(message.find("strategy_set_selected_window_v1") != std::string::npos,
+                "the missing function is not named: " + message);
+    }
+    // The window itself can be refused, too.
+    fixture.reset("selection_-2");
+    expect_failure([&] { TrialExecutor never(plugin, rows, config); }, "hpo_plugin_invalid",
+                   "setter_missing");
+    require(fixture.counter("selection_-2") == 1 && fixture.counter("run") == 0,
+            "a refused window did not stop the study before a trial");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1176,6 +1270,7 @@ int main(int argc, char** argv) {
         test_faults(argv[2]);
         test_cleanup_failures(argv[2]);
         test_settings(argv[2], argv[10]);
+        test_trials_over_a_window(argv[2], argv[1], argv[4]);
         std::cout << "selected evaluation tests passed\n";
         return EXIT_SUCCESS;
     } catch (const std::exception& error) {

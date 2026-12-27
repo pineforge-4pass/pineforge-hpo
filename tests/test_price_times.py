@@ -22,6 +22,7 @@ NATIVE = Path(sys.argv.pop(1)).resolve()
 STRATEGY = Path(sys.argv.pop(1)).resolve()
 
 FIRST = 1704067200000  # Monday, 1 January 2024, in milliseconds
+DAY = 86_400_000
 LENGTHS = {"15": 900_000, "240": 14_400_000, "1D": 86_400_000}
 # How a unit writes a time, and what the refusal says.
 UNITS = {
@@ -144,8 +145,9 @@ class PriceTimesTests(unittest.TestCase):
                             refused=f"feed OTHER:Y@{timeframe} ({path}) line 2"
                             + refusal(stamps[0], unit))
 
-    def trade_start(self, chart: Path, given: int, expected: int, unit: str | None = None):
-        done = self.run_study("240", "--ohlcv", chart, "--trade-start-ms", given)
+    def trade_start(self, chart: Path, given: int, expected: int, unit: str | None = None,
+                    outside: str | None = None, timeframe="240"):
+        done = self.run_study(timeframe, "--ohlcv", chart, "--trade-start-ms", given)
         result = json.loads(done.stdout)
         self.assertTrue(result["ok"])
         self.assertEqual(result["trials_completed"], 1)
@@ -160,6 +162,11 @@ class PriceTimesTests(unittest.TestCase):
                 f"pineforge-hpo-native: trade_start_ms {given} is neither a day nor a time "
                 "within the prices. As milliseconds it lies before the first bar, so it has no effect."
             ])
+        elif outside:
+            self.assertEqual(len(notices), 1, done.stderr)
+            date = datetime.fromtimestamp(expected / 1000, timezone.utc).date().isoformat()
+            for item in (str(given), str(expected), unit, date, outside):
+                self.assertIn(item, notices[0])
         else:
             self.assertEqual(notices, [] if unit is None else [
                 f"pineforge-hpo-native: Converted trade_start_ms {given} ({unit}) to {expected} ms."
@@ -184,7 +191,7 @@ class PriceTimesTests(unittest.TestCase):
 
     def test_trade_start_milliseconds_keep_their_meaning(self) -> None:
         chart = self.write(times("240"))
-        for start in (-5, 0, FIRST - LENGTHS["1D"], FIRST + 100 * LENGTHS["1D"]):
+        for start in (-(1 << 63), -5, -1, 0, FIRST - DAY, FIRST + 100 * DAY, (1 << 63) - 1):
             with self.subTest(start=start):
                 self.trade_start(chart, start, start)
         self.trade_start(chart, LENGTHS["240"], LENGTHS["240"], "before")
@@ -197,15 +204,127 @@ class PriceTimesTests(unittest.TestCase):
         with self.subTest(date=20240229):
             self.assertEqual(self.trade_start(chart, 20240229, leap_day, "UTC date"),
                              self.trade_start(chart, leap_day, leap_day))
-        # An integer that cannot name a day in this chart retains its meaning as milliseconds.
+        # An impossible date retains its meaning as milliseconds.
         no_start = self.run_study("240", "--ohlcv", chart)
         (reference,) = json.loads(no_start.stdout)["trials"]
         self.assertEqual(reference["status"], "ok")
         self.assertGreater(reference["total_trades"], 0)
-        for date in (20240112, 20270101, 20230229, 20240431, 20240010, 20241301, 20240100):
+        for date in (20230229, 20240230, 20240431, 20240010, 20241301, 20240100, 18991231, 21000101):
             with self.subTest(date=date):
                 self.assertEqual(self.trade_start(chart, date, date, "before"),
                                  (reference["total_trades"], reference["net_profit"]))
+
+    def two_entries(self, stamps):
+        # A rise on bars 1 and 6 places orders that fill on bars 2 and 7.
+        prices = (100, 101, 100, 99, 98, 98, 101, 99, 98, 97)
+        chart = self.root / "daily.csv"
+        rows = ["timestamp,open,high,low,close,volume"]
+        for stamp, price in zip(stamps, prices, strict=True):
+            rows.append(f"{stamp},{price},{price + 2},{price - 2},{price + 1},1")
+        chart.write_text("\n".join(rows) + "\n", encoding="utf-8")
+        return chart
+
+    def daily_window(self, chart, start, end, expected_start, expected_end):
+        done = self.run_study("1D", "--ohlcv", chart, "--window-start-ms", start,
+                              "--window-end-ms", end)
+        result = json.loads(done.stdout)
+        self.assertEqual(result["applied_runtime"]["window"],
+                         {"start_ms": expected_start, "end_ms": expected_end})
+        for name, raw, ms in (("window_start_ms", start, expected_start),
+                              ("window_end_ms", end, expected_end)):
+            lines = [line for line in done.stderr.splitlines() if name in line]
+            self.assertEqual(len(lines), int(raw != ms), done.stderr)
+            for line in lines:
+                self.assertIn(str(raw), line)
+                self.assertIn(str(ms), line)
+        (trial,) = result["trials"]
+        self.assertEqual(trial["status"], "ok")
+        return trial
+
+    def test_daily_bounds_in_each_unit(self) -> None:
+        first, gate, end = (FIRST + n * DAY for n in (6, 11, 16))
+        chart = self.two_entries(range(first, end, DAY))
+        baseline = self.daily_window(chart, gate, end, gate, end)
+        self.assertEqual(baseline["total_trades"], 1)
+        for ms, date in ((gate, 20240112), (first, 20240107), (end, 20240117)):
+            for raw in (date, ms // 1000, ms * 1000, ms * 1_000_000):
+                with self.subTest(raw=raw):
+                    lo, hi = (gate, raw) if ms == end else (raw, end)
+                    target = gate if ms == end else ms
+                    expected = baseline if target == gate else self.daily_window(chart, first, end, first, end)
+                    self.assertEqual(self.daily_window(chart, lo, hi, target, end), expected)
+        reference = self.trade_start(chart, gate, gate, timeframe="1D")
+        self.assertEqual(reference[0], 1)
+        for unit, raw in (("UTC date", 20240112), ("seconds", gate // 1000),
+                          ("microseconds", gate * 1000), ("nanoseconds", gate * 1_000_000),
+                          ("microseconds", gate * 1000 - 999), ("nanoseconds", gate * 1_000_000 - 1)):
+            self.assertEqual(self.trade_start(chart, raw, gate, unit, timeframe="1D"), reference)
+
+    def test_far_future_keeps_every_bar_or_allows_no_trades(self) -> None:
+        chart = self.two_entries(range(FIRST, FIRST + 10 * DAY, DAY))
+        end = FIRST + 10 * DAY
+        whole = self.daily_window(chart, FIRST, end, FIRST, end)
+        self.assertEqual(whole["total_trades"], 2)
+        self.assertEqual(whole["backtest"]["input_bars_processed"], 10)
+        for stamp in (9_999_999_999_999, (1 << 63) - 1):
+            with self.subTest(start=stamp):
+                self.assertEqual(self.trade_start(chart, stamp, stamp, timeframe="1D"), (0, 0))
+            with self.subTest(end=stamp):
+                self.assertEqual(self.daily_window(chart, FIRST, stamp, FIRST, stamp), whole)
+        for scale in (1000, 1_000_000):
+            with self.subTest(scale=scale):
+                self.assertEqual(self.daily_window(chart, FIRST * scale, end, FIRST, end), whole)
+                limit = 4_102_444_800_000
+                self.assertEqual(self.daily_window(chart, FIRST, limit * scale, FIRST, limit), whole)
+
+    def test_ambiguous_dates(self) -> None:
+        gate = FIRST + 11 * DAY
+        for first, raw, expected, unit, count in (
+            (DAY, 20240112, gate, "UTC date", 0),
+            (0, 20240112, 20240112, None, 2),
+            (DAY, 20240114, gate + 2 * DAY, "UTC date", 0),
+            (DAY, 20230229, 20230229000, "seconds", 2),
+        ):
+            with self.subTest(first=first, raw=raw):
+                stamps = [first, *(i * DAY for i in range(240, 244)),
+                          *(gate + i * DAY for i in range(-3, 2))]
+                chart = self.two_entries(stamps)
+                twin = self.trade_start(chart, expected, expected, timeframe="1D")
+                self.assertEqual(twin[0], count)
+                outside = "no trades" if expected > stamps[-1] else None
+                self.assertEqual(self.trade_start(chart, raw, expected, unit, outside, "1D"), twin)
+
+    def test_trade_start_outside_the_chart(self) -> None:
+        chart = self.two_entries([FIRST + i * DAY for i in (1, 2, 3, 4, 7, 8, 9, 10, 11, 365)])
+        all_trades = self.trade_start(chart, 0, 0, timeframe="1D")
+        self.assertEqual(all_trades[0], 2)
+        for day, outside in ((20240101, "first bar"), (20250101, "no trades"),
+                             (20250601, "no trades"), (20270101, "no trades")):
+            midnight = datetime.strptime(str(day), "%Y%m%d").replace(tzinfo=timezone.utc)
+            ms = int(midnight.timestamp()) * 1000
+            reference = self.trade_start(chart, ms, ms, timeframe="1D")
+            if ms == FIRST:
+                self.assertEqual(reference, all_trades)
+            else:
+                self.assertEqual(reference[0], 0)
+            for unit, raw in [("UTC date", day), *((k, write(ms)) for k, (write, _) in UNITS.items())]:
+                with self.subTest(day=day, unit=unit):
+                    self.assertEqual(self.trade_start(chart, raw, ms, unit, outside, "1D"), reference)
+        after = FIRST + 366 * DAY
+        twin = self.daily_window(chart, FIRST, after, FIRST, after)
+        self.assertEqual(twin["total_trades"], 2)
+        for lo, hi in ((20240101, 20250101), (FIRST // 1000, after // 1000)):
+            self.assertEqual(self.daily_window(chart, lo, hi, FIRST, after), twin)
+
+    def test_the_start_of_trading_and_the_window(self) -> None:
+        chart = ("--ohlcv", self.write(times("240")))
+        day = LENGTHS["1D"]
+        middle = FIRST + 20 * LENGTHS["240"]
+        # One before the file or behind its end is still a time in milliseconds.
+        for start in (middle, FIRST - day, FIRST + 100 * day, 0):
+            self.run_study("240", *chart, "--trade-start-ms", start)
+        for start, end in ((middle, FIRST + 100 * day), (FIRST - day, middle), (0, middle)):
+            self.run_study("240", *chart, "--window-start-ms", start, "--window-end-ms", end)
 
 
 if __name__ == "__main__":

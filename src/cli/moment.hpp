@@ -8,6 +8,7 @@
 #include "symbol_feeds.hpp"
 
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -17,7 +18,7 @@ namespace pineforge::hpo::cli {
 inline std::int64_t normalize_moment_ms(const char* field, std::int64_t value,
                                        const Dataset& prices, bool is_end = false,
                                        const std::string& input_timeframe = {}) {
-    if (prices.empty())
+    if (prices.empty() || value == 0)
         return value;
     // An exclusive end may name the end of the final period. This bound only
     // disambiguates units; it does not decide when a market actually closes.
@@ -29,15 +30,29 @@ inline std::int64_t normalize_moment_ms(const char* field, std::int64_t value,
         if (close > upper && close <= detail::symbol_stamp_max)
             upper = close;
     }
+    const auto lower = prices.data()[0].timestamp;
     const auto within = [&](std::int64_t time) {
-        return prices.data()[0].timestamp <= time && time <= upper;
+        return lower <= time && time <= upper;
     };
     if (within(value))
         return value;
 
+    constexpr std::int64_t day_ms = 86'400'000;
     const auto converted = [&](const char* unit, std::int64_t milliseconds) {
-        say(std::string("Converted ") + field + " " + std::to_string(value) + " (" + unit +
-            ") to " + std::to_string(milliseconds) + " ms.");
+        auto message = std::string("Converted ") + field + " " + std::to_string(value) + " (" +
+                       unit + ") to " + std::to_string(milliseconds) + " ms.";
+        if (std::string_view(field) == "trade_start_ms" && !within(milliseconds)) {
+            const auto day = detail::floor_div(milliseconds, day_ms);
+            const auto month = detail::month_of_day(day);
+            char date[32];
+            std::snprintf(date, sizeof date, "%04d-%02d-%02d", int(month / 12),
+                          int(month % 12 + 1), int(day - detail::first_day_of_month(month) + 1));
+            message += std::string(" ") + date + " UTC";
+            message += milliseconds < lower
+                ? " starts before the file; trading can begin on the first bar."
+                : " is after the last opening; there will be no trades.";
+        }
+        say(message);
         return milliseconds;
     };
     const auto year = value / 10000;
@@ -45,21 +60,30 @@ inline std::int64_t normalize_moment_ms(const char* field, std::int64_t value,
     if (year >= 1900 && year <= 2099 && month >= 1 && month <= 12) {
         const auto index = year * 12 + month - 1;
         const auto day = detail::first_day_of_month(index) + value % 100 - 1;
-        const auto midnight = day * 86'400'000;
-        if (detail::month_of_day(day) == index && within(midnight))
-            return converted("UTC date", midnight);
+        if (detail::month_of_day(day) == index)
+            return converted("UTC date", day * day_ms);
     }
     constexpr auto most_seconds = std::numeric_limits<std::int64_t>::max() / 1000;
-    if (-most_seconds <= value && value <= most_seconds && within(value * 1000))
+    // An exclusive end at the beginning of 2100 still names the last millisecond of 2099.
+    const auto past_2099 = [is_end](std::int64_t ms) {
+        return detail::StampUnits::too_late(is_end && ms > 0 ? ms - 1 : ms);
+    };
+    constexpr auto modern = detail::first_day_of_month(1990 * 12) * day_ms;
+    // On older charts a small number may be a real millisecond near the epoch.
+    // On modern ones recognize modern times even on days without any bars.
+    const auto plausible = [&](std::int64_t ms) {
+        return within(ms) || (lower >= modern && ms >= modern && !past_2099(ms));
+    };
+    if (-most_seconds <= value && value <= most_seconds && plausible(value * 1000))
         return converted("seconds", value * 1000);
-    if (detail::StampUnits::too_late(value)) {
+    if (past_2099(value)) {
         // A fraction of a millisecond must not let an order start early or end late.
         const auto bound = [&](std::int64_t scale) {
             return value / scale + (!is_end && value % scale != 0);
         };
-        if (within(bound(1000)))
+        if (plausible(bound(1000)))
             return converted("microseconds", bound(1000));
-        if (within(bound(1'000'000)))
+        if (plausible(bound(1'000'000)))
             return converted("nanoseconds", bound(1'000'000));
     }
     if (std::string_view(field) == "trade_start_ms" && value > 0 && value < 100'000'000'000 &&

@@ -77,10 +77,11 @@ Order, cheap before heavy:
 
 1. Format: a JSON object with a `trials` array. Rows-only arrays, JSONL, binary history and anything
    unparseable are refused. `sampler` must be `sobol`, `trials_out` must be `all`.
-2. Descriptor: exact-key `sobol` block; every field compared with the run's descriptor; top-level
-   `sampler_implementation`, `space_hash`, `space_hash_version` and (for `digital_shift`) the numeric
-   `seed`; the parent's identity hash is recomputed from the parent's own fields and must match both its
-   claim and the run's identity.
+2. Descriptor: check the exact keys of the `sobol` block and the top-level `sampler_implementation`,
+   `space_hash`, `space_hash_version` and (for `digital_shift`) numeric `seed`. Recompute the parent's
+   identity hash from its own fields and check it against its claim. A different build can change
+   the hash. Only a build change in an otherwise matching numeric descriptor can proceed to the
+   point comparison in step 5.
 3. Rows: `trials_completed` and `warm_start.trials` must equal the array lengths; there must be at
    least one row; trial IDs are parsed with the generic `json_id` (which refuses 2^64-1) and must be
    unique; `first_index` must be 0 without ancestors and the largest ancestor ID plus one otherwise; no
