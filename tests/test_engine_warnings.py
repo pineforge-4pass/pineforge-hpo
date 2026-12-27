@@ -404,6 +404,19 @@ class EngineWarningsTests(unittest.TestCase):
                 self.assertEqual(result["read_first"], [hint])
                 self.assertEqual(said, [hint + ". " + ALL_SETS])
 
+    def test_a_stopped_grid_is_counted_by_its_settings(self) -> None:
+        # The budget allows for more trials than the grid has settings.
+        path = self.root / "result.json"
+        stop = ("--max-trials", 1000, "--no-improvement-trials", 1, "--output", path)
+        result, said = self.search(*stop, lengths=(1, 40))
+        done = result["trials_completed"]
+        self.assertEqual(result["stop_reason"], "no_improvement")
+        self.assertLess(done, 40)
+        notice = [line for line in said if line.startswith("Search stopped: ")]
+        self.assertEqual(len(notice), 1, said)
+        self.assertIn(f"Completed {done} of 40 trials. ", notice[0])
+        self.assertIn(f" --max-trials {40 - done} to skip settings already tried.", notice[0])
+
     def test_each_warning_is_said_once_and_counted(self) -> None:
         result, said = self.search(*told(DEFAULTS, MISSING))
         self.assertEqual(
@@ -512,6 +525,12 @@ class EngineWarningsTests(unittest.TestCase):
         self.assertEqual(sum(ALL_SETS in line for line in said), 1)
         self.assertEqual(result["best_trial_id"], self.best)
         self.assertEqual(result["best_value"], self.plain["best_value"])
+        # Advice that goes on from its code means nothing without it.
+        half = {"code": "symbol_facts_by_default",
+                "args": {"hint": "give them in the market file, or by hand. Or don't."}}
+        _, said = self.search(*told(half), "--trials-out", "none")
+        self.assertEqual(said[-1], "symbol_facts_by_default: give them in the market file, "
+                                   "or by hand. " + ALL_SETS)
         clean, quiet = self.search("--trials-out", "none")
         self.assertNotIn("engine_warnings", clean)
         self.assertEqual(quiet, [])

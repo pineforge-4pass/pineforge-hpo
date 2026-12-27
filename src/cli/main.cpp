@@ -1839,7 +1839,11 @@ public:
     // there was still work to do. Progress errors have their own diagnostic.
     void tell_stop(std::optional<std::uint64_t> cardinality, std::string_view reason,
                    std::optional<std::uint64_t> failed, std::exception_ptr failure) const {
-        const auto requested = requested_trials(options_, cardinality);
+        // A grid ends with its last setting, also when the budget allows for more trials.
+        const bool all_of_grid = options_.sampler == "grid" && cardinality &&
+            (!options_.max_trials || options_.max_trials > *cardinality);
+        const auto requested =
+            all_of_grid ? *cardinality : requested_trials(options_, cardinality);
         const auto tried = unique();
         const bool space_used = cardinality && tried == cardinality;
         const bool finite_limit = options_.sampler == "grid" ||
@@ -1853,10 +1857,8 @@ public:
 
         std::string line = "Search stopped: " +
             stop_cause(reason, failed, options_.no_improvement_trials) + ". ";
-        // A grid without an explicit budget asks for every setting. Older trials
-        // can include repeats, and a warm start reports only this part's trials.
-        const bool whole_grid = options_.sampler == "grid" && !options_.max_trials &&
-                                (options_.warm_history || of_study_);
+        // Older trials can include repeats, and a warm start reports only this part's trials.
+        const bool whole_grid = all_of_grid && (options_.warm_history || of_study_);
         auto remaining = requested > completed ? requested - completed : 0;
         line += "Completed " + std::to_string(completed);
         if (requested && !whole_grid)

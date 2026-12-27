@@ -488,7 +488,9 @@ def _source_text(path: Any) -> str:
         return editor_text(content)
     except UnicodeDecodeError as error:
         encoding = "UTF-16" if error.encoding.startswith("utf-16") else "UTF-8"
-        raise RowsError("input_invalid", f"the source file is not valid {encoding}") from None
+        raise RowsError(
+            "input_invalid", f"the source file is not valid {encoding}"
+        ) from None
 
 
 def _file_source(path: Any, index: int) -> Source:

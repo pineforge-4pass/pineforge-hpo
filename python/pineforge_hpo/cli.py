@@ -1648,10 +1648,9 @@ class _OutputPaths:
     def study_files(self, folder: Path, *, export: bool = False) -> None:
         directory = folder.resolve()
         for path, output in self.names.items():
-            if (
-                isinstance(path, Path)
-                and path.parent == directory
-                and _STUDY_FILE.fullmatch(path.name)
+            if isinstance(path, Path) and (
+                path == directory
+                or (path.parent == directory and _STUDY_FILE.fullmatch(path.name))
             ):
                 option = output.split(" ", 1)[0]
                 raise CliError(
@@ -1799,6 +1798,7 @@ def prepare_run(
     producer_values_sink: Callable[[ProducerValues], None] | None = None,
     producer_identity_sink: Callable[[bytes], None] | None = None,
     _outputs: _OutputPaths | None = None,
+    _max_trials: int | None = None,
 ) -> tuple[list[str], dict[str, Any]]:
     """Validate/build once and return native argv and artifact JSON without launching.
 
@@ -1860,17 +1860,18 @@ def prepare_run(
                 raise SpaceExhaustedError(
                     "space exhausted: every parameter vector was tried"
                 )
+            trials = preflight.sampler.trials if _max_trials is None else _max_trials
             if preflight.sampler.candidate_policy != "sampler_default" and (
-                preflight.sampler.trials > remaining
+                trials > remaining
                 or (
                     preflight.sampler.candidate_policy == "exhaustive"
-                    and preflight.sampler.trials != remaining
+                    and trials != remaining
                 )
             ):
                 raise WarmStartError(
                     "warm-start incompatible: finite budget does not fit remaining space"
                 )
-            if preflight.sampler.trials > _UINT64_MAX - history["next_id"]:
+            if trials > _UINT64_MAX - history["next_id"]:
                 raise WarmStartError(
                     "warm-start incompatible: new trial budget would overflow trial IDs"
                 )
@@ -2833,9 +2834,8 @@ def _part_options(args: argparse.Namespace) -> list[str]:
             options.append("--" + name.replace("_", "-"))
     if args.tpe_history_switch is not None:
         options.extend(("--tpe-history-switch", args.tpe_history_switch))
-    if args.study_dir is None and (options or args.max_trials is not None):
-        name = options[0] if options else "--max-trials"
-        raise _cli_error("hpo_cli_usage", {}, f"{name} requires --study-dir")
+    if args.study_dir is None and options:
+        raise _cli_error("hpo_cli_usage", {}, f"{options[0]} requires --study-dir")
     return options
 
 
@@ -2900,6 +2900,7 @@ def _run(
         session_calendar=args.session_calendar,
         study_dir=args.study_dir,
         _outputs=outputs,
+        _max_trials=args.max_trials,
     )
     _note_other_engine(artifact, args.engine_root)
     if args.max_trials is not None:
@@ -3379,7 +3380,7 @@ def _parser() -> argparse.ArgumentParser:
         "--max-trials",
         type=_uint64_argument,
         metavar="N",
-        help="new trials of this part (default: sampler.trials)",
+        help="new trials of this run, in place of the study's sampler.trials",
     )
     run_parser.add_argument(
         "--study-commit-seconds",

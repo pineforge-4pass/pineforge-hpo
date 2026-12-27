@@ -38,13 +38,16 @@ inline std::string first_warning_sentence(const std::string& code, const detail:
     if (!hint)
         return code == "run_warnings_unavailable" ? "The engine could not report its warnings."
                                                   : "One more warning, without words of its own: " + code + ".";
+    // Some advice goes on from its code: "give them in the --syminfo file" says nothing alone.
+    const bool goes_on = hint->front() >= 'a' && hint->front() <= 'z';
+    const auto lead = goes_on ? code + ": " : std::string();
     // A decimal point, a filename or a symbol's dot is not a sentence boundary.
     for (std::size_t at = 0; at < hint->size(); ++at)
         if (std::string_view(".!?").find((*hint)[at]) != std::string_view::npos &&
             (at + 1 == hint->size() ||
              std::string_view(" \t\r\n").find((*hint)[at + 1]) != std::string_view::npos))
-            return hint->substr(0, at + 1);
-    return *hint + ".";
+            return lead + hint->substr(0, at + 1);
+    return lead + *hint + ".";
 }
 
 // `told` is what StrategyPlugin::run_warnings() gives.
