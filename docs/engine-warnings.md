@@ -38,6 +38,10 @@ example, “This holds for 2 of 4 tests.” For a single test it says “This ho
 If the engine supplies no advice, the warning code identifies it. With no warnings there is
 no closing warning line.
 
+If the engine reports that the strategy came from a different or older converter, the
+search shows that notice once, with the closing count. The same advice appears near the
+top of the saved result in `read_first`.
+
 ## What the winning score means
 
 The smallest drawdown can come from a setting that never traded. If the best setting closed

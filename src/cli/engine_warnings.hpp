@@ -209,6 +209,7 @@ private:
 inline bool read_first_code(const std::string& code) {
     return code == "session_cut_at_midnight" || code == "currency_rates_skipped" ||
            code == "price_file_recovered" || code == "value_not_taken" ||
+           code == "converter_version_differs" ||
            code == "profile_terms_changed" || code == "profile_change_time_missing" ||
            code == "bars_outside_named_hours" || code == "market_not_named";
 }
@@ -282,8 +283,9 @@ public:
                     said_.insert("symbol_facts_by_default");
                 }
             }
+            // The closing count carries the full converter notice.
             for (const auto& [code, list] : warnings)
-                if (said_.insert(code).second)
+                if (code != "converter_version_differs" && said_.insert(code).second)
                     for (const auto& args : list.items)
                         lines.push_back(warning_words(code, args));
         }

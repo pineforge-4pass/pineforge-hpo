@@ -393,6 +393,17 @@ class EngineWarningsTests(unittest.TestCase):
                     self.assertRegex(said[0], rf"\b{limit}\b")
                     self.assertRegex(said[0], rf"\b{len(LENGTHS)}\b")
 
+    def test_converter_notice_is_counted_once_and_heads_the_report(self) -> None:
+        hint = "This strategy was written by an older converter"
+        warning = {"code": "converter_version_differs", "args": {"hint": hint}}
+        for options in ((), ("--schedule", "rolling")):
+            with self.subTest(options=options):
+                result, said = self.search(*options, *told(warning))
+                self.assertEqual(result["best_trial_id"], self.best)
+                self.assertEqual(result["engine_warnings"], [entry(warning, len(LENGTHS), 0, True)])
+                self.assertEqual(result["read_first"], [hint])
+                self.assertEqual(said, [hint + ". " + ALL_SETS])
+
     def test_each_warning_is_said_once_and_counted(self) -> None:
         result, said = self.search(*told(DEFAULTS, MISSING))
         self.assertEqual(
