@@ -145,7 +145,7 @@ class PriceTimesTests(unittest.TestCase):
                             refused=f"feed OTHER:Y@{timeframe} ({path}) line 2"
                             + refusal(stamps[0], unit))
 
-    def trade_start(self, chart: Path, given: int, expected: int, unit: str | None = None,
+    def trade_start(self, chart: Path, given: int | str, expected: int, unit: str | None = None,
                     outside: str | None = None, timeframe="240"):
         done = self.run_study(timeframe, "--ohlcv", chart, "--trade-start-ms", given)
         result = json.loads(done.stdout)
@@ -259,6 +259,38 @@ class PriceTimesTests(unittest.TestCase):
                           ("microseconds", gate * 1000), ("nanoseconds", gate * 1_000_000),
                           ("microseconds", gate * 1000 - 999), ("nanoseconds", gate * 1_000_000 - 1)):
             self.assertEqual(self.trade_start(chart, raw, gate, unit, timeframe="1D"), reference)
+
+    def test_formatted_utc_moments(self) -> None:
+        first, gate, end = (FIRST + n * DAY for n in (6, 11, 16))
+        chart = self.two_entries(range(first, end, DAY))
+        for raw, offset in (("2024-01-12", 0), ("2024-01-12T09:30", 34200),
+                            ("2024-01-12T09:30Z", 34200), ("2024-01-12T09:30:17Z", 34217),
+                            ("2024-01-12T09:30:17", 34217), (20240112093000, 34200)):
+            expected = gate + offset * 1000
+            with self.subTest(start=raw):
+                reference = self.trade_start(chart, expected, expected, timeframe="1D")
+                self.assertEqual(reference[0], 1)
+                unit = "UTC date and time" if offset else "UTC date"
+                self.assertEqual(self.trade_start(chart, raw, expected, unit, timeframe="1D"),
+                                 reference)
+            with self.subTest(window_start=raw):
+                baseline = self.daily_window(chart, expected, end, expected, end)
+                self.assertEqual(baseline["total_trades"], 1)
+                self.assertEqual(self.daily_window(chart, raw, end, expected, end), baseline)
+        for raw in ("2024-01-17", "2024-01-17T00:00", "2024-01-17T00:00:00",
+                    "2024-01-17T00:00Z", "2024-01-17T00:00:00Z", 20240117000000):
+            with self.subTest(window_end=raw):
+                self.assertEqual(self.daily_window(chart, gate, raw, gate, end),
+                                 self.daily_window(chart, gate, end, gate, end))
+        for raw in (20230229000000, 20240112096000):
+            with self.subTest(not_a_date=raw):
+                self.assertEqual(self.trade_start(chart, raw, raw, timeframe="1D")[0], 0)
+        for day in (0, 20):
+            # Twenty days in milliseconds would also describe a modern time in seconds.
+            iso = f"1970-01-{day + 1:02d}"
+            self.assertEqual(self.trade_start(chart, iso, day * DAY, "UTC date",
+                                              "before the file", timeframe="1D"),
+                             self.trade_start(chart, 0, 0, timeframe="1D"))
 
     def test_far_future_keeps_every_bar_or_allows_no_trades(self) -> None:
         chart = self.two_entries(range(FIRST, FIRST + 10 * DAY, DAY))

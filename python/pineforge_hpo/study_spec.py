@@ -5,10 +5,12 @@ from __future__ import annotations
 from .error import HpoError
 
 from dataclasses import dataclass
+from datetime import datetime
 from fractions import Fraction
 import json
 import math
 from pathlib import Path
+import re
 from typing import Any, Mapping
 
 JsonScalar = str | int | float | bool | None
@@ -70,11 +72,11 @@ class DatasetSpec:
     chart_timezone: str
     ohlcv_bin: Path | None = None
     verify_bin: str = "full"
-    trade_start_ms: int | None = None
+    trade_start_ms: int | str | None = None
     aux_security_feed: Path | None = None
     aux_security_input_tf: str | None = None
-    window_start_ms: int | None = None
-    window_end_ms: int | None = None
+    window_start_ms: int | str | None = None
+    window_end_ms: int | str | None = None
 
 
 @dataclass(frozen=True)
@@ -151,8 +153,8 @@ class WalkForwardSpec:
     mode: str = "rolling"
     step: WalkLengthSpec | None = None
     gap: WalkLengthSpec | None = None
-    start_ms: int | None = None
-    end_ms: int | None = None
+    start_ms: int | str | None = None
+    end_ms: int | str | None = None
     warmup_bars: int | None = None
     train_warmup_bars: int | None = None
 
@@ -524,15 +526,47 @@ def _parse_strategy(
     )
 
 
+def _moment(
+    raw: Mapping[str, Any], name: str, path: str, issues: list[ValidationIssue]
+) -> int | str | None:
+    value = raw.get(name)
+    if not isinstance(value, str):
+        return _unix_milliseconds(raw, name, path, issues)
+    # Keep the spelling for the runner's notice. Only the runner knows the
+    # chart bounds needed to interpret numbers near the Unix epoch.
+    try:
+        if re.fullmatch(r"[0-9]{8}([0-9]{6})?", value):
+            fmt = "%Y%m%d" if len(value) == 8 else "%Y%m%d%H%M%S"
+            moment = datetime.strptime(value, fmt)
+        elif re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9]{2}:[0-9]{2}(:[0-9]{2})?Z?)?", value
+        ):
+            moment = datetime.fromisoformat(value.removesuffix("Z"))
+        else:
+            raise ValueError
+        if 1900 <= moment.year <= 2099:
+            return value
+    except ValueError:
+        pass
+    issues.append(
+        ValidationIssue(
+            f"{path}.{name}",
+            "must be an integer or a UTC date (1900–2099), "
+            "such as 2024-01-12 or 2024-01-12T09:30",
+        )
+    )
+    return None
+
+
 def _parse_window(
     raw: Mapping[str, Any],
-    trade_start_ms: int | None,
+    trade_start_ms: int | str | None,
     path: str,
     issues: list[ValidationIssue],
-) -> tuple[int | None, int | None]:
+) -> tuple[int | str | None, int | str | None]:
     names = ("window_start_ms", "window_end_ms")
     seen = len(issues)
-    start, end = (_unix_milliseconds(raw, name, path, issues) for name in names)
+    start, end = (_moment(raw, name, path, issues) for name in names)
     if len(issues) != seen:
         return None, None
     for name, value, other, missing in (
@@ -619,7 +653,7 @@ def _parse_dataset(
     chart_timezone = _nonempty_string(
         raw.get("chart_timezone", "UTC"), f"{path}.chart_timezone", issues
     )
-    trade_start_ms = _unix_milliseconds(raw, "trade_start_ms", path, issues)
+    trade_start_ms = _moment(raw, "trade_start_ms", path, issues)
     window_start_ms, window_end_ms = _parse_window(raw, trade_start_ms, path, issues)
     has_finer = "aux_security_feed" in raw
     if has_finer != ("aux_security_input_tf" in raw):
@@ -1326,8 +1360,8 @@ def _parse_walk_forward(value: Any, issues: list[ValidationIssue]) -> WalkForwar
             if raw.get("gap") is None
             else _parse_walk_length(raw, "gap", path, issues, least=0)
         ),
-        start_ms=_unix_milliseconds(raw, "start_ms", path, issues),
-        end_ms=_unix_milliseconds(raw, "end_ms", path, issues),
+        start_ms=_moment(raw, "start_ms", path, issues),
+        end_ms=_moment(raw, "end_ms", path, issues),
         warmup_bars=_parse_warmup_bars(raw, "warmup_bars", path, issues),
         train_warmup_bars=_parse_warmup_bars(raw, "train_warmup_bars", path, issues),
     )

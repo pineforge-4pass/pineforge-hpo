@@ -63,6 +63,9 @@ const char* walk_forward_help() {
            "  --wf-start-ms MS            use the price file from this time on (default: all)\n"
            "  --wf-end-ms MS              use it up to this time; it counts as complete up to\n"
            "                              there, so the last test may end after its last bar\n"
+           "  Both accept UTC dates and Unix times as for --trade-start-ms. The end is\n"
+           "  exclusive. For a session opening the evening before, give its opening time,\n"
+           "  for example 2024-06-30T22:00. Bars count by their opening.\n"
            "  --wf-warmup-bars N          chart bars before a test that only warm the strategy up\n"
            "                              (default: every one that there is)\n"
            "  --wf-train-warmup-bars N    the same before a training window (default: 0)\n"
@@ -90,9 +93,9 @@ WalkOptions parse_walk_options(int argc, char** argv) {
         else if (option == "--wf-gap")
             out.request.gap = parse_walk_length(value(), option, true);
         else if (option == "--wf-start-ms")
-            out.request.start_ms = parse_i64(value(), option);
+            out.request.start_ms = parse_moment(value(), option, out.start_iso);
         else if (option == "--wf-end-ms")
-            out.request.end_ms = parse_i64(value(), option);
+            out.request.end_ms = parse_moment(value(), option, out.end_iso);
         else if (option == "--wf-warmup-bars")
             out.warmup_bars = parse_warmup(value(), option);
         else if (option == "--wf-train-warmup-bars")

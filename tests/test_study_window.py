@@ -164,6 +164,26 @@ class StudyWindowTests(unittest.TestCase):
         self.assertTrue(result.stdout)
         self.assertEqual(result.stdout, rows.read_bytes())
 
+    def test_formatted_window_continues_as_milliseconds(self) -> None:
+        start, end = self.june_prices()
+        dates = ("--window-start-ms", "2024-06-01", "--window-end-ms", "2024-07-01T00:00")
+        millis = ("--window-start-ms", start, "--window-end-ms", end)
+        whole = self.study(*millis)
+        self.assertEqual(len(whole["trials"]), 4)
+        parent = self.kept("formatted.json", *dates, "--max-trials", 2)
+        saved = json.loads(parent.read_text())["applied_runtime"]["window"]
+        self.assertEqual(saved, {"start_ms": start, "end_ms": end})
+        rest = self.study(*millis, "--max-trials", 2, "--warm-start", parent)
+        self.assertEqual(rest["trials"], whole["trials"][2:])
+        folder = self.root / "formatted"
+        self.study(*millis, "--max-trials", 2, "--study-dir", folder)
+        self.study(*dates, "--max-trials", 2, "--study-dir", folder)
+        rows = self.root / "reference.jsonl"
+        self.study(*millis, "--trials-file", rows)
+        result = subprocess.run([NATIVE, "study", "export", folder], capture_output=True, check=True)
+        self.assertTrue(result.stdout)
+        self.assertEqual(result.stdout, rows.read_bytes())
+
     def test_far_end_survives_continuation(self) -> None:
         end = (1 << 63) - 1
         bounds = ("--window-start-ms", START, "--window-end-ms", end)
@@ -179,7 +199,8 @@ class StudyWindowTests(unittest.TestCase):
 
     def test_mixed_window_order_after_conversion(self) -> None:
         start, end = self.june_prices()
-        for left, right in ((20240701, start), (end, 20240601)):
+        for left, right in ((20240701, start), (end, 20240601),
+                            ("2024-07-01T00:00", "2024-06-01")):
             with self.subTest(left=left, right=right):
                 run = self.run_native("--window-start-ms", left, "--window-end-ms", right)
                 self.assertNotEqual(run.returncode, 0)
@@ -230,6 +251,10 @@ class StudyWindowTests(unittest.TestCase):
              f"--window-start-ms {END} must lie before --window-end-ms {START}"),
             (("--window-start-ms", "June", "--window-end-ms", END), usage,
              "--window-start-ms requires an integer, got `June`"),
+            (("--window-start-ms", "2024-02-30", "--window-end-ms", END), usage,
+             "--window-start-ms requires an integer, got `2024-02-30`"),
+            (("--trade-start-ms", "2024-01-12T25:00"), usage,
+             "--trade-start-ms requires an integer, got `2024-01-12T25:00`"),
             ((*WINDOW, "--trade-start-ms", START), usage,
              f"--trade-start-ms {START} can't be combined with --window-start-ms {START}"),
             (("--window-start-ms", FIRST - 9 * HOUR, "--window-end-ms", FIRST), spec,
