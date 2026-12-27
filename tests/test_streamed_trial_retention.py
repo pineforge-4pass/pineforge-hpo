@@ -499,17 +499,21 @@ class StreamedTrialRetentionTests(unittest.TestCase):
         pass_row(row, trials_completed=1_000,
                  check="raw trials-file rows equal the final array bytes; stdout equals output")
 
-    def test_04_output_alias_preserves_document(self) -> None:
+    def test_04_output_alias_refused_before_writing(self) -> None:
         shared = ROOT / "shared-output-and-trials.json"
         row = run_child("output-alias-1000", self.command(
             1_000, "--trials-file", str(shared), "--output", str(shared)),
             [PLUGIN, MANIFEST, CSV], outputs=[shared])
-        self.completed_document(row, 1_000)
-        stdout = Path(row["stdout"])
-        list_paths("output alias read", [shared, stdout])
-        self.assertEqual(shared.read_bytes(), stdout.read_bytes())
-        pass_row(row, trials_completed=1_000,
-                 check="output overwrites its trials-file path with the complete JSON")
+        self.assertEqual(row["exit_code"], 1, child_diagnostics(row))
+        stdout, stderr = list_paths("output alias refusal", [Path(row["stdout"]), Path(row["stderr"])])
+        result = json.loads(stdout.read_bytes())
+        self.assertEqual(result["failure"]["code"], "hpo_cli_usage")
+        self.assertEqual(result["failure"]["exit_code"], 1)
+        self.assertNotIn("trials", result)
+        for name in ("--output", "--trials-file", str(shared)):
+            self.assertIn(name, stderr.read_text(encoding="utf-8"))
+        self.assertFalse(shared.exists())
+        pass_row(row, check="neither writer opened the shared destination")
 
     def test_05_spool_failures_are_typed_refusals(self) -> None:
         missing = ROOT / "missing-spool-directory"

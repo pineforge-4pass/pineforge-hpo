@@ -44,8 +44,10 @@ The result has the warnings in `engine_warnings`:
 
 `args` has the arguments of the warnings with this code in the trial `first_trial_id`, eight at
 most. A trial counts by its last run, and one that the engine ended with an error doesn't count.
-Trials that a study took over from an older one are not in the list. Without a warning there is no
-such member. A warning changes no value and no choice.
+With a complete JSON parent and `--trials-out all`, a run without a folder carries the parent's
+warning counts forward and marks the winning trial across both parts. Rows alone and binary
+history have no warning counts. Trials taken over when starting a folder are not in its list.
+Without a warning there is no such member. A warning changes no value and no choice.
 
 `study.json` of a study in a folder and `study info` have the same list for all parts together, with
 its numbers as texts. In a walk-forward `study.json` has the warnings of a window's search, and

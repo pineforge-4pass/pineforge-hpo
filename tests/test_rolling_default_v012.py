@@ -28,6 +28,9 @@ import sys
 import tempfile
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from scoring_wire import scoring_line
+
 
 NATIVE = Path(sys.argv.pop(1)).resolve()
 BASELINE_PATH = Path(sys.argv.pop(1))
@@ -105,6 +108,9 @@ class DefaultUnchangedTests(unittest.TestCase):
         self.assertEqual(count, 1, "the result must record its version exactly once")
         replaced, count = STRATEGIES_LINE.subn(b"", replaced)
         self.assertEqual(count, int(names_builds), "lines that name the builds of the strategy")
+        scoring = scoring_line(PLUGIN, self.csv, timezone="Asia/Taipei", fixed={"BatchPrefixTest": "1"})
+        self.assertEqual(replaced.count(scoring), int(names_builds))
+        replaced = replaced.replace(scoring, b"")
         return replaced
 
     def test_the_two_binaries_are_different_builds(self) -> None:

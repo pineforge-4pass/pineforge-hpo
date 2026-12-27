@@ -140,6 +140,12 @@ WalkOptions parse_walk_options(int argc, char** argv) {
             "--window-plan FILE and --window-plan-sha256 HEX");
     if (out.planner_sha256.empty())
         usage_error("--window-plan needs --window-plan-sha256");
+    out.study.walk_directory = out.folder;
+    out.study.walk_planner = out.planner;
+    if (out.request.mode != WalkMode::Anchored)
+        out.study.walk_modes.emplace_back("rolling");
+    if (out.request.mode != WalkMode::Rolling)
+        out.study.walk_modes.emplace_back("anchored");
     return out;
 }
 

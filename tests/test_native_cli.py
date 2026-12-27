@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import csv as csv_module
 import hashlib
 import json
@@ -68,6 +69,67 @@ def invoke(
         *extra,
     ]
     return subprocess.run(command, text=True, capture_output=True, check=False, env=env)
+
+
+def test_output_inputs(native: Path, plugin: Path, csv: Path) -> None:
+    root = csv.parent / "output-inputs"
+    root.mkdir()
+    prices = root / "year.csv"
+    prices.write_bytes(csv.read_bytes())
+    original = prices.read_bytes()
+    hard = root / "linked.csv"
+    hard.hardlink_to(prices)
+    link = root / "prices"
+    link.symlink_to(prices.name)
+    foreign = root / "foreign.csv"
+    foreign.write_bytes(original)
+    index = root / "index.json"
+    index.write_text(json.dumps({"symbols": {"B": {"feeds": {"1": foreign.name}}}}))
+    result = root / "result.json"
+    rows = root / "trials.jsonl"
+    distinct = invoke(native, plugin, prices, "--output", str(result), "--trials-file", str(rows))
+    require(distinct.returncode == 0, distinct.stderr)
+    require(json.loads(result.read_bytes())["trials"] == [json.loads(rows.read_bytes())],
+            "separate destinations did not receive the trial")
+    for target, option, extra in (
+        (prices, "--output", []), (link, "--trials-file", []), (hard, "--scheduler-stats", []),
+        (foreign, "--output", ["--symbol-feeds", str(index)]),
+        (foreign, "--output", ["--symbol-feeds", str(index), "--study-dir", str(root / "parts"),
+                                "--trials-file", str(root / "new.jsonl")]),
+        (index, "--trials-file", ["--symbol-feeds", str(index)]),
+        (foreign, "--output", ["--aux-security-feed", str(foreign), "--aux-security-input-tf", "15S"]),
+        (result, "--output", ["--trials-file", str(result)]),
+    ):
+        before = {p.name: p.read_bytes() for p in root.iterdir()}
+        done = invoke(native, plugin, prices, *extra, option, str(target))
+        require(set(root.iterdir()) == {root / name for name in before},
+                f"{option} created files before refusing {target}")
+        require(all((root / name).read_bytes() == data for name, data in before.items()),
+                f"{option} overwrote an input or output: {target}")
+        require(done.returncode == 1 and json.loads(done.stdout)["failure"]["code"] == "hpo_cli_usage"
+                and option in done.stderr and str(target) in done.stderr, done.stderr)
+    spec = root / "study.json"
+    script = root / "strategy.pine"
+    script.write_text("// source retained for later studies\n")
+    spec.write_text(json.dumps({
+        "strategies": [{"source": script.name, "search_space": {
+            "Length": {"kind": "integer", "low": 14, "high": 14}}}],
+        "datasets": [{"ohlcv": prices.name}],
+        "objective": {"kind": "expression", "direction": "maximize",
+                      "expression": "metrics.all.net_profit"},
+    }))
+    encoded = root / "history.bin"
+    encode = [native, "warm-encode", "--input", result, "--spec", spec, "--output"]
+    done = subprocess.run([*encode, encoded], capture_output=True, text=True, check=False)
+    require(done.returncode == 0 and encoded.stat().st_size > 0, done.stderr)
+    for target in (spec, result, hard, script):
+        before = {p.name: p.read_bytes() for p in root.iterdir()}
+        done = subprocess.run([*encode, target], capture_output=True, text=True, check=False)
+        require({p.name: p.read_bytes() for p in root.iterdir()} == before,
+                f"warm-encode changed the study's files for {target}")
+        require(done.returncode == 1 and
+                json.loads(done.stdout)["failure"]["code"] == "hpo_cli_usage" and
+                str(target) in done.stderr, done.stderr)
 
 
 def test_binary_chart(native: Path, plugin: Path, csv: Path) -> None:
@@ -636,6 +698,50 @@ def test_study_limits_wrapper(native: Path, plugin: Path, csv: Path) -> None:
             f"study {name} did not write the result it printed",
         )
         return json.loads(completed.stdout)
+
+    # Keep a writer open between the native rows and the wrapper's final document.
+    spec = fixture / "stream.json"
+    spec.write_text(json.dumps({
+        **study, "sampler": {**study["sampler"], "trials": 1},
+        "execution": {"workers": 1, "isolation": "threads", "batch_size": 1},
+    }))
+
+    def one_trial(entry: str, destination: Path) -> subprocess.CompletedProcess[str]:
+        both = ["--output", str(destination), "--trials-file", str(destination)]
+        if entry == "native":
+            return invoke(native, plugin, csv, *both)
+        return subprocess.run(
+            [sys.executable, "-m", "pineforge_hpo.cli", "run", str(spec),
+             "--native", str(runner), *both],
+            capture_output=True, text=True, env=environment, check=False,
+        )
+
+    pipe = fixture / "stream"
+    os.mkfifo(pipe)
+    failures = []
+    for entry in ("native", "python"):
+        fd = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK)
+        os.set_blocking(fd, True)
+        with os.fdopen(fd, "rb") as reader, ThreadPoolExecutor(1) as pool:
+            with pipe.open("wb"):
+                received = pool.submit(reader.read)
+                done = one_trial(entry, pipe)
+            data = received.result().decode()
+        if done.returncode:
+            failures.append(f"{entry}: {done.stderr}")
+            continue
+        require(pipe.is_fifo(), f"{entry} replaced the pipe")
+        require(done.stdout and data.endswith(done.stdout), f"{entry} lost the final document")
+        row = json.loads(data[:-len(done.stdout)])
+        require(json.loads(done.stdout)["trials"] == [row], f"{entry} lost the trial")
+    require(not failures, "\n".join(failures))
+    nowhere = Path(os.devnull)
+    # A faulty writer that may write into the device's folder would take the device away.
+    for entry in ("native",) if os.access(nowhere.parent, os.W_OK) else ("native", "python"):
+        done = one_trial(entry, nowhere)
+        require(done.returncode == 0, f"{entry} with both outputs on {nowhere}: {done.stderr}")
+        require(len(json.loads(done.stdout)["trials"]) == 1, f"{entry} lost the trial")
+        require(nowhere.is_char_device(), f"{entry} replaced {nowhere}")
 
     free = run("free", 0, 0)
     require(
@@ -1273,6 +1379,7 @@ def main() -> int:
             encoding="utf-8",
         )
 
+        test_output_inputs(native, plugin, csv)
         test_binary_chart(native, plugin, csv)
         test_recorded_space_bound(native, plugin, csv)
         test_recorded_space_bound_wrapper(native, plugin, csv)

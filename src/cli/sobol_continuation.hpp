@@ -580,7 +580,8 @@ inline SobolAdmission admit_sobol_parent(const std::filesystem::path& path,
                                          const Json& recorded_space,
                                          const SobolDescriptor& expected,
                                          std::uint64_t max_trials,
-                                         const std::filesystem::path& output = {}) {
+                                         const std::filesystem::path& output = {},
+                                         bool* feed_difference = nullptr) {
     using namespace sobol_refusal;
     using namespace sobol_detail;
     try {
@@ -726,7 +727,8 @@ inline SobolAdmission admit_sobol_parent(const std::filesystem::path& path,
         auto builds = parent_builds(document, parent, first_index, all_ids);
 
         // (4) Generic validation (space, objective, symbol feeds, statuses, parameters).
-        auto history = admit_json_parent(std::move(parsed), path, space, recorded_space);
+        auto history = admit_json_parent(std::move(parsed), path, space, recorded_space,
+                                         nullptr, feed_difference);
         if (history.size() != all_ids.size() || history.next_id != next_index)
             sobol_refuse(kCounts);
 

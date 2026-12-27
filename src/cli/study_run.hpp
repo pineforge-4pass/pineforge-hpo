@@ -168,20 +168,12 @@ inline const char* distribution_word(pf_magnifier_distribution_t distribution) {
 // can be another one in every part: workers, time limits, outputs, how many best rows, patience.
 // A member that is new in a later version may stand here only where it isn't at its default.
 // Otherwise every older study would count as one with other settings.
-inline detail::Json study_identity(const cli::PreparedStudy& prepared) {
+inline detail::Json study_identity(const cli::PreparedStudy& prepared, detail::Json out) {
     using detail::Json;
     const auto& options = prepared.options;
-    const auto& configuration = prepared.configuration;
     const bool rolling = options.schedule == "rolling";
-    auto out = detail::object_json();
     const auto add = [&](const char* name, Json value) {
         out.members[name] = short_json(std::move(value));
-    };
-    const auto values = [](const ParameterValues& map) {
-        auto list = detail::object_json();
-        for (const auto& [name, value] : map)
-            list.members[name] = Json::string(value);
-        return list;
     };
 
     // Which random number belongs to which parameter depends on the order of declaration.
@@ -246,6 +238,30 @@ inline detail::Json study_identity(const cli::PreparedStudy& prepared) {
     }
     add("pruner", std::move(pruner));
     add("pbo_blocks", decimal_json(options.pbo_blocks));
+    Json older;
+    if (options.warm_history) {
+        older = detail::object_json();
+        older.members["sha256"] = Json::string(options.warm_history->source_digest());
+        older.members["trials"] = decimal_json(options.warm_history->size());
+    }
+    add("warm_start", std::move(older));
+    return out;
+}
+
+inline detail::Json scoring_settings(const cli::PreparedStudy& prepared, const DatasetView& bars) {
+    using detail::Json;
+    const auto& options = prepared.options;
+    const auto& configuration = prepared.configuration;
+    auto out = detail::object_json();
+    const auto add = [&](const char* name, Json value) {
+        out.members[name] = short_json(std::move(value));
+    };
+    const auto values = [](const ParameterValues& map) {
+        auto list = detail::object_json();
+        for (const auto& [name, value] : map)
+            list.members[name] = Json::string(value);
+        return list;
+    };
     auto policy = detail::object_json();
     policy.members["division_by_zero"] = Json::string(
         options.evaluation_policy.division_by_zero == DivisionByZeroPolicy::Reject ? "reject"
@@ -255,7 +271,6 @@ inline detail::Json study_identity(const cli::PreparedStudy& prepared) {
                                                                                : "allow");
     add("evaluation_policy", std::move(policy));
 
-    const auto& bars = *prepared.dataset;
     auto chart = detail::object_json();
     chart.members["bars"] = decimal_json(bars.size());
     chart.members["sha256"] =
@@ -308,14 +323,15 @@ inline detail::Json study_identity(const cli::PreparedStudy& prepared) {
     magnifier.members["distribution"] =
         Json::string(distribution_word(configuration.magnifier_distribution));
     add("bar_magnifier", std::move(magnifier));
+    return out;
+}
 
-    Json older;
-    if (options.warm_history) {
-        older = detail::object_json();
-        older.members["sha256"] = Json::string(options.warm_history->source_digest());
-        older.members["trials"] = decimal_json(options.warm_history->size());
-    }
-    add("warm_start", std::move(older));
+inline detail::Json scoring_identity(const detail::Json& settings, const detail::Json& script) {
+    auto out = detail::object_json();
+    for (const auto& [name, value] : settings.members)
+        out.members[name] = detail::Json::string(detail::sha256(detail::dump_json(value)));
+    out.members.try_emplace("window", detail::Json::string(detail::sha256("null")));
+    out.members["script"] = script;
     return out;
 }
 
@@ -439,8 +455,8 @@ inline TrialLayout study_layout(const cli::PreparedStudy& prepared) {
 // Begins a study, or makes sure that this run can go on with the one in the folder and makes the
 // joins that are due. Gives the strategy of this part.
 inline detail::Json begin_part(const cli::PreparedStudy& prepared, StudyWriter& writer,
-                               const Tell& tell) {
-    auto identity = study_identity(prepared);
+                               const Tell& tell, detail::Json settings) {
+    auto identity = study_identity(prepared, std::move(settings));
     auto strategy = strategy_json(prepared);
     if (writer.study() && writer.study()->state) {
         // Whether the older study is the same was asked before anything was loaded.

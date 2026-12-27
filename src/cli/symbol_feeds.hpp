@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <deque>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <map>
 #include <optional>
@@ -40,6 +41,7 @@ struct RequestFeedLimits final {
     std::size_t max_feeds = 256;
     std::size_t max_bars_per_feed =
         static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max());
+    std::function<void(const std::filesystem::path&)> check_input = {};
 };
 
 [[noreturn]] inline void symbol_feed_error(const std::string& message) {
@@ -584,8 +586,11 @@ inline SymbolFeeds load_symbol_feeds(const Json& document, const std::filesystem
             named.emplace(timeframe, directory / feed.second.value);
         }
         std::vector<SymbolFeed> loaded;
-        for (const auto& feed : named)
+        for (const auto& feed : named) {
+            if (limits.check_input)
+                limits.check_input(feed.second);
             loaded.push_back(load_symbol_feed(feed.second, owner, feed.first, limits));
+        }
         return loaded;
     };
     for (const auto& item : symbols->members) {
@@ -667,6 +672,8 @@ inline SymbolFeeds load_symbol_feeds(const Json& document, const std::filesystem
 
 inline SymbolFeeds load_symbol_feeds(const std::filesystem::path& path,
                                      RequestFeedLimits limits = {}) {
+    if (limits.check_input)
+        limits.check_input(path);
     std::ifstream input(path, std::ios::binary);
     if (!input)
         symbol_feed_error(path.string() + ": " + std::strerror(errno));
@@ -684,7 +691,8 @@ inline SymbolFeeds load_symbol_feeds(const std::filesystem::path& path,
 
 /// Digest of plain bars: the domain with its terminating NUL, then per bar five little-endian
 /// binary64 values and the time.
-inline std::string bar_values_sha256(const Dataset& bars, const char* domain) {
+template <class Bars>
+inline std::string bar_values_sha256(const Bars& bars, const char* domain) {
     Sha256 hasher;
     hasher.update(domain, std::strlen(domain) + 1);
     std::string bytes;
@@ -783,7 +791,8 @@ inline SymbolFeeds load_symbol_feeds_spec(const std::filesystem::path& spec,
 
 /// The finer feed of the study's one dataset, or none.
 inline AuxSecurityFeed aux_security_feed_from_spec(const Json& document,
-                                                   const std::filesystem::path& spec) {
+                                                   const std::filesystem::path& spec,
+                                                   const RequestFeedLimits& limits = {}) {
     const auto* datasets = document.find("datasets");
     if (!datasets || datasets->kind != Json::Kind::Array || datasets->items.empty() ||
         datasets->items.front().kind != Json::Kind::Object)
@@ -793,6 +802,8 @@ inline AuxSecurityFeed aux_security_feed_from_spec(const Json& document,
     if (!path)
         return {};
     const auto timeframe = field(dataset, "aux_security_input_tf").text();
+    if (limits.check_input)
+        limits.check_input(spec.parent_path() / path->text());
     return {std::make_shared<const Dataset>(
                 Dataset::load_csv(spec.parent_path() / path->text(), timeframe)),
             timeframe};
@@ -803,11 +814,43 @@ inline Json space_with_symbol_feeds(const std::filesystem::path& spec,
                                    RequestFeedLimits limits = {}) {
     JsonMemberOrder order;
     const auto document = JsonParser(read_document(spec), 256 * 1024 * 1024).run(&order);
+    // warm-encode needs only the space, but must preserve the files for the next run.
+    if (limits.check_input) {
+        const auto protect = [&](const Json& owner, const char* key) {
+            if (owner.kind != Json::Kind::Object)
+                return;
+            const auto* value = owner.find(key);
+            if (!value || value->kind != Json::Kind::String || value->value.empty())
+                return;
+            const auto path = spec.parent_path() / value->value;
+            limits.check_input(path);
+            if (std::string_view(key) == "ohlcv_bin")
+                limits.check_input(path.string() + ".json");
+            if (std::string_view(key) == "artifact") {
+                limits.check_input(path.parent_path() / "manifest.json");
+                limits.check_input(path.parent_path() / "provenance.json");
+            }
+        };
+        if (const auto* strategies = document.find("strategies"))
+            for (const auto& strategy : strategies->items) {
+                protect(strategy, "source");
+                protect(strategy, "artifact");
+            }
+        if (const auto* datasets = document.find("datasets"))
+            for (const auto& dataset : datasets->items) {
+                protect(dataset, "ohlcv");
+                protect(dataset, "ohlcv_bin");
+            }
+        if (const auto* sampler = document.find("sampler");
+            sampler && sampler->kind == Json::Kind::Object)
+            if (const auto* config = sampler->find("config"))
+                protect(*config, "candidates_file");
+    }
     auto recorded = space_from_spec(document);
     const auto symbols = override_index.empty()
         ? symbol_feeds_from_spec(document, spec, limits, order)
         : load_symbol_feeds(override_index, limits);
-    const auto finer = aux_security_feed_from_spec(document, spec);
+    const auto finer = aux_security_feed_from_spec(document, spec, limits);
     if (!symbols.empty() || finer.bars)
         recorded.members["symbol_feeds"] = symbol_feeds_record(symbols, finer);
     return recorded;

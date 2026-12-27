@@ -396,6 +396,23 @@ class StudyDirTests(unittest.TestCase):
                 self.assertEqual(args, {"member": "warm_start"})
                 self.assertIn(str(other), message)
 
+    def test_part_includes_the_whole_winning_row_when_it_is_in_an_earlier_part(self) -> None:
+        lengths = (12, 20, 0, 14, 16, 21)
+        choices = [arg for length in lengths
+                   for arg in ("--categorical-int-choice", "Length", length)]
+        grid = ("--sampler", "grid", *choices)
+        first = self.part(2, *grid)
+        self.assertNotIn("best_trial", first)
+        second = self.part(3, *grid, expected=0)
+        self.assertEqual([row["trial_id"] for row in second["trials"]], [2, 3, 4])
+        self.assertEqual(second["best_trial_id"], 1)
+        self.assertEqual(second["best_value"], first["best_value"])
+        self.assertEqual(second["best_trial"], self.told("info")["best"][0])
+        self.assertEqual(second["best_trial"]["parameters"], {"Length": 20})
+        last = self.part(1, *grid)
+        self.assertEqual(last["best_trial_id"], 5)
+        self.assertNotIn("best_trial", last)
+
     def test_binary_history_keeps_missing_counts_unknown(self) -> None:
         # The first two trials include the winner. The next trial really made no trades.
         lengths = (12, 20, 0, 14, 16, 11)
@@ -563,9 +580,17 @@ class StudyDirTests(unittest.TestCase):
                 notices = [line for line in done.stderr.splitlines()
                            if line.startswith("pineforge-hpo-native: ") and
                            "engine and codegen" not in line]
-                self.assertEqual(len(notices), int(damaged), done.stderr)
-                if damaged:
-                    self.assertRegex(notices[0], r"unknown|not known|null|missing")
+                missing = ("pineforge-hpo-native: the older trials don't say which prices, "
+                           "timeframe and inputs were used")
+                warning = ("pineforge-hpo-native: Some report counts or flags in the older "
+                           "trials could not be read. The study marks those fields as unknown.")
+                self.assertCountEqual(notices, [missing] + ([warning] if damaged else []) + [
+                    'pineforge-hpo-native: best trial 2 from an earlier part: score 120.5, '
+                    'settings {"Length":20}; best new trial 4: score 116.5'
+                ])
+                self.assertEqual(part["best_trial"], self.told("info")["best"][0])
+                for field in ("trial_id", "parameters", "objective", "total_trades", "backtest"):
+                    self.assertEqual(part["best_trial"][field], saved[2][field])
 
         for name, value in (("trial_id", 0.0), ("objective", "n/a"), ("feasible", 1)):
             with self.subTest(field=name):

@@ -648,6 +648,12 @@ engine 2.0.0 gives some strategies other trades than 1.16.0: TPE would learn fro
 the new engine does not give, and grid and random would skip the combinations that the old one
 tried. The result's `strategies` names the versions.
 
+With a complete result, `run --warm-start` checks the prices, script and scoring settings
+before using the older trials. Exit 4 names what changed. Start a new study if the scores
+would no longer be comparable. Older results, trials files and binary histories lack this
+record: the runner says so and leaves that check to you. See
+"Continuation and space identity" in [StudySpec](docs/study-spec.md).
+
 `pineforge-hpo run` accepts `--trials-out all|best-k|none` and `--best-k N`
 (default 10); omitted flags preserve all-trial retention.
 
@@ -659,6 +665,13 @@ the same flag. Warm trials never appear on the progress descriptor or in the new
 trials file; trial IDs start after the parent's highest ID. Results record the source
 file SHA-256, warm counts, and a versioned `space_hash` independent of HPO versions,
 compiler identity, and dependency pins.
+
+With a JSON or JSONL parent and `--trials-out all` (the default), `best_trial_id` and
+`best_value` cover `warm_start_trials` and `trials` together. Equal scores go to the
+lower trial ID. If an earlier trial wins, the runner prints its score and settings
+and names the best new trial, if any. With a binary parent, `best-k` or `none`, a run
+without a study folder reports the best of the new trials only. Patience still starts
+anew on each `--warm-start`.
 
 Grid skips tried combinations in its original order. Random derives a deterministic
 stream from `(seed, warm trial count)` and rejects parent points. TPE restores finite

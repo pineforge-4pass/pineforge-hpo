@@ -530,11 +530,12 @@ class NoImprovementTests(unittest.TestCase):
         if result["sampler"] == "tpe":
             # The shipped CLI only exports a checkpoint after reservations drain.
             self.assertTrue(result.get("tpe_sampler_state", "").startswith("PFHTPE2\n"))
-        feasible = [row for row in result["trials"] if row["feasible"]
+        represented = result.get("warm_start_trials", []) + result["trials"]
+        feasible = [row for row in represented if row["status"] == "ok" and row["feasible"]
                     and row["objective"] is not None and math.isfinite(row["objective"])]
         if feasible:
-            best = (max if direction == "maximize" else min)(
-                feasible, key=lambda row: row["objective"])
+            sign = -1 if direction == "maximize" else 1
+            best = min(feasible, key=lambda row: (sign * row["objective"], row["trial_id"]))
             self.assertEqual((result["best_trial_id"], result["best_value"]),
                              (best["trial_id"], best["objective"]))
 
@@ -913,6 +914,22 @@ class NoImprovementTests(unittest.TestCase):
                             identity = encoded
                         self.assertEqual(encoded, identity)
 
+    def delay_comparison(self, directory, artifact):
+        # Different injected delays must change exactly the fixed-input digest.
+        # Check it against the actual invocation before comparing every other byte.
+        argv = json.loads((directory / "command.json").read_bytes())
+        fixed = {argv[i + 1]: argv[i + 2] for i, word in enumerate(argv)
+                 if word == "--fixed-input"}
+        self.assertIn("SequenceDelayMs", fixed)
+        encoded = json.dumps(fixed, sort_keys=True, separators=(",", ":")).encode()
+        digest = hashlib.sha256(encoded).hexdigest()
+        stdout = (directory / "stdout").read_bytes()
+        self.assertEqual(json.loads(stdout)["scoring_identity"]["fixed_inputs"], digest)
+        field = f'"fixed_inputs":"{digest}"'.encode()
+        self.assertEqual(stdout.count(field), 1)
+        return (stdout.replace(field, b'"fixed_inputs":"<verified>"', 1),
+                (directory / "progress.jsonl").read_bytes(), (directory / artifact).read_bytes())
+
     def test_workers_repeats_and_delay_permutations(self):
         for sampler in ("grid", "random", "tpe", "dlib_global"):
             for lag in (0, 1):
@@ -924,8 +941,7 @@ class NoImprovementTests(unittest.TestCase):
                             actual = self.run_cli(sampler=sampler, lag=lag, workers=workers,
                                                   budget=48, patience=9, delay=delay)
                             self.assert_stopped_prefix(reference, actual, 9, 4, lag)
-                            current = tuple((actual[1] / name).read_bytes() for name in
-                                            ("stdout", "progress.jsonl", "trial-array"))
+                            current = self.delay_comparison(actual[1], "trial-array")
                             if identity is None:
                                 identity = current
                             self.assertEqual(current, identity)
@@ -945,8 +961,7 @@ class NoImprovementTests(unittest.TestCase):
                             self.assertGreater(actual[0]["trials_completed"], 1000)
                             self.assertEqual(checkpoint_mode(actual[0]),
                                              "bounded" if history else "full")
-                            current = tuple((actual[1] / name).read_bytes() for name in
-                                            ("stdout", "progress.jsonl", "checkpoint"))
+                            current = self.delay_comparison(actual[1], "checkpoint")
                             if identity is None:
                                 identity = current
                             self.assertEqual(current, identity)
@@ -992,7 +1007,13 @@ class NoImprovementTests(unittest.TestCase):
         actual = self.run_cli(score=scores, budget=16, patience=3,
                               warm=parent_path / "final.json")
         self.assert_stopped_prefix(reference, actual, 3, 4, 0)
-        self.assertLess(actual[0]["best_value"], parent["best_value"])
+        self.assertLess(max(row["objective"] for row in actual[0]["trials"] if row["feasible"]),
+                        parent["best_value"])
+        self.assertEqual(actual[0]["best_trial_id"], parent["best_trial_id"])
+        self.assertEqual(actual[0]["best_value"], parent["best_value"])
+        self.assertEqual((actual[1] / "stderr").read_text().splitlines(), [
+            'pineforge-hpo-native: best trial 0 from an earlier part: score 1000, '
+            'settings {"Length":0}; best new trial 12: score 20'])
         self.assertEqual(actual[0]["trials"][:2], reference[0]["trials"][:2])
         for sampler in ("random", "tpe"):
             parent, parent_path = self.run_cli(sampler=sampler, budget=16)
@@ -1010,6 +1031,38 @@ class NoImprovementTests(unittest.TestCase):
                     points = {row["parameters"]["Length"] for row in parent["trials"]}
                     self.assertTrue(all(row["parameters"]["Length"] not in points
                                         for row in actual[0]["trials"]))
+
+    def test_warm_winner_survives_a_part_without_a_qualifying_trial(self):
+        settings = dict(score="error,-90,5,5,9,7,error,-44,2", direction="minimize")
+        constraint = ("--constraint", "metrics.all.net_profit >= 0")
+        parent, path = self.run_cli(*constraint, budget=4, **settings)
+        self.assertEqual([row["status"] for row in parent["trials"]],
+                         ["engine_error", "constraint_violation", "ok", "ok"])
+        child, child_path = self.run_cli(*constraint, budget=2, warm=path / "trials.jsonl",
+                                         **settings)
+        self.assertEqual((child["best_trial_id"], child["best_value"]), (2, 5))
+        self.assertEqual(child["warm_start_trials"], parent["trials"])
+        for mode in ("best-k", "none"):
+            compact, _ = self.run_cli(*constraint, "--trials-out", mode, budget=2,
+                                      warm=path / "final.json", **settings)
+            self.assertNotIn("warm_start_trials", compact)
+            self.assertEqual((compact["best_trial_id"], compact["best_value"]), (5, 7))
+        continued, continued_path = self.run_cli(*constraint, budget=2,
+                                                 warm=child_path / "final.json", **settings)
+        self.assertEqual([row["status"] for row in continued["trials"]],
+                         ["engine_error", "constraint_violation"])
+        self.assertTrue(continued["ok"])
+        self.assertEqual((continued["best_trial_id"], continued["best_value"]), (2, 5))
+        self.assertIn('settings {"Length":2}; no new trial qualified',
+                      (continued_path / "stderr").read_text())
+        failed, _ = self.run_cli(*constraint, "--fail-fast", budget=2, expected=3,
+                                 warm=child_path / "final.json", **settings)
+        self.assertEqual(failed["stop_reason"], "trial_failed")
+        self.assertEqual(failed["best_trial_id"], 2)
+        improved, improved_path = self.run_cli(*constraint, budget=1,
+                                               warm=continued_path / "final.json", **settings)
+        self.assertEqual((improved["best_trial_id"], improved["best_value"]), (8, 2))
+        self.assertNotIn("best new trial", (improved_path / "stderr").read_text())
 
     def test_binary_parent_preserves_part_reset(self):
         spec = json.loads((ROOT / "examples/single_strategy/study.json").read_text())
@@ -1036,6 +1089,9 @@ class NoImprovementTests(unittest.TestCase):
             self.assertEqual(child["warm_start_model"], "restored_sampler_state")
             self.assertEqual(child["early_stop"]["trigger_trial_id"],
                              parent["trials_completed"] + 5)
+            self.assertEqual(child["best_value"], parent["best_value"])
+            self.assertEqual(child["best_trial_id"], child["trials"][0]["trial_id"]
+                             if warm == binary else parent["best_trial_id"])
             outputs.append((path / "trial-array").read_bytes())
         self.assertEqual(*outputs)
 

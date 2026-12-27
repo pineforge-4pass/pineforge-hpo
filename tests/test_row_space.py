@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 
+from scoring_wire import scoring_line
 from test_native_cli import invoke
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -92,6 +93,8 @@ class RowSpaceTests(unittest.TestCase):
             b'"space_hash_version":1}'
         )
         expected = (ROOT / "tests/fixtures/row-space-full.json.in").read_bytes()
+        expected = expected.replace(b"@SCORING_LINE@\n",
+                                    scoring_line(PLUGIN, self.csv, timezone="Asia/Taipei"))
         expected = expected.replace(
             b"@SPACE_HASH@", hashlib.sha256(canonical).hexdigest().encode("ascii")
         ).replace(

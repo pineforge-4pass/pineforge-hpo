@@ -5,8 +5,8 @@ configuration and artifact-build bridge. This site documents the public API,
 the executable StudySpec contract, and the design decisions behind the native
 samplers.
 
-> **Project status:** `0.x` alpha. The public interfaces are usable, but source
-> and binary compatibility are not guaranteed until a `1.0` release.
+> **Project status:** alpha. The public interfaces are usable, but source
+> and binary compatibility are not guaranteed.
 
 ## Start here
 
@@ -152,6 +152,7 @@ Flags of the native `run`. A row says so when a study file or the Python `run` s
 | `--record-metric PATH` | Repeatable extra metric path, validated before the first trial. Keys preserve expression spelling, including aliases, and unavailable values are `null`. |
 | `--trial-timeout-seconds T` | Positive finite per-trial wall cap, starting at worker claim. On the first expiry, record one `trial_timeout`, flush progress and final JSON from terminal trials, and `_exit(3)` without joining any hung worker. Other in-flight/unstarted trials are excluded. |
 | `--study-dir DIR` | Makes `--max-trials N` new trials of the study that lies in the folder `DIR`, or begins one there. With it come `--study-commit-seconds S`, `--keep-replaced`, `--no-join`, `--accept-new-strategy` and `--tpe-history-switch never`. The Python `run` has the same options, and `prepare_run` the argument `study_dir`; a study file has none of them. See [Studies that keep their own folder](study-folder.md). |
+| Output names | Give `--output`, `--trials-file` and `--scheduler-stats` separate files. None may point to a study input, even through a link. A continued run may replace its `--warm-start` result. `warm-encode` needs an output separate from its input and study file. |
 
 Behavior change: a study with a wall cap whose in-flight trials outlast the default grace
 of 30 seconds now exits 3 with those trials recorded as timeouts; users with long trials
@@ -413,8 +414,13 @@ A continuation result adds:
 A propagated nonfinite objective is serialized as `null` and does not train TPE.
 Failed, infeasible, pruned and partial vectors count as tried; finite candidate
 policies reserve them. TPE `sampler_default` may repeat parent vectors, like live TPE.
-The existing requested/completed trial counters, `best_*`, and `trials` concern only
-the **new job**, never the parent. Coverage concerns the union of parent and new work.
+The requested/completed trial counters and `trials` concern only the **new job**.
+With `trials_out=all` and a JSON or JSONL parent, `best_trial_id` and `best_value`
+rank both `warm_start_trials` and `trials`. Only feasible `ok` trials with a finite
+score qualify. The lower trial ID wins a tie. A qualifying older trial therefore
+gives `ok: true` and exit 0 even if no new trial qualifies, unless another exit
+condition takes precedence. With binary input or `trials_out=best-k` or `none`,
+only new trials compete. Coverage concerns the union of parent and new work.
 Warm history is never re-emitted on fd 3 or into the new `--trials-file`.
 
 With `trials_out=all`, `warm_start_trials` separately preserves the full ancestor

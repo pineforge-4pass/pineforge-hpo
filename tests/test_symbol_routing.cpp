@@ -490,9 +490,9 @@ void append_little_endian(std::string& bytes, std::uint64_t value) {
         bytes.push_back(static_cast<char>((value >> shift) & 255));
 }
 
-std::string chart_values_oracle(int price, int count) {
-    constexpr char domain[] = "pineforge:hpo:chart-bars:le:v1";
-    std::string bytes(domain, sizeof(domain));
+std::string chart_values_oracle(int price, int count,
+                                std::string bytes = "pineforge:hpo:chart-bars:le:v1") {
+    bytes.push_back('\0');
     for (int index = 0; index < count; ++index) {
         const double value = price + index;
         for (const double field : {value, value, value, value, 1.0}) {
@@ -1547,6 +1547,26 @@ void timeout_mapping_guard(const Path& directory,
             "timeout integrity failure lost its dataset diagnostic");
 }
 
+// Reconstruct the scoring record from the two tape rows and the supplied library,
+// independently of the study reader, its settings encoder and the report writer.
+std::string unbound_scoring(const Path& library) {
+    const auto digest = [](const std::string& value) { return '"' + detail::sha256(value) + '"'; };
+    const std::string chart =
+        R"({"bars":"2","first_ms":0,"last_ms":60000,"sha256":")" +
+        chart_values_oracle(10, 2, "pineforge:ohlcv:barc-le:v1") + "\"}";
+    const auto empty = digest("null");
+    const auto magnifier = R"({"distribution":"triangle","on":true,"samples":6})";
+    const auto policy = R"({"division_by_zero":"reject","non_finite":"reject"})";
+    return "{\"bar_magnifier\":" + digest(magnifier) + ",\"chart_bars\":" + digest(chart) +
+        ",\"chart_timezone\":" + digest("\"\"") + ",\"evaluation_policy\":" + digest(policy) +
+        ",\"finer_bars\":" + empty + ",\"fixed_inputs\":" + digest("{}") +
+        ",\"input_timeframe\":" + digest("\"1\"") +
+        ",\"script\":{\"library_sha256\":" + digest(read(library)) + "},\"script_timeframe\":" +
+        digest("\"5\"") + ",\"session_calendar\":" + digest("[]") +
+        ",\"strategy_overrides\":" + digest("{}") + ",\"symbol_facts\":" + digest("{}") +
+        ",\"symbol_feeds\":" + empty + ",\"trade_start\":" + empty + ",\"window\":" + empty + "}";
+}
+
 void unbound_bytes(const Path& directory, const Path& existing_plugin) {
     std::filesystem::create_directories(directory);
     const auto csv = directory / "bars.csv";
@@ -1586,6 +1606,7 @@ void unbound_bytes(const Path& directory, const Path& existing_plugin) {
             "  \"sampler_implementation\": \"pineforge_grid_v2_finite\",\n"
             "  \"ok\": true,\n"
             "  \"artifact_key\": \"\",\n"
+            "  \"scoring_identity\": " + unbound_scoring(existing_plugin) + ",\n"
             "  \"sampler\": \"grid\",\n"
             "  \"candidate_policy\": \"sampler_default\",\n"
             "  \"candidate_policy_implementation\": \"sampler_default\",\n"
