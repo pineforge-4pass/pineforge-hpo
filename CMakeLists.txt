@@ -287,7 +287,7 @@ pfh_return_stats_identity(
 # core units that can supply the linker's copy of a shared inline helper (tpe_sampler.cpp and
 # search_space.cpp: a deliberate, conservative coupling to those two units, whose own options and
 # the TPE checkpoint identity stay as they are), the bytes of both compiler drivers and the
-# project headers. See docs/internal/sobol-identity.md and docs/internal/methods-g1-wire.md.
+# project headers. See docs/internal/sobol-identity.md.
 # Keep this block after every change to the compiler flags and after the targets it names exist;
 # the marker lines let tests/test_sobol_identity.py cut it out for a Sobol-free baseline.
 #

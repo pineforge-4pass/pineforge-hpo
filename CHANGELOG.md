@@ -143,9 +143,26 @@
   the result of a search that took less than a second came first.
 - `pineforge-hpo run` prints its closing messages even when a program reading the result closes
   the pipe early. Before, a command such as `head` could hide the final warning count.
-- A price file with times in seconds, microseconds or nanoseconds is refused with the way out,
-  including files with finer bars or those of another symbol. Before, the script got wrong dates.
-  For C++ callers, `Dataset::load_csv()` takes the timeframe of the bars as well.
+- A price file may have its times in seconds, microseconds or nanoseconds, or as UTC dates in
+  digits, `20240112` or `20240112093000`. That also goes for finer bars and for those of another
+  symbol, and for a file whose newer part changes to such a unit. One line says as what the times
+  were read. Before, they counted as milliseconds without a word: the script got dates of 1970 or
+  far ahead, and every rule on days or hours went wrong. A time that fits no unit still counts as
+  milliseconds; the screen and `read_first` at the top of the result name it now. For C++ callers,
+  `Dataset::load_csv()` takes the timeframe of the bars as well, `Dataset` gains `time_notice()` and
+  `time_warning()`, and `SymbolFeed` gains the same two texts.
+- A search and a walk-forward say it, before the first trial and in `read_first`, when nobody told the
+  trading hours of a market that closes. Its days, weeks and sessions are counted as if it never
+  closed then, and with the hours told another setting can win. The price file itself shows that
+  the market closes; for one that trades around the clock nothing is said.
+- Whoever goes on with trials of 2.0.2 by `--warm-start` hears it if that version read the inputs
+  otherwise: the times of the prices, or the ticker. Their scores don't belong beside the new ones.
+- A timeframe may be written as exchanges do, `1h`, `15m`, `1d` or `1w`, and one line says as what it
+  was taken. Before, every trial failed, and the reason stood in the result file alone.
+- If the `--syminfo` file names no `ticker`, `syminfo.ticker` is what stands behind the colon of its
+  `tickerid`, as in a single backtest. Before, a search left it at `UNKNOWN`, so a script that
+  decides by its ticker traded otherwise in the search than in the backtest. Run such a search
+  again.
 - `trade_start_ms`, both window bounds and the walk-forward's `start_ms` and `end_ms`
   accept a date such as `20251201` at midnight UTC, even outside the price file. You can
   also give `2025-12-01`, `2025-12-01T09:30`, `2025-12-01T09:30:17Z` or `20251201093017`.

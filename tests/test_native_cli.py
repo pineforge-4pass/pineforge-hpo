@@ -1350,8 +1350,8 @@ def symbol_facts_case(case: str, native: str, plugin: str, output: str) -> None:
         }
         expected = (
             "qty_step mincontract series_origin_ms country=TW session_kind=regular "
-            "regular_hours=0845-1345:23456 tickerid=TEST:DEMO type=futures ticker=DEMO "
-            "currency=USD country=US shares=5 zeta alpha flag mintick timezone "
+            "regular_hours=0845-1345:23456 tickerid=TEST:DEMO ticker=DEMO type=futures "
+            "ticker=DEMO currency=USD country=US shares=5 zeta alpha flag mintick timezone "
             "correction 20291224 0845-1200 correction 20291231  "
             "holiday 20291225 holiday 20300101 "
         )

@@ -130,6 +130,9 @@ struct Options {
     detail::Json strategies;
     detail::Json script_identity;
     detail::Json scoring_identity;
+    OwnWarnings own_warnings;
+    // What an older version made of these inputs, for a user who goes on with its trials.
+    std::string unlike_older_trials;
     std::string input_timeframe;
     std::string script_timeframe;
     std::string chart_timezone;

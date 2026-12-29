@@ -315,6 +315,8 @@ PF_API pf_strategy_t strategy_create(const char*) { return new Strategy; }
 PF_API void strategy_free(pf_strategy_t strategy) { delete static_cast<Strategy*>(strategy); }
 
 PF_API void strategy_set_chart_timezone(pf_strategy_t, const char*) {}
+PF_API void strategy_set_syminfo_session(pf_strategy_t, const char*) {}
+PF_API void strategy_set_syminfo_timezone(pf_strategy_t, const char*) {}
 PF_API void strategy_set_input(pf_strategy_t strategy, const char* name, const char* value) {
     of(strategy).inputs[name] = value;
 }

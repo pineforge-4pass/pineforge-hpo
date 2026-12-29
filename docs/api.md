@@ -165,7 +165,7 @@ must pass a larger `--wall-grace-seconds`.
 | `qty_step` | Finite number above zero, or `null` | The step that order quantities are cut to, applied as the metadata key `qty_step`. |
 | `mincontract` | Finite number above zero, or `null` | The smallest tradable quantity (TradingView `syminfo.mincontract`), applied as the metadata key `mincontract`. Without a `qty_step`, the engine also cuts order quantities to it. |
 | `series_origin_ms` | Integer above zero, or `null` | The first bar of the reference series; see below. |
-| `country`, `session_kind`, `regular_hours`, `extended_hours`, `tickerid`, `pro_name` | Text or `null`; `session_kind` is `regular` or `extended` | The `syminfo` texts of these names. `session_kind` is what `syminfo.session` reads. |
+| `country`, `session_kind`, `regular_hours`, `extended_hours`, `tickerid`, `pro_name` | Text or `null`; `session_kind` is `regular` or `extended` | The `syminfo` texts of these names. `session_kind` is what `syminfo.session` reads. Without a text `ticker` in the file, `syminfo.ticker` is what stands behind the first colon of `tickerid`. |
 | any other name | Text or number | Another field of the market, such as `type`, `currency` or `employees`, in the file's order: a text through `strategy_set_syminfo_string`, a number as the metadata key of its name. `null`, `true`, `false`, an empty text, a list and an object set nothing. |
 | `_pineforge_runner_syminfo` | Object with `type` and `strings`, an object of texts | Further `syminfo` texts. One of the same name as a member above replaces it. |
 | `syminfo_metadata` | Object of numbers | Each number is applied as the metadata key of its name. `qty_step` and `mincontract` in here, and values that are no number, are left out. |

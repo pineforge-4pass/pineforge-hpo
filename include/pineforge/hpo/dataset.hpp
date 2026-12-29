@@ -55,8 +55,9 @@ public:
     /// fields are supported. A volume may be `nan`, in any letter case, as in the engine's own
     /// report. The result contains at least one bar.
     ///
-    /// Times in seconds, microseconds or nanoseconds are refused. @p timeframe is that of the
-    /// bars; without it, seconds are known only between bars of a minute, an hour or a day.
+    /// Times in seconds, microseconds or nanoseconds, and UTC dates written as `yyyymmdd` or
+    /// `yyyymmddhhmmss`, are converted to milliseconds; #time_notice says so. @p timeframe is that
+    /// of the bars, which helps to tell seconds from the milliseconds of made-up bars.
     /// @throws std::runtime_error when the file cannot be read or its CSV data is invalid.
     /// @throws std::invalid_argument when parsed bars violate Dataset invariants.
     static Dataset load_csv(const std::filesystem::path& path, const std::string& timeframe = {});
@@ -73,6 +74,8 @@ public:
     /// Symbol/tf are descriptive, not compared to the run configuration; extra keys are allowed.
     /// Copies share ownership of the mapping and its open descriptor until the last is freed.
     /// Publish files by write-then-rename, never by rewriting or truncating a mapped file.
+    /// Bars whose times aren't milliseconds are converted by the rules of #load_csv. The dataset
+    /// then holds a copy of them and no mapping.
     /// @throws std::runtime_error for invalid files, sidecars, bars, or a big-endian host.
     static Dataset load_bin(const std::filesystem::path& path,
                             BinaryVerification verification = BinaryVerification::Full);
@@ -85,6 +88,12 @@ public:
     std::size_t size() const noexcept { return mapped_bars_ ? mapped_count_ : bars_.size(); }
     /// Returns whether the dataset contains no bars.
     bool empty() const noexcept { return size() == 0; }
+    /// Says from what the times of the file were converted. Empty for a file in milliseconds and
+    /// for bars that came as a vector.
+    const std::string& time_notice() const noexcept { return time_notice_; }
+    /// Names the first time of the file that no unit makes one before the year 2100. It counts as
+    /// milliseconds as it stands. Empty if there is none.
+    const std::string& time_warning() const noexcept { return time_warning_; }
     /// Returns the owning vector for CSV or vector-backed input.
     /// @throws std::logic_error for mapped input; use data()/size() for either format.
     const std::vector<pf_bar_t>& bars() const;
@@ -121,6 +130,8 @@ private:
     std::shared_ptr<const MappedFile> mapped_file_;
     std::shared_ptr<const pf_bar_t> mapped_bars_;
     std::size_t mapped_count_ = 0;
+    std::string time_notice_;
+    std::string time_warning_;
 };
 
 /// @brief Immutable, non-copying range of bars retaining its Dataset owner.

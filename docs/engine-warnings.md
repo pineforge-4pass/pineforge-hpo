@@ -22,6 +22,14 @@ names:
 | bars of another symbol | `symbol_feeds` |
 | facts of the chart's symbol, such as its price step, session and time zone | the file of `--syminfo` |
 
+Two warnings come from the optimizer itself, before the first trial. They are whole sentences, so
+the screen shows them without their codes:
+
+| Code | When |
+| --- | --- |
+| `market_hours_not_told` | Neither `--syminfo` nor `--session-calendar` gives the market's hours, and the price file shows that it closes: for 24 or more of the week's 168 hours no bar covers that hour, though the file goes over each of them at least twice. A market that never closes gives no such warning, not with a hole in its file or with thin trading either. Bars longer than a day can't tell, and neither can a file whose rows are never as near to each other as the timeframe says. |
+| `price_time_unknown` | A time in a price file is none before the year 2100, in milliseconds or in another unit. It counts as milliseconds as it stands. |
+
 When the engine gives advice about an unnamed market, the runner shows it in full as soon as
 it arrives, after any settings the engine could not use. At the end the market comes first.
 Each warning gets the first sentence of the engine's advice and a count:
@@ -83,7 +91,8 @@ its numbers as texts. In a walk-forward `study.json` has the warnings of a windo
 
 Some warnings can change every figure. The engine that comes with 2.0.3 gives one of this kind,
 `bars_outside_named_hours`: bars of the chart open outside the trading hours that the search was
-given. Search and walk-forward results put such a warning ahead of every figure:
+given. The optimizer's own two are of this kind as well. Search and walk-forward results put such a
+warning ahead of every figure:
 
 ```json
 "read_first": ["..."]
@@ -98,8 +107,8 @@ screen ahead of the result.
 
 The engine's
 [public contract](https://github.com/pineforge-4pass/pineforge-engine/blob/main/docs/pages/public-contract.md)
-explains the codes. The optimizer has no list of them: what a later engine warns of comes through as
-well.
+explains the engine's codes. The optimizer has no list of them: what a later engine warns of comes
+through as well.
 
 ## A strategy with another engine inside
 
