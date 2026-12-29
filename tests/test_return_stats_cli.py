@@ -3,8 +3,8 @@
 `pineforge-hpo-return-stats/v1`), driven only through the native binary and the fake plugin.
 Usage: test_return_stats_cli.py NATIVE PLUGIN [unittest arguments].
 
-The sealed 48-stage legacy return-statistics proof recorded in CHANGELOG.md and
-docs/internal/methods-cx-wire.md covers the Python forwarding, fake-plugin CLI and
+The sealed 48-stage legacy return-statistics proof recorded in CHANGELOG.md
+covers the Python forwarding, fake-plugin CLI and
 reducer-identity integration controls on its recorded builds (the by-hand canonical-curve gate
 tests/test_return_stats_e2e.py has no recorded result in this tree), with numerical comparisons limited
 to their stated domain, scale and bounds, launcher/response-file/old-CMake cases limited to

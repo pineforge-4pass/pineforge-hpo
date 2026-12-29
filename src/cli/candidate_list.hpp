@@ -1,9 +1,7 @@
 #pragma once
 
 // Private building blocks for `--sampler candidates --candidates FILE` (format
-// `pineforge_candidates_v1`). Nothing here is wired into the CLI yet: the integration lane
-// owns main.cpp, CMake and Python. See docs/internal/methods-c-native.md for the contract,
-// the error taxonomy and the exact hooks.
+// `pineforge_candidates_v1`). The format and its limits stand in docs/study-spec.md.
 //
 // Four independent pieces:
 //   1. load_candidate_list: admission of the whole regular file, line by line, before any

@@ -1,9 +1,7 @@
 // Native fixture and refusal tests for src/cli/candidate_list.hpp.
 //
-// Written against docs/internal/methods-c-native.md and the AR pin before the header was
-// compiled. They have NOT been executed: the first build and run happens on the AWS spot
-// phase. Every digest golden below was computed independently with `shasum -a 256` from the
-// documented byte layout, not by the code under test.
+// Every digest golden below was computed independently with `shasum -a 256` from the documented
+// byte layout, not by the code under test.
 //
 // Registration for the integration lane (tests/CMakeLists.txt, next to warm_binary):
 //   add_executable(pineforge_hpo_test_candidate_list test_candidate_list.cpp)
@@ -183,7 +181,7 @@ pfh::SearchSpace zero_space() {
 }
 
 // The finite twin. A stepped real must be its exact lattice value, exactly as the importer
-// demands (docs/internal/methods-c-native.md:92-94), so a spelled -0.0 for X is refused; only
+// demands, so a spelled -0.0 for X is refused; only
 // the categorical zero Z is snapped to the declared +0.0.
 pfh::SearchSpace zero_lattice_space() {
     std::vector<pfh::Dimension> dimensions;
@@ -947,7 +945,7 @@ void signed_zero_parity_and_propagation() {
         {"Z", "0.5", 0}};
     check_parity("zero continuous", zero_space(), zero_base, zero_cases);
     // The finite twin keeps the importer's rule: a stepped real must be the exact decoded lattice
-    // value (docs/internal/methods-c-native.md:92-94 and :233-236; commit 7ca70d0, "finite
+    // value (commit 7ca70d0, "finite
     // spaces keep the importer's lattice canonicalization and refusal semantics"). A spelled
     // negative zero of X is the text "-0", not the lattice value "0", so the list and the
     // importer both refuse it; snapping would go beyond the importer's rule. The categorical Z
