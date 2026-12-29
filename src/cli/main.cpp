@@ -936,6 +936,16 @@ Options parse_options(int argc, char** argv) {
         usage_error("--verify-bin requires --ohlcv-bin");
     if (out.aux_security_path.empty() != out.aux_security_feed.input_tf.empty())
         usage_error("--aux-security-feed and --aux-security-input-tf must be set together");
+    std::set<std::string> told;
+    for (auto* timeframe :
+         {&out.input_timeframe, &out.script_timeframe, &out.aux_security_feed.input_tf}) {
+        const auto plain = pfh::detail::plain_timeframe(*timeframe);
+        if (plain != *timeframe && told.insert(*timeframe).second)
+            pfh::cli::say("Took the timeframe " + *timeframe + " as " + plain +
+                          (timeframe->back() == 'm' ? ", in minutes; a month is an M" : "") +
+                          ". For a single backtest, engine 2.0.2 and older ones need " + plain + ".");
+        *timeframe = plain;
+    }
     take_window(out, window_start_ms, window_end_ms);
     if (out.objective.empty())
         usage_error("--objective is required");
@@ -1254,7 +1264,9 @@ std::string ticker_of(const std::string& id) {
     return symbol.substr(symbol.find(':') + 1);
 }
 
-pfh::SymbolInfo read_symbol_info(const std::filesystem::path& file, bool calendar_named = false) {
+// `ticker_of_id` hears whether the ticker had to be taken out of the ID.
+pfh::SymbolInfo read_symbol_info(const std::filesystem::path& file, bool calendar_named = false,
+                                 bool* ticker_of_id = nullptr) {
     std::ifstream input(file, std::ios::binary);
     if (!input)
         throw pfh::TypedHpoError<std::invalid_argument>(
@@ -1417,8 +1429,11 @@ pfh::SymbolInfo read_symbol_info(const std::filesystem::path& file, bool calenda
             return field.field == "ticker" && std::holds_alternative<std::string>(field.value);
         });
     if (const auto* id = symbol.find("tickerid"); id && id->kind == Kind::String && !names_ticker)
-        if (const auto ticker = ticker_of(id->value); !ticker.empty())
+        if (const auto ticker = ticker_of(id->value); !ticker.empty()) {
             add_string("ticker", ticker);
+            if (ticker_of_id)
+                *ticker_of_id = true;
+        }
     const auto* runner = symbol.find("_pineforge_runner_syminfo");
     if (runner && runner->kind == Kind::Object) {
         const auto add_member = [&](const std::string& name, const pfh::detail::Json& value) {
@@ -2578,7 +2593,7 @@ TrialRecord evaluate_candidate(TrialRecord record,
                 reset_pruning_report(record);
                 return record;
             }
-            record.warnings = execution.warnings;
+            record.warnings = options.own_warnings.beside(execution.warnings);
             record.total_trades = execution.report.total_trades;
             record.closed_trades = execution.report.metrics.all.num_trades;
             record.net_profit = execution.report.net_profit;
@@ -3772,6 +3787,39 @@ const pfh::BacktestConfiguration& ContextSelector::configuration(
 
 std::unique_ptr<pfh::study::StudyWriter> open_study_folder(Options& options);
 
+// What the optimizer itself has to say on the prices and the market of a study. It says it before the
+// first trial, and every result has it.
+static void warn_of_inputs(PreparedStudy& prepared, bool ticker_of_id) {
+    auto& options = prepared.options;
+    auto& own = options.own_warnings;
+    bool converted = false;
+    const auto hear = [&](const std::string& notice, const std::string& warning) {
+        converted = converted || !notice.empty();
+        if (!warning.empty())
+            own.times += (own.times.empty() ? "" : ",") + OwnWarnings::item(kPriceTimeUnknown, warning);
+    };
+    const auto& chart = *prepared.dataset;
+    hear(chart.time_notice(), chart.time_warning());
+    if (const auto& finer = options.aux_security_feed.bars)
+        hear(finer->time_notice(), finer->time_warning());
+    if (options.symbol_feeds)
+        for (const auto& symbol : *options.symbol_feeds)
+            for (const auto& feed : symbol.feeds)
+                hear(feed.time_notice, feed.time_warning);
+    options.unlike_older_trials = unlike_older_trials(converted, ticker_of_id);
+    const auto& market = prepared.configuration.symbol_info;
+    const bool told = market && (!market->session.empty() || !market->session_calendar.empty());
+    if (!told && chart.time_warning().empty() &&
+        closes_every_week(chart.data(), chart.size(),
+                          pfh::detail::timeframe_seconds(options.input_timeframe)))
+        own.market = OwnWarnings::item(
+            kMarketHoursNotTold,
+            "Nobody told this market's trading hours and days off, so days, weeks and sessions are "
+            "counted as if it never closed. With them told another setting can win. Give \"session\", "
+            "\"timezone\" and \"session_holidays\" in the --syminfo file.");
+    prepared.warnings->say_new(own.beside({}));
+}
+
 static PreparedStudy prepare_study_inputs(
     Options options, std::unique_ptr<pfh::study::StudyWriter>* folder) {
     const auto files = run_outputs(options);
@@ -4043,9 +4091,10 @@ static PreparedStudy prepare_study_inputs(
     configuration.window = options.window;
     configuration.aux_security_feed = options.aux_security_feed.bars;
     configuration.aux_security_input_timeframe = options.aux_security_feed.input_tf;
+    bool ticker_of_id = false;
     if (!options.syminfo.empty())
         configuration.symbol_info =
-            read_symbol_info(options.syminfo, !options.session_calendar.empty());
+            read_symbol_info(options.syminfo, !options.session_calendar.empty(), &ticker_of_id);
     if (!options.session_calendar.empty()) {
         if (!configuration.symbol_info)
             configuration.symbol_info.emplace();
@@ -4053,9 +4102,12 @@ static PreparedStudy prepare_study_inputs(
             read_session_calendar(options.session_calendar);
     }
     const auto context_selector = options.context_selector;
-    return {std::move(options), std::move(space), finite_cardinality, std::move(pruner),
-            std::move(objective), std::move(constraints), std::move(recorded_metrics),
-            std::move(plugin), std::move(dataset), std::move(configuration), context_selector};
+    PreparedStudy prepared{std::move(options), std::move(space), finite_cardinality,
+                           std::move(pruner), std::move(objective), std::move(constraints),
+                           std::move(recorded_metrics), std::move(plugin), std::move(dataset),
+                           std::move(configuration), context_selector};
+    warn_of_inputs(prepared, ticker_of_id);
+    return prepared;
 }
 
 PreparedStudy prepare(Options options) {
@@ -5297,6 +5349,8 @@ void name_strategies(PreparedStudy& prepared) {
                                                          !older->scoring_identity);
         if (!note.empty())
             say(note);
+        if (!older->scoring_identity && !options.unlike_older_trials.empty())
+            say(options.unlike_older_trials);
     }
     pfh::study::add_build(options.strategies, std::move(build), older ? older->next_id : 0);
 }

@@ -193,21 +193,6 @@ std::int64_t parse_timestamp(const std::string& text, std::size_t line_number) {
     return result;
 }
 
-// How long a bar of this timeframe is, in seconds: 0 for a text that names none, which is refused
-// elsewhere.
-std::int64_t timeframe_seconds(const std::string& timeframe) {
-    std::int64_t count = 1;  // "D" is one day
-    const char* const begin = timeframe.data();
-    const std::string unit(std::from_chars(begin, begin + timeframe.size(), count).ptr);
-    const std::int64_t length = unit.empty() && !timeframe.empty() ? 60
-        : unit == "S"                                              ? 1
-        : unit == "D"                                              ? 86'400
-        : unit == "W"                                              ? 7 * 86'400
-        : unit == "M"                                              ? 31 * 86'400
-                                                                   : 0;
-    return count > 0 && count < 100'000 ? count * length : 0;
-}
-
 bool blank_line(const std::string& line) {
     return std::all_of(line.begin(), line.end(), [](unsigned char ch) {
         return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
@@ -272,7 +257,7 @@ Dataset Dataset::load_csv(const std::filesystem::path& path, const std::string& 
     }
 
     std::vector<pf_bar_t> bars;
-    detail::StampUnits units(timeframe_seconds(timeframe));
+    detail::StampUnits units(detail::timeframe_seconds(timeframe));
     std::string line;
     std::size_t line_number = 1;
     while (std::getline(input, line)) {
@@ -312,6 +297,7 @@ Dataset Dataset::load_csv(const std::filesystem::path& path, const std::string& 
     auto notice = units.notice(path.string(), bars.front().timestamp, "line");
     Dataset dataset(std::move(bars));
     dataset.time_notice_ = std::move(notice);
+    dataset.time_warning_ = units.warning(path.string(), "line");
     return dataset;
 }
 
@@ -469,27 +455,33 @@ std::pair<std::string, std::string> check_binary_sidecar(const std::filesystem::
 }
 
 // The bars of a mapped file with their times in milliseconds, or none if they are that already, and
-// what there is to say on them. The bars are in order, so the first and the last one tell whether
+// the two sentences on them. The bars are in order, so the first and the last one tell whether
 // anybody has to look at the others.
-std::pair<std::vector<pf_bar_t>, std::string> bars_in_milliseconds(
-    const std::filesystem::path& path, const pf_bar_t* bars, std::size_t count,
-    const std::string& timeframe) {
-    using detail::StampUnits;
+struct BarsInMilliseconds {
     std::vector<pf_bar_t> converted;
+    std::string notice;
+    std::string warning;
+};
+
+BarsInMilliseconds bars_in_milliseconds(const std::filesystem::path& path, const pf_bar_t* bars,
+                                        std::size_t count, const std::string& timeframe) {
+    using detail::StampUnits;
+    BarsInMilliseconds out;
     const auto last = bars[count - 1].timestamp;
     if (!StampUnits::too_late(last) &&
         !(StampUnits::beside_1970(bars->timestamp) && StampUnits::beside_1970(last)))
-        return {std::move(converted), {}};
-    StampUnits units(timeframe_seconds(timeframe));
+        return out;
+    StampUnits units(detail::timeframe_seconds(timeframe));
     for (std::size_t index = 0; index < count; ++index)
         units.add(bars[index].timestamp, index + 1);
     if (units.settle()) {
-        converted.assign(bars, bars + count);
-        for (auto& bar : converted)
+        out.converted.assign(bars, bars + count);
+        for (auto& bar : out.converted)
             bar.timestamp = units.milliseconds(bar.timestamp);
     }
-    return {std::move(converted),
-            units.notice(path.string(), units.milliseconds(bars->timestamp), "bar")};
+    out.notice = units.notice(path.string(), units.milliseconds(bars->timestamp), "bar");
+    out.warning = units.warning(path.string(), "bar");
+    return out;
 }
 
 void check_binary_records(const pf_bar_t* bars, std::size_t count) {
@@ -631,12 +623,12 @@ Dataset Dataset::load_bin(const std::filesystem::path& path, BinaryVerification 
     }
     Dataset dataset(file, std::move(mapped), static_cast<std::size_t>(count));
     dataset.verify_unchanged();
-    auto [converted, notice] =
-        bars_in_milliseconds(path, dataset.data(), dataset.size(), timeframe);
+    auto times = bars_in_milliseconds(path, dataset.data(), dataset.size(), timeframe);
     // Bars that had to be converted are a copy, and nobody reads the file again.
-    if (!converted.empty())
-        dataset = Dataset(std::move(converted));
-    dataset.time_notice_ = std::move(notice);
+    if (!times.converted.empty())
+        dataset = Dataset(std::move(times.converted));
+    dataset.time_notice_ = std::move(times.notice);
+    dataset.time_warning_ = std::move(times.warning);
     return dataset;
 }
 

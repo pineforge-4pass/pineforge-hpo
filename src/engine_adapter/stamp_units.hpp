@@ -3,6 +3,7 @@
 #include "../core/civil_calendar.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -27,6 +28,21 @@ inline std::optional<std::int64_t> civil_moment_ms(std::int64_t date, int clock)
     if (month_of_day(day) != index)
         return std::nullopt;
     return day * 86'400'000 + (hour * 3600 + minute * 60 + second) * 1000;
+}
+
+// How long a bar of this timeframe is, in seconds: 0 for a text that names none, which is refused
+// elsewhere.
+inline std::int64_t timeframe_seconds(const std::string& timeframe) {
+    std::int64_t count = 1;  // "D" is one day
+    const char* const begin = timeframe.data();
+    const std::string unit(std::from_chars(begin, begin + timeframe.size(), count).ptr);
+    const std::int64_t length = unit.empty() && !timeframe.empty() ? 60
+        : unit == "S"                                              ? 1
+        : unit == "D"                                              ? 86'400
+        : unit == "W"                                              ? 7 * 86'400
+        : unit == "M"                                              ? 31 * 86'400
+                                                                   : 0;
+    return count > 0 && count < 100'000 ? count * length : 0;
 }
 
 // The times of a price file are milliseconds since 1970. Some exchanges write microseconds, many
@@ -107,24 +123,26 @@ public:
         return stamp;
     }
 
-    // What there is to say on the times of this file, or nothing. `first` is the first opening in
-    // milliseconds, and `row` the word for a row.
+    // Says from what the times of the file `name` were converted, or nothing. `first` is the first
+    // opening in milliseconds, and `row` the word for a row.
     std::string notice(const std::string& name, std::int64_t first, const char* row) const {
         const auto unit = whole_ != Unit::milliseconds ? whole_ : large_;
-        std::string text;
-        if (unit != Unit::milliseconds) {
-            text = "Converted the times of " + name + " (" + word(unit);
-            if (whole_ == Unit::milliseconds && large_row_ != first_row_)
-                text += " from " + std::string(row) + ' ' + std::to_string(large_row_) + " on";
-            text += ") to milliseconds. The first bar opens at " + utc(first) +
-                    ". For a single backtest, engine 2.0.2 and older ones need milliseconds.";
-        }
-        if (odd_row_ != 0 && whole_ == Unit::milliseconds)
-            text += (text.empty() ? "warning: " : " But ") + name + ' ' + row + ' ' +
-                    std::to_string(odd_row_) + ": " + std::to_string(odd_) +
-                    " is no time before the year 2100, in milliseconds or in another unit. It "
-                    "counts as milliseconds as it stands, so days and hours are wrong there.";
-        return text;
+        if (unit == Unit::milliseconds)
+            return {};
+        std::string text = "Converted the times of " + name + " (" + word(unit);
+        if (whole_ == Unit::milliseconds && large_row_ != first_row_)
+            text += " from " + std::string(row) + ' ' + std::to_string(large_row_) + " on";
+        return text + ") to milliseconds. The first bar opens at " + utc(first) +
+               ". For a single backtest, engine 2.0.2 and older ones need milliseconds.";
+    }
+
+    // Names the first time of the file that can't be one, or nothing.
+    std::string warning(const std::string& name, const char* row) const {
+        if (odd_row_ == 0 || whole_ != Unit::milliseconds)
+            return {};
+        return name + ' ' + row + ' ' + std::to_string(odd_row_) + ": " + std::to_string(odd_) +
+               " is no time before the year 2100, in milliseconds or in another unit. It counts as "
+               "milliseconds as it stands, so days and hours are wrong there.";
     }
 
 private:

@@ -88,9 +88,12 @@ public:
     std::size_t size() const noexcept { return mapped_bars_ ? mapped_count_ : bars_.size(); }
     /// Returns whether the dataset contains no bars.
     bool empty() const noexcept { return size() == 0; }
-    /// Says from what the times of the file were converted, or which one can't be right. Empty for
-    /// a file in milliseconds and for bars that came as a vector.
+    /// Says from what the times of the file were converted. Empty for a file in milliseconds and
+    /// for bars that came as a vector.
     const std::string& time_notice() const noexcept { return time_notice_; }
+    /// Names the first time of the file that no unit makes one before the year 2100. It counts as
+    /// milliseconds as it stands. Empty if there is none.
+    const std::string& time_warning() const noexcept { return time_warning_; }
     /// Returns the owning vector for CSV or vector-backed input.
     /// @throws std::logic_error for mapped input; use data()/size() for either format.
     const std::vector<pf_bar_t>& bars() const;
@@ -128,6 +131,7 @@ private:
     std::shared_ptr<const pf_bar_t> mapped_bars_;
     std::size_t mapped_count_ = 0;
     std::string time_notice_;
+    std::string time_warning_;
 };
 
 /// @brief Immutable, non-copying range of bars retaining its Dataset owner.

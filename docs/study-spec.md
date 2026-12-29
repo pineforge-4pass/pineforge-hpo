@@ -437,7 +437,8 @@ look whether that is right. A time that would lie behind the year 2099 in millis
 by its size, row by row. For smaller ones the whole file counts: they are dates if every one is a
 date, and seconds if the bars stand as far apart as their timeframe asks for, or if all of them are
 from 1990 or later and would be nearer to each other in milliseconds than a bar is long. A time
-that fits nothing counts as milliseconds as it stands, and a warning names its row.
+that fits nothing counts as milliseconds as it stands, and a warning names its row, on the screen and
+at the top of the result.
 
 The single backtest of engine 2.0.2 converts no times. To compare a trial with a backtest, give both
 a file in milliseconds.
@@ -448,7 +449,10 @@ a file in milliseconds.
   `ohlcv` and `ohlcv_bin` is required;
 - `verify_bin`: `full` (default) or `sidecar`; requires `ohlcv_bin` and is forwarded as
   `--verify-bin`;
-- `input_tf`: chart/input timeframe passed to `run_backtest_full()`;
+- `input_tf`: chart/input timeframe passed to `run_backtest_full()`: minutes, such as `60`, or a
+  number with `D`, `W`, `M` or `S`. `1h`, `15m`, `1d`, `1w` and `1s` are taken as `60`, `15`, `1D`,
+  `1W` and `1S`, here and in the other two timeframes of a dataset, and one line says so. A small `m`
+  is minutes, an `M` months. A single backtest of engine 2.0.2 refuses such words;
 - `script_tf`: script timeframe; defaults to `input_tf` in the loader;
 - `chart_timezone`: chart timezone; defaults to `UTC`. A name of the machine's time-zone database
   (`America/New_York`), an offset (`UTC+8`, `GMT-0530`; plus is east) or a POSIX TZ string;

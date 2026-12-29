@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import random
 import subprocess
 import sys
 import tempfile
@@ -177,7 +178,7 @@ class EngineWarningsTests(unittest.TestCase):
     def test_every_trial_failed_with_the_same_chart_error(self) -> None:
         for mode in ("all", "none"):
             with self.subTest(mode=mode):
-                result, said = self.search("--trials-out", mode, script_tf="12h", expected=2)
+                result, said = self.search("--trials-out", mode, script_tf="12x", expected=2)
                 self.assertFalse(result["ok"])
                 self.assertIsNone(result["best_trial_id"])
                 self.assertEqual(result["trials_completed"], len(LENGTHS))
@@ -189,16 +190,16 @@ class EngineWarningsTests(unittest.TestCase):
                     self.assertEqual(result["summary"]["counts_by_status"],
                                      {"engine_error": len(LENGTHS)})
                 self.assertEqual(len(said), 1, said)
-                self.assertIn("no 12h chart", said[0].lower())
+                self.assertIn("no 12x chart", said[0].lower())
                 self.assertRegex(said[0], rf"\b{len(LENGTHS)}\b")
 
     def test_the_most_common_error_counts_only_its_own_trials(self) -> None:
         result, said = self.search("--fixed-input", "FailRun", f"train:{self.last_bar}",
                                    "--fixed-input", "FailLength", LENGTHS[0],
-                                   "--trials-out", "none", script_tf="12h", expected=2)
+                                   "--trials-out", "none", script_tf="12x", expected=2)
         self.assertEqual(result["summary"]["counts_by_status"], {"engine_error": len(LENGTHS)})
         self.assertEqual(len(said), 1, said)
-        self.assertIn("no 12h chart", said[0].lower())
+        self.assertIn("no 12x chart", said[0].lower())
         self.assertRegex(said[0], rf"\b{len(LENGTHS) - 1}\b")
 
     def test_scored_trials_that_miss_the_constraint(self) -> None:
@@ -614,6 +615,128 @@ class EngineWarningsTests(unittest.TestCase):
             capture_output=True, text=True, check=True).stdout)
         self.assertEqual(info["engine_warnings"], [entry(MISSING, "1", str(self.best), True)])
         self.assertNotIn("read_first", info)
+
+
+HOUR = 3_600_000
+WEEK = 168 * HOUR
+MONDAY = 1704067200000  # 1 January 2024, 0:00 UTC
+NOT_TOLD = ("Nobody told this market's trading hours and days off, so days, weeks and sessions are "
+            "counted as if it never closed. With them told another setting can win. Give "
+            "\"session\", \"timezone\" and \"session_holidays\" in the --syminfo file.")
+
+
+def opens(weeks, hours, step=HOUR) -> list[int]:
+    """The openings of bars in these hours of each week, which are counted from Monday, 0:00 UTC."""
+    return [stamp for week in range(weeks) for stamp in range(
+                MONDAY + week * WEEK, MONDAY + (week + 1) * WEEK, step)
+            if (stamp - MONDAY - week * WEEK) // HOUR in hours]
+
+
+SHARE = {day * 24 + hour for day in range(5) for hour in range(14, 21)}
+CURRENCY = set(range(118)) | {166, 167}  # until Friday, 22:00, and from Sunday, 22:00 on
+ALWAYS = set(range(168))
+
+
+class MarketHoursTests(unittest.TestCase):
+    """The optimizer's own warning: this market closes, and nobody told when."""
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory(prefix="pf_market_hours_")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+
+    def search(self, stamps, timeframe, *options) -> tuple[dict, list[str]]:
+        bars = self.root / "bars.csv"
+        rows = ["timestamp,open,high,low,close,volume"]
+        for number, stamp in enumerate(stamps):
+            price = 64 + number * 7 % 32
+            rows.append(f"{stamp},{price},{price + 2},{price - 2},{price + 1},1")
+        bars.write_text("\n".join(rows) + "\n", encoding="utf-8")
+        done = subprocess.run(
+            [str(item) for item in (
+                NATIVE, "run", "--strategy", STRATEGY, "--ohlcv", bars,
+                "--objective", "metrics.all.net_profit", "--sampler", "grid",
+                "--int-dim", "Length", 1, 4, 1, "--input-tf", timeframe, "--script-tf", timeframe,
+                "--workers", 2, *options)], capture_output=True, text=True, check=True)
+        own = "pineforge-hpo-native: "
+        return json.loads(done.stdout), [
+            line.removeprefix(own) for line in done.stderr.splitlines()]
+
+    def test_a_market_that_closes(self) -> None:
+        days = [stamp for stamp in opens(6, {0, 24, 48, 72, 96}, 24 * HOUR)]
+        for name, stamps, timeframe in (
+                ("a share's hours", opens(4, SHARE), 60),
+                ("a share's quarters of an hour", opens(3, SHARE, HOUR // 4), 15),
+                ("a share's four hours", opens(4, {hour for hour in SHARE if hour % 24 in (14, 18)}),
+                 240),
+                ("a currency", opens(4, CURRENCY), 60),
+                ("a share's days", days, "1D"),
+                ("days that are stamped at the opening", [ms + 14 * HOUR for ms in days], "1D")):
+            with self.subTest(name):
+                result, said = self.search(stamps, timeframe)
+                self.assertEqual(said[0], "warning: " + NOT_TOLD)
+                self.assertEqual(sum(NOT_TOLD.split(". ")[0] in line for line in said), 2, said)
+                self.assertIn(NOT_TOLD.split(". ")[0] + ". " + ALL_SETS, said)
+                self.assertEqual(result["read_first"], [NOT_TOLD])
+                self.assertEqual(result["engine_warnings"], [
+                    entry({"code": "market_hours_not_told", "args": {"hint": NOT_TOLD}}, 4, 0, True)])
+
+    def test_silent_where_nothing_shows_that_the_market_closes(self) -> None:
+        coin = opens(10, ALWAYS)
+        draw = random.Random(3)
+        thin = [ms for ms in coin if draw.random() < 0.5]
+        for name, stamps, timeframe in (
+                ("a coin", coin, 60), ("a coin's days", opens(6, ALWAYS, 24 * HOUR), "1D"),
+                ("a coin's four hours", opens(6, ALWAYS, 4 * HOUR), 240),
+                ("four hours that are said to be one", opens(6, ALWAYS, 4 * HOUR), 60),
+                ("days that are said to be hours", opens(6, ALWAYS, 24 * HOUR), 60),
+                ("two weeks without a row", [ms for ms in coin if not 3 <= (ms - MONDAY) // WEEK < 5],
+                 60),
+                ("thin trading", thin, 60),
+                ("an hour of maintenance each day",
+                 opens(10, {hour for hour in ALWAYS if hour % 24 != 4}), 60),
+                ("less than two weeks of a share", opens(1, SHARE) + opens(2, SHARE)[35:42], 60)):
+            with self.subTest(name):
+                result, said = self.search(stamps, timeframe)
+                self.assertNotIn("read_first", result)
+                self.assertNotIn("engine_warnings", result)
+                self.assertFalse([line for line in said if "Nobody" in line], said)
+
+    def test_silent_where_the_hours_are_told(self) -> None:
+        market = self.root / "market.json"
+        for told_hours, facts in ((True, {"session": "0930-1600:23456", "timezone": "America/New_York"}),
+                                  (True, {"session": "24x7"}), (False, {"timezone": "America/New_York"})):
+            with self.subTest(facts=facts):
+                market.write_text(json.dumps(facts), encoding="utf-8")
+                result, said = self.search(opens(4, SHARE), 60, "--syminfo", market)
+                self.assertEqual("read_first" in result, not told_hours)
+                self.assertEqual(any("Nobody" in line for line in said), not told_hours)
+
+    def test_beside_what_the_engine_says(self) -> None:
+        own = {"code": "market_hours_not_told", "args": {"hint": NOT_TOLD}}
+        result, said = self.search(opens(4, SHARE), 60, *told(DEFAULTS, MISSING))
+        self.assertEqual(result["engine_warnings"],
+                         [entry(one, 4, 0, True) for one in (own, MISSING, DEFAULTS)])
+        # The engine's own list of facts keeps its line: it also names the step of the prices.
+        self.assertEqual(said[0], "warning: " + NOT_TOLD)
+        self.assertEqual(sorted(said[1:3]), sorted(SAID.values()))
+        # An engine that names the market itself says more, and the optimizer steps back.
+        hint = "Nobody named the market of this file. Pick one."
+        market = {"code": "market_not_named", "args": {"hint": hint}}
+        result, _ = self.search(opens(4, SHARE), 60, *told(market))
+        self.assertEqual(result["read_first"], [hint])
+        self.assertEqual(result["engine_warnings"], [entry(market, 4, 0, True)])
+
+    def test_a_folder_keeps_it(self) -> None:
+        folder = self.root / "study"
+        for _ in range(2):
+            result, said = self.search(opens(4, SHARE), 60, "--study-dir", folder,
+                                       "--max-trials", 2)
+            self.assertEqual(said[0], "warning: " + NOT_TOLD)
+        self.assertEqual(result["read_first"], [NOT_TOLD])
+        info = json.loads(subprocess.check_output([NATIVE, "study", "info", folder], text=True))
+        self.assertEqual(info["read_first"], [NOT_TOLD])
+        self.assertEqual(info["engine_warnings"][0]["trials"], "4")
 
 
 if __name__ == "__main__":

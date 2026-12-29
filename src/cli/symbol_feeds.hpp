@@ -106,6 +106,22 @@ inline void symbol_csv_cell(const std::string& cell, const std::string& where) {
         symbol_feed_error(where + ": CSV field exceeds 131072 characters");
 }
 
+/// The engine's own spelling of a timeframe that is written as exchanges write it: 1h is 60, 15m
+/// is 15, and 1d, 1w and 1s are 1D, 1W and 1S. An M stays a month. Any other text comes back as it is.
+inline std::string plain_timeframe(const std::string& timeframe) {
+    static const std::regex spelling("([1-9][0-9]{0,3})?([hHdws])|([1-9][0-9]{0,4})(?:m|min)");
+    std::smatch parts;
+    if (!std::regex_match(timeframe, parts, spelling))
+        return timeframe;
+    if (parts[3].matched)
+        return parts[3];
+    const auto count = parts[1].matched ? std::stoi(parts[1]) : 1;
+    const char unit = *parts[2].first;
+    if (unit == 'h' || unit == 'H')
+        return std::to_string(count * 60);
+    return std::to_string(count) + (unit == 'd' ? 'D' : unit == 'w' ? 'W' : 'S');
+}
+
 inline std::string symbol_timeframe(std::string timeframe, const std::string& where) {
     if (timeframe == "D" || timeframe == "W" || timeframe == "M" || timeframe == "S")
         timeframe = "1" + timeframe;
@@ -434,9 +450,10 @@ inline SymbolFeed load_symbol_feed(const std::filesystem::path& path,
     for (; !waiting.empty(); waiting.pop_front())
         accept(waiting.front().bar, waiting.front().close, waiting.front().line);
     if (!rows.empty())
-        if (const auto notice = units.notice(where, rows.front().first.timestamp, "line");
-            !notice.empty())
-            cli::say(notice);
+        feed.time_notice = units.notice(where, rows.front().first.timestamp, "line");
+    if (!feed.time_notice.empty())
+        cli::say(feed.time_notice);
+    feed.time_warning = units.warning(where, "line");
     feed.bars.reserve(rows.size());
     feed.close_ms.reserve(rows.size());
     while (!rows.empty()) {

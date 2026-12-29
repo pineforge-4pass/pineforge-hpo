@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""The runner reads times in other units, in price files and as the start of trading.
+"""The runner reads times in other units, in price files and as the start of trading, and
+timeframes as exchanges write them.
 
 Usage: test_price_times.py NATIVE STRATEGY FAKE [unittest arguments].
 STRATEGY is the test strategy of walk-forward. FAKE also takes finer bars and those of other symbols.
@@ -153,10 +154,15 @@ class PriceTimesTests(unittest.TestCase):
             with self.subTest(first=stamps[0], row=row):
                 path = self.write(stamps)
                 done = self.run_study("15", "--ohlcv", path)
+                first = (f"{path} line {row}: {stamps[row - 2]} is no time before the year 2100, "
+                         "in milliseconds or in another unit.")
+                whole = (f"{first} It counts as milliseconds as it stands, so days and hours are "
+                         "wrong there.")
                 self.assertEqual(self.said(done), [
-                    f"pineforge-hpo-native: warning: {path} line {row}: {stamps[row - 2]} is no "
-                    "time before the year 2100, in milliseconds or in another unit. It counts as "
-                    "milliseconds as it stands, so days and hours are wrong there."])
+                    f"pineforge-hpo-native: warning: {whole}",
+                    f"pineforge-hpo-native: {first} This holds for every set of the search."])
+                # Every figure can be wrong, so it stands ahead of them.
+                self.assertEqual(json.loads(done.stdout)["read_first"], [whole])
 
     def test_a_binary_chart_in_another_unit(self) -> None:
         def binary(stamps, name):
@@ -207,6 +213,71 @@ class PriceTimesTests(unittest.TestCase):
                         path, name = index(write, "other")
                         self.same(self.run_fake, "1", ("--symbol-feeds", right),
                                   ("--symbol-feeds", path), converted(name, unit))
+
+    def test_timeframes_as_exchanges_write_them(self) -> None:
+        def took(run, plain: str, written: str, *options) -> None:
+            right, other = (run(timeframe, *options) for timeframe in (plain, written))
+            self.assertEqual(other.stdout, right.stdout)
+            self.assertNotIn("Took", right.stderr)
+            minutes = ", in minutes; a month is an M" if written.endswith("m") else ""
+            self.assertEqual([line for line in other.stderr.splitlines() if "Took" in line], [
+                f"pineforge-hpo-native: Took the timeframe {written} as {plain}{minutes}. For a "
+                f"single backtest, engine 2.0.2 and older ones need {plain}."])
+
+        for plain, others in (("15", ("15m", "15min")), ("240", ("4h", "4H")), ("1D", ("1d", "d"))):
+            chart = ("--ohlcv", self.write(times(plain)))
+            for written in others:
+                with self.subTest(written=written):
+                    took(self.run_study, plain, written, *chart)
+        finer = self.write([FIRST + number * 15_000 for number in range(8)], "finer.csv")
+        took(lambda timeframe: self.run_fake("5", "--aux-security-input-tf", timeframe,
+                                             "--aux-security-feed", finer), "15S", "15s")
+        chart = ("--ohlcv", self.write(times("15")))
+        for written in ("0h", "h1", "m", "15M", "1x", "15 m"):
+            with self.subTest(written=written):
+                self.assertNotIn("Took", self.run_study(written, *chart, code=2).stderr)
+
+    def test_older_trials_that_read_these_inputs_otherwise(self) -> None:
+        def line(how: str, unless: str = "") -> str:
+            return (f"pineforge-hpo-native: Up to 2.0.2 {how}. If the older trials come from there"
+                    f"{unless}, their scores are wrong beside the new ones: begin a new study.")
+
+        times_line = line("a search took the times of these prices as milliseconds")
+        ticker_line = line("syminfo.ticker was UNKNOWN in a search with this --syminfo file",
+                           " and the script asks for its ticker")
+        both = line("a search took the times of these prices as milliseconds, and syminfo.ticker "
+                    "was UNKNOWN")
+        chart = [FIRST, FIRST + 60_000]
+        plain, seconds = self.write(chart), self.write([ms // 1000 for ms in chart], "seconds.csv")
+        finer = [FIRST + number * 15_000 for number in range(8)]
+        finer_seconds = ("--aux-security-input-tf", "15S", "--aux-security-feed",
+                         self.write([ms // 1000 for ms in finer], "finer.csv"))
+        market, named = self.root / "market.json", self.root / "named.json"
+        market.write_text(json.dumps({"tickerid": "TEST:DEMO", "session": "24x7"}))
+        named.write_text(json.dumps({"tickerid": "TEST:DEMO", "ticker": "DEMO", "session": "24x7"}))
+
+        def play(prices: Path, *options, older=None) -> subprocess.CompletedProcess[str]:
+            return self.native("--strategy", FAKE, "--ohlcv", prices, "--int-dim", "Length", 11, 14,
+                               1, "--max-trials", 2, "--input-tf", 1, "--script-tf", 5,
+                               "--bar-magnifier", "true", "--magnifier-samples", 6,
+                               "--magnifier-distribution", "triangle", *options,
+                               *(("--warm-start", older) if older else ()))
+
+        for expected, prices, options in (
+                (None, plain, ()), (times_line, seconds, ()), (times_line, plain, finer_seconds),
+                (ticker_line, plain, ("--syminfo", market)), (None, plain, ("--syminfo", named)),
+                (both, seconds, ("--syminfo", market))):
+            with self.subTest(expected=expected, prices=prices.name):
+                result = json.loads(play(prices, *options).stdout)
+                older = self.root / "older.json"
+                older.write_text(json.dumps(result))
+                self.assertNotIn("Up to 2.0.2", play(prices, *options, older=older).stderr)
+                # A result of 2.0.2 doesn't say from which inputs its scores are.
+                del result["scoring_identity"]
+                older.write_text(json.dumps(result))
+                done = play(prices, *options, older=older)
+                self.assertEqual([one for one in done.stderr.splitlines() if "Up to 2.0.2" in one],
+                                 [expected] if expected else [])
 
     def test_a_wrong_row_of_a_file_in_seconds_is_named(self) -> None:
         stamps = [stamp // 1000 for stamp in times("15")]

@@ -527,7 +527,7 @@ void WindowRunner::trade(const WalkTask& task, const StudyResult& found, const P
                           [](const pf_trade_t& row) { return row.open_at_end != 0; });
         traded.capital_before = capital;
         traded.capital_after = last.equity + (report.metrics.equity.open_pl - last.open_profit);
-        traded.warnings = std::move(run.warnings);
+        traded.warnings = study_.options.own_warnings.beside(std::move(run.warnings));
         // The account of the windows before stands on the joined curve already.
         if (task.capital)
             report.equity_curve.erase(report.equity_curve.begin());

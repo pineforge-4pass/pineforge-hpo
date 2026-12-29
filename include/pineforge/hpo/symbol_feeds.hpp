@@ -31,6 +31,9 @@ struct SymbolFeed {
     std::vector<std::int64_t> close_ms;
     /// SHA-256 of the engine harness's little-endian bar/close value encoding.
     std::string source_values_sha256;
+    /// What Dataset::time_notice() and Dataset::time_warning() say of a price file, for this one.
+    std::string time_notice;
+    std::string time_warning;
 };
 
 /// Fixed request data installed into every fresh trial strategy.

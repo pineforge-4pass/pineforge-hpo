@@ -2,6 +2,7 @@
 
 #include "../engine_adapter/run_warnings.hpp"
 #include "continuation.hpp"
+#include "own_warnings.hpp"
 #include "say.hpp"
 
 #include <algorithm>
@@ -177,7 +178,7 @@ public:
                     words += seen.best ? " sets, the best one among them."
                                        : " sets, but not for the best one.";
             }
-            if (code == "market_not_named")
+            if (code == "market_not_named" || code == kMarketHoursNotTold)
                 out.insert(out.begin(), std::move(words));
             else
                 out.push_back(std::move(words));
@@ -214,7 +215,8 @@ inline bool read_first_code(const std::string& code) {
            code == "price_file_recovered" || code == "value_not_taken" ||
            code == "converter_version_differs" ||
            code == "profile_terms_changed" || code == "profile_change_time_missing" ||
-           code == "bars_outside_named_hours" || code == "market_not_named";
+           code == "bars_outside_named_hours" || code == "market_not_named" ||
+           code == kMarketHoursNotTold || code == kPriceTimeUnknown;
 }
 
 // Adds to the list `sentences` what `warnings` have to say ahead of any figure: the engine's own
@@ -234,7 +236,7 @@ inline void add_read_first(const detail::Json& warnings, detail::Json& sentences
                 continue;
             if (code == "value_not_taken")
                 sentences.items.insert(sentences.items.begin() + rejected++, std::move(sentence));
-            else if (code == "market_not_named")
+            else if (code == "market_not_named" || code == kMarketHoursNotTold)
                 sentences.items.insert(sentences.items.begin() + rejected + market++, std::move(sentence));
             else
                 sentences.items.push_back(std::move(sentence));
@@ -286,6 +288,12 @@ public:
                     said_.insert("symbol_facts_by_default");
                 }
             }
+            // The optimizer's own are whole sentences and need no code.
+            for (const char* own : {kMarketHoursNotTold, kPriceTimeUnknown})
+                if (const auto found = warnings.find(own);
+                    found != warnings.end() && said_.insert(own).second)
+                    for (const auto& args : found->second.items)
+                        lines.push_back("warning: " + detail::field(args, "hint").value);
             // The closing count carries the full converter notice.
             for (const auto& [code, list] : warnings)
                 if (code != "converter_version_differs" && said_.insert(code).second)
