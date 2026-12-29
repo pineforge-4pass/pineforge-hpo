@@ -6,9 +6,8 @@
     "catalogSha256": "9fae09b7d86e9155c2711f94875e8650d2e6c6be8baa81a63dd478e5c030445a"
   },
   "to": {
-    "version": null,
-    "unreleased": true,
-    "catalogSha256": "8cacb8b31129aacba06045a9fe8144efdc8eef409b22bd0e34818b0d2bc520da"
+    "version": "2.0.3",
+    "catalogSha256": "04f44a81956ad7a2835d958d7936fd7b353609f141330a7189c8fea7477d864b"
   },
   "catalogSchema": {
     "before": "pineforge-hpo-failure-catalog/v1",
@@ -26,7 +25,7 @@
         "templates": [
           "There is no room on the disk for the study folder."
         ],
-        "since": "2.0.4"
+        "since": "2.0.3"
       }
     },
     {
@@ -39,7 +38,7 @@
         "templates": [
           "A file of the study folder is damaged."
         ],
-        "since": "2.0.4"
+        "since": "2.0.3"
       }
     },
     {
@@ -52,7 +51,7 @@
         "templates": [
           "A file of the study folder is missing."
         ],
-        "since": "2.0.4"
+        "since": "2.0.3"
       }
     },
     {
@@ -65,7 +64,7 @@
         "templates": [
           "This version doesn't know the format of the study folder."
         ],
-        "since": "2.0.4"
+        "since": "2.0.3"
       }
     },
     {
@@ -115,7 +114,7 @@
         "templates": [
           "The study folder holds a study that was made with other settings ({member})."
         ],
-        "since": "2.0.4"
+        "since": "2.0.3"
       }
     },
     {
@@ -128,7 +127,7 @@
         "templates": [
           "The study has used up all trial ids."
         ],
-        "since": "2.0.4"
+        "since": "2.0.3"
       }
     },
     {
@@ -154,7 +153,7 @@
         "templates": [
           "The study folder could not be used ({operation})."
         ],
-        "since": "2.0.4"
+        "since": "2.0.3"
       }
     },
     {
@@ -167,7 +166,7 @@
         "templates": [
           "Another program is at work in the study folder."
         ],
-        "since": "2.0.4"
+        "since": "2.0.3"
       }
     }
   ],

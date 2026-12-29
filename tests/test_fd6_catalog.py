@@ -22,7 +22,7 @@ IDS = (0, 17, (1 << 63) + 17, UINT64_MAX)
 # The sum and the number of these entries grow with every new code. The last eight are those of a
 # study's folder, as docs/failure-codes.md lists them.
 LEGACY_CATALOG_SHA256 = (
-    "97acde22f84a3e29b943ed660d087a727ba1ceafe536a4d08dd68abea7e7539a"
+    "e9c99248d32564abc706eafab99630e5557d8a84f6105e840b6de919cb2d10ed"
 )
 LEGACY_CATALOG_ENTRIES = 35
 ID_MESSAGES = {
