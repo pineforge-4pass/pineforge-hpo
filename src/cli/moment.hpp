@@ -16,19 +16,7 @@
 
 namespace pineforge::hpo::cli {
 
-inline std::optional<std::int64_t> civil_moment_ms(std::int64_t date, int clock) {
-    const auto year = date / 10000;
-    const auto month = date / 100 % 100;
-    const int hour = clock / 10000, minute = clock / 100 % 100, second = clock % 100;
-    if (year < 1900 || year > 2099 || month < 1 || month > 12 ||
-        hour > 23 || minute > 59 || second > 59)
-        return std::nullopt;
-    const auto index = year * 12 + month - 1;
-    const auto day = detail::first_day_of_month(index) + date % 100 - 1;
-    if (detail::month_of_day(day) != index)
-        return std::nullopt;
-    return day * 86'400'000 + (hour * 3600 + minute * 60 + second) * 1000;
-}
+using detail::civil_moment_ms;
 
 inline std::optional<std::int64_t> iso_moment_ms(std::string_view text) {
     if ((text.size() == 17 || text.size() == 20) && text.back() == 'Z')

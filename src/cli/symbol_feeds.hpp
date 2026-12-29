@@ -300,6 +300,14 @@ inline void symbol_hash_integer(std::string& bytes, std::uint64_t value) {
     }
 }
 
+/// Hands the prices on, and says if the times of their file were taken as something else than
+/// milliseconds.
+inline Dataset with_time_notice(Dataset prices) {
+    if (!prices.time_notice().empty())
+        cli::say(prices.time_notice());
+    return prices;
+}
+
 inline SymbolFeed load_symbol_feed(const std::filesystem::path& path,
                                   const std::string& symbol, const std::string& timeframe,
                                   RequestFeedLimits limits = {}) {
@@ -338,21 +346,61 @@ inline SymbolFeed load_symbol_feed(const std::filesystem::path& path,
     };
     const char prefix[] = "pineforge:symbol-feed:barc-close-le:v1\0";
     std::string hashed(prefix, sizeof(prefix) - 1);
-    std::string previous_at;
-    std::string first_at;
-    StampUnits units(symbol_bar_close(0, timeframe) / 1000);
-    const auto refuse_seconds = [&] {
-        if (units.seconds())
-            symbol_feed_error(first_at + StampUnits::text(rows.front().first.timestamp));
+    const auto place = [&](std::size_t number) {
+        return where + " line " + std::to_string(number);
     };
+    std::size_t previous_line = 0;
+    StampUnits units(symbol_bar_close(0, timeframe) / 1000);
+    const auto accept = [&](pf_bar_t bar, std::optional<std::int64_t> told_close,
+                            std::size_t number) {
+        bar.timestamp = units.milliseconds(bar.timestamp);
+        std::int64_t close = symbol_stamp_max + 1;
+        if (told_close)
+            close = units.milliseconds(*told_close);
+        else if (-symbol_stamp_max <= bar.timestamp && bar.timestamp <= symbol_stamp_max)
+            close = symbol_bar_close(bar.timestamp, timeframe);
+        if (bar.timestamp < -symbol_stamp_max || bar.timestamp > symbol_stamp_max ||
+            close < -symbol_stamp_max || close > symbol_stamp_max)
+            symbol_feed_error(place(number) + ": a time must be unix milliseconds within +-" +
+                              std::to_string(symbol_stamp_max));
+        if (!rows.empty() && rows.back().first.timestamp >= bar.timestamp)
+            symbol_feed_error(place(number) + ": timestamps must increase");
+        const auto bad_close = [&](std::size_t at, std::int64_t open_ms, std::int64_t close_ms) {
+            symbol_feed_error(place(at) + ": its close " + std::to_string(close_ms) +
+                " is not after its open " + std::to_string(open_ms) +
+                " and at or before the next bar's open (is the timeframe right?)");
+        };
+        if (!rows.empty() && rows.back().second > bar.timestamp)
+            bad_close(previous_line, rows.back().first.timestamp, rows.back().second);
+        if (close <= bar.timestamp)
+            bad_close(number, bar.timestamp, close);
+        for (const auto value : {bar.open, bar.high, bar.low, bar.close, bar.volume}) {
+            std::uint64_t bits = 0;
+            std::memcpy(&bits, &value, sizeof(bits));
+            symbol_hash_integer(hashed, bits);
+        }
+        symbol_hash_integer(hashed, static_cast<std::uint64_t>(bar.timestamp));
+        symbol_hash_integer(hashed, static_cast<std::uint64_t>(close));
+        rows.emplace_back(bar, close);
+        previous_line = number;
+    };
+    // Whether times beside 1970 are seconds or dates in digits, all rows together tell. So the
+    // rows of a file that begins there wait for its end.
+    struct WaitingRow final {
+        pf_bar_t bar;
+        std::optional<std::int64_t> close;
+        std::size_t line;
+    };
+    std::deque<WaitingRow> waiting;
     while (symbol_csv_row(input, cells, line, where)) {
         if (cells.empty())
             continue;
-        const auto at = where + " line " + std::to_string(input.eof() ? line : line - 1);
+        const auto number = input.eof() ? line : line - 1;
+        const auto at = place(number);
         for (const auto& cell : cells)
             symbol_csv_cell(cell, at);
         pf_bar_t bar{};
-        std::int64_t close = 0;
+        std::optional<std::int64_t> close;
         try {
             bar.timestamp = symbol_integer(field_cell("timestamp"));
             bar.open = symbol_double(field_cell("open"));
@@ -363,54 +411,32 @@ inline SymbolFeed load_symbol_feed(const std::filesystem::path& path,
             bar.volume = volume.empty() ? std::numeric_limits<double>::quiet_NaN() :
                                           symbol_double(volume);
             const auto close_cell = symbol_numeric_cell(field_cell("time_close"), true);
-            close = close_cell.empty() ?
-                (bar.timestamp < -symbol_stamp_max || bar.timestamp > symbol_stamp_max ?
-                    symbol_stamp_max + 1 : symbol_bar_close(bar.timestamp, timeframe)) :
-                symbol_integer(close_cell);
+            if (!close_cell.empty())
+                close = symbol_integer(close_cell);
         } catch (const std::exception&) {
             symbol_feed_error(at + ": not a number");
         }
         if (!std::isfinite(bar.open) || !std::isfinite(bar.high) || !std::isfinite(bar.low) ||
             !std::isfinite(bar.close) || bar.volume < 0 || std::isinf(bar.volume))
             symbol_feed_error(at + ": prices must be finite and volume nonnegative or empty");
-        if (StampUnits::too_late(bar.timestamp))
-            symbol_feed_error(at + StampUnits::text(bar.timestamp));
-        units.add(bar.timestamp);
-        if (rows.empty())
-            first_at = at;
-        if (bar.timestamp < -symbol_stamp_max || bar.timestamp > symbol_stamp_max ||
-            close < -symbol_stamp_max || close > symbol_stamp_max)
-            symbol_feed_error(at + ": a time must be unix milliseconds within +-" +
-                              std::to_string(symbol_stamp_max));
-        if (!rows.empty() && rows.back().first.timestamp >= bar.timestamp)
-            symbol_feed_error(at + ": timestamps must increase");
-        const auto bad_close = [&](const std::string& location, std::int64_t open_ms,
-                                   std::int64_t close_ms) {
-            refuse_seconds();
-            symbol_feed_error(location + ": its close " + std::to_string(close_ms) +
-                " is not after its open " + std::to_string(open_ms) +
-                " and at or before the next bar's open (is the timeframe right?)");
-        };
-        if (!rows.empty() && rows.back().second > bar.timestamp)
-            bad_close(previous_at, rows.back().first.timestamp, rows.back().second);
-        if (close <= bar.timestamp)
-            bad_close(at, bar.timestamp, close);
-        for (const auto value : {bar.open, bar.high, bar.low, bar.close, bar.volume}) {
-            std::uint64_t bits = 0;
-            std::memcpy(&bits, &value, sizeof(bits));
-            symbol_hash_integer(hashed, bits);
-        }
-        symbol_hash_integer(hashed, static_cast<std::uint64_t>(bar.timestamp));
-        symbol_hash_integer(hashed, static_cast<std::uint64_t>(close));
-        rows.emplace_back(bar, close);
-        previous_at = at;
-        if (rows.size() > limits.max_bars_per_feed)
+        units.add(bar.timestamp, number);
+        if (!waiting.empty() || (rows.empty() && StampUnits::beside_1970(bar.timestamp)))
+            waiting.push_back({bar, close, number});
+        else
+            accept(bar, close, number);
+        if (rows.size() + waiting.size() > limits.max_bars_per_feed)
             symbol_feed_error(where + ": exceeds request-feed bar-count limit of " +
                               std::to_string(limits.max_bars_per_feed));
     }
     if (input.bad())
         symbol_feed_error(where + ": cannot read CSV");
-    refuse_seconds();
+    units.settle();
+    for (; !waiting.empty(); waiting.pop_front())
+        accept(waiting.front().bar, waiting.front().close, waiting.front().line);
+    if (!rows.empty())
+        if (const auto notice = units.notice(where, rows.front().first.timestamp, "line");
+            !notice.empty())
+            cli::say(notice);
     feed.bars.reserve(rows.size());
     feed.close_ms.reserve(rows.size());
     while (!rows.empty()) {
@@ -847,8 +873,8 @@ inline AuxSecurityFeed aux_security_feed_from_spec(const Json& document,
     const auto timeframe = field(dataset, "aux_security_input_tf").text();
     if (limits.check_input)
         limits.check_input(spec.parent_path() / path->text());
-    return {std::make_shared<const Dataset>(
-                Dataset::load_csv(spec.parent_path() / path->text(), timeframe)),
+    return {std::make_shared<const Dataset>(with_time_notice(
+                Dataset::load_csv(spec.parent_path() / path->text(), timeframe))),
             timeframe};
 }
 

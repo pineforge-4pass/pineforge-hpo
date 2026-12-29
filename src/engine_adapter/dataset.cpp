@@ -208,12 +208,6 @@ std::int64_t timeframe_seconds(const std::string& timeframe) {
     return count > 0 && count < 100'000 ? count * length : 0;
 }
 
-// Refuses a file for a time in another unit than milliseconds. `row` names the place of that time.
-[[noreturn]] void refuse_unit(const std::string& row, std::int64_t stamp) {
-    throw TypedHpoError<std::runtime_error>("hpo_dataset_invalid", {},
-                                            row + detail::StampUnits::text(stamp));
-}
-
 bool blank_line(const std::string& line) {
     return std::all_of(line.begin(), line.end(), [](unsigned char ch) {
         return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
@@ -279,12 +273,8 @@ Dataset Dataset::load_csv(const std::filesystem::path& path, const std::string& 
 
     std::vector<pf_bar_t> bars;
     detail::StampUnits units(timeframe_seconds(timeframe));
-    const auto place = [&](std::size_t number) {
-        return path.string() + " line " + std::to_string(number);
-    };
     std::string line;
     std::size_t line_number = 1;
-    std::size_t first_line = 0;  // that of the first bar
     while (std::getline(input, line)) {
         ++line_number;
         if (blank_line(line)) {
@@ -303,10 +293,7 @@ Dataset Dataset::load_csv(const std::filesystem::path& path, const std::string& 
 
         pf_bar_t bar{};
         bar.timestamp = parse_timestamp(field("timestamp"), line_number);
-        if (detail::StampUnits::too_late(bar.timestamp))
-            refuse_unit(place(line_number), bar.timestamp);
-        units.add(bar.timestamp);
-        first_line = bars.empty() ? line_number : first_line;
+        units.add(bar.timestamp, line_number);
         bar.open = parse_finite_double(field("open"), "open", line_number);
         bar.high = parse_finite_double(field("high"), "high", line_number);
         bar.low = parse_finite_double(field("low"), "low", line_number);
@@ -319,9 +306,13 @@ Dataset Dataset::load_csv(const std::filesystem::path& path, const std::string& 
         throw TypedHpoError<std::runtime_error>(
             "hpo_dataset_invalid", {}, "OHLCV CSV contains no data rows: " + path.string());
     }
-    if (units.seconds())
-        refuse_unit(place(first_line), bars.front().timestamp);
-    return Dataset(std::move(bars));
+    if (units.settle())
+        for (auto& bar : bars)
+            bar.timestamp = units.milliseconds(bar.timestamp);
+    auto notice = units.notice(path.string(), bars.front().timestamp, "line");
+    Dataset dataset(std::move(bars));
+    dataset.time_notice_ = std::move(notice);
+    return dataset;
 }
 
 namespace {
@@ -477,27 +468,28 @@ std::pair<std::string, std::string> check_binary_sidecar(const std::filesystem::
     return {digest->value, document.find("tf")->value};
 }
 
-// Refuses bars whose times are in another unit than milliseconds. They are in order already, so
-// the first and the last one tell of all.
-void check_binary_units(const std::filesystem::path& path, const pf_bar_t* bars,
-                        std::size_t count, const std::string& timeframe) {
+// The bars of a mapped file with their times in milliseconds, or none if they are that already, and
+// what there is to say on them. The bars are in order, so the first and the last one tell whether
+// anybody has to look at the others.
+std::pair<std::vector<pf_bar_t>, std::string> bars_in_milliseconds(
+    const std::filesystem::path& path, const pf_bar_t* bars, std::size_t count,
+    const std::string& timeframe) {
     using detail::StampUnits;
-    const auto refuse = [&](const pf_bar_t* bar) {
-        refuse_unit("OHLCV binary: " + path.string() + " bar " + std::to_string(bar - bars + 1),
-                    bar->timestamp);
-    };
-    const pf_bar_t* const end = bars + count;
-    if (StampUnits::too_late(end[-1].timestamp))
-        refuse(std::find_if(bars, end, [](const pf_bar_t& bar) {
-            return StampUnits::too_late(bar.timestamp);
-        }));
-    if (!StampUnits::beside_1970(bars->timestamp) || !StampUnits::beside_1970(end[-1].timestamp))
-        return;
+    std::vector<pf_bar_t> converted;
+    const auto last = bars[count - 1].timestamp;
+    if (!StampUnits::too_late(last) &&
+        !(StampUnits::beside_1970(bars->timestamp) && StampUnits::beside_1970(last)))
+        return {std::move(converted), {}};
     StampUnits units(timeframe_seconds(timeframe));
-    for (const pf_bar_t* bar = bars; bar != end; ++bar)
-        units.add(bar->timestamp);
-    if (units.seconds())
-        refuse(bars);
+    for (std::size_t index = 0; index < count; ++index)
+        units.add(bars[index].timestamp, index + 1);
+    if (units.settle()) {
+        converted.assign(bars, bars + count);
+        for (auto& bar : converted)
+            bar.timestamp = units.milliseconds(bar.timestamp);
+    }
+    return {std::move(converted),
+            units.notice(path.string(), units.milliseconds(bars->timestamp), "bar")};
 }
 
 void check_binary_records(const pf_bar_t* bars, std::size_t count) {
@@ -632,7 +624,6 @@ Dataset Dataset::load_bin(const std::filesystem::path& path, BinaryVerification 
         check_binary_sidecar(path, mapped.get(), static_cast<std::size_t>(count));
     file->sidecar_digest = std::move(digest);
     check_binary_records(mapped.get(), static_cast<std::size_t>(count));
-    check_binary_units(path, mapped.get(), static_cast<std::size_t>(count), timeframe);
     if (verification == BinaryVerification::Full &&
         file->sidecar_digest != detail::sha256(
             std::string_view(reinterpret_cast<const char*>(mapped.get()), length))) {
@@ -640,6 +631,12 @@ Dataset Dataset::load_bin(const std::filesystem::path& path, BinaryVerification 
     }
     Dataset dataset(file, std::move(mapped), static_cast<std::size_t>(count));
     dataset.verify_unchanged();
+    auto [converted, notice] =
+        bars_in_milliseconds(path, dataset.data(), dataset.size(), timeframe);
+    // Bars that had to be converted are a copy, and nobody reads the file again.
+    if (!converted.empty())
+        dataset = Dataset(std::move(converted));
+    dataset.time_notice_ = std::move(notice);
     return dataset;
 }
 

@@ -1410,7 +1410,8 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t* bars, int bar_co
         add_test(NAME pineforge_hpo_price_times
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_price_times.py"
                 $<TARGET_FILE:pineforge-hpo-native>
-                $<TARGET_FILE:pineforge_hpo_walk_forward_strategy>)
+                $<TARGET_FILE:pineforge_hpo_walk_forward_strategy>
+                $<TARGET_FILE:pineforge_hpo_fake_strategy>)
         add_test(NAME pineforge_hpo_study_window
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_study_window.py"
                 $<TARGET_FILE:pineforge-hpo-native>

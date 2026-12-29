@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""The runner refuses other units in price files and converts the start of trading to milliseconds.
+"""The runner reads times in other units, in price files and as the start of trading.
 
-Usage: test_price_times.py NATIVE STRATEGY [unittest arguments].
-STRATEGY is the test strategy of walk-forward.
+Usage: test_price_times.py NATIVE STRATEGY FAKE [unittest arguments].
+STRATEGY is the test strategy of walk-forward. FAKE also takes finer bars and those of other symbols.
 """
 
 from __future__ import annotations
@@ -20,22 +20,33 @@ import unittest
 
 NATIVE = Path(sys.argv.pop(1)).resolve()
 STRATEGY = Path(sys.argv.pop(1)).resolve()
+FAKE = Path(sys.argv.pop(1)).resolve()
 
 FIRST = 1704067200000  # Monday, 1 January 2024, in milliseconds
 DAY = 86_400_000
 LENGTHS = {"15": 900_000, "240": 14_400_000, "1D": 86_400_000}
-# How a unit writes a time, and what the refusal says.
+# How a unit writes a time.
 UNITS = {
-    "seconds": (lambda ms: ms // 1000, "multiply {} by 1000"),
-    "microseconds": (lambda ms: ms * 1000, "divide {} by 1000"),
-    "nanoseconds": (lambda ms: ms * 1_000_000, "divide {} by 1000000"),
+    "seconds": lambda ms: ms // 1000,
+    "microseconds": lambda ms: ms * 1000,
+    "nanoseconds": lambda ms: ms * 1_000_000,
 }
 
 
-def refusal(stamp: int, unit: str) -> str:
-    those = "all times" if unit == "seconds" else "all times like this one"
-    return (f": timestamp {stamp} looks like {unit}, and a price file has milliseconds; "
-            + UNITS[unit][1].format(those))
+def digits(form: str):
+    return lambda ms: int(datetime.fromtimestamp(ms / 1000, timezone.utc).strftime(form))
+
+
+# What a price file can have besides, by the words of the notice.
+FORMS = {**UNITS, "UTC dates such as 20240112093000": digits("%Y%m%d%H%M%S")}
+DATES = "UTC dates such as 20240112"
+
+
+def converted(name, unit: str, first: int = FIRST) -> str:
+    when = datetime.fromtimestamp(first / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    return (f"pineforge-hpo-native: Converted the times of {name} ({unit}) to milliseconds. "
+            f"The first bar opens at {when}. For a single backtest, engine 2.0.2 and older ones "
+            "need milliseconds.")
 
 
 def times(timeframe: str, count: int = 40, first: int = FIRST) -> list[int]:
@@ -60,90 +71,152 @@ class PriceTimesTests(unittest.TestCase):
         path.write_text("\n".join(rows) + "\n", encoding="utf-8")
         return path
 
-    def run_study(self, timeframe: str, *options, refused: str | None = None,
-                  code=None) -> subprocess.CompletedProcess[str]:
-        """Runs one trial. `refused` is what standard error has to end with then."""
+    def native(self, *options, code=0) -> subprocess.CompletedProcess[str]:
         done = subprocess.run(
-            [str(item) for item in (
-                NATIVE, "run", "--strategy", STRATEGY, "--objective", "metrics.all.net_profit",
-                "--sampler", "grid", "--int-dim", "Length", 2, 2, 1, "--input-tf", timeframe,
-                "--script-tf", timeframe, "--workers", 1, *options)],
+            [str(item) for item in (NATIVE, "run", "--objective", "metrics.all.net_profit",
+                                    "--sampler", "grid", "--workers", 1, *options)],
             capture_output=True, text=True, check=False)
-        if refused is None:
-            self.assertEqual(done.returncode, 0, done.stderr)
-        else:
-            self.assertEqual(done.returncode, 1, done.stdout)
-            self.assertTrue(done.stderr.endswith(refused + "\n"), done.stderr)
-            self.assertEqual(json.loads(done.stdout)["failure"]["code"], code)
+        self.assertEqual(done.returncode, code, done.stderr)
         return done
+
+    def run_study(self, timeframe: str, *options, code=0) -> subprocess.CompletedProcess[str]:
+        """Runs one trial."""
+        return self.native("--strategy", STRATEGY, "--int-dim", "Length", 2, 2, 1, "--input-tf",
+                           timeframe, "--script-tf", timeframe, *options, code=code)
+
+    def run_fake(self, script_tf: str, *options, code=0) -> subprocess.CompletedProcess[str]:
+        """Runs two trials on two bars, with the settings that the fake asks for."""
+        chart = self.write([FIRST, FIRST + 60_000], "chart.csv")
+        return self.native("--strategy", FAKE, "--ohlcv", chart, "--int-dim", "Length", 11, 12, 1,
+                           "--input-tf", 1, "--script-tf", script_tf, "--bar-magnifier", "true",
+                           "--magnifier-samples", 6, "--magnifier-distribution", "triangle",
+                           *options, code=code)
+
+    def said(self, done) -> list[str]:
+        return [line for line in done.stderr.splitlines() if "times of" in line or " time " in line]
+
+    def same(self, run, timeframe: str, right, other, notice: str) -> dict:
+        """Both runs give the same result, byte for byte, and only the second one says something
+        on its times."""
+        first, second = (run(timeframe, *options) for options in (right, other))
+        self.assertEqual(second.stdout, first.stdout)
+        self.assertEqual((self.said(first), self.said(second)), ([], [notice]))
+        return json.loads(first.stdout)["trials"][0]
+
+    def forms(self, timeframe: str):
+        return {**FORMS, **({DATES: digits("%Y%m%d")} if timeframe == "1D" else {})}.items()
 
     def test_a_chart_in_another_unit(self) -> None:
         for timeframe in LENGTHS:
-            right = times(timeframe)
-            self.run_study(timeframe, "--ohlcv", self.write(right))
-            for unit, (write, _) in UNITS.items():
+            right = self.write(times(timeframe), "right.csv")
+            for unit, write in self.forms(timeframe):
                 with self.subTest(timeframe=timeframe, unit=unit):
-                    path = self.write([write(stamp) for stamp in right])
-                    self.run_study(timeframe, "--ohlcv", path, code="hpo_dataset_invalid",
-                                   refused=f"{path} line 2" + refusal(write(right[0]), unit))
+                    path = self.write([write(stamp) for stamp in times(timeframe)])
+                    trial = self.same(self.run_study, timeframe, ("--ohlcv", right),
+                                      ("--ohlcv", path), converted(path, unit))
+                    self.assertGreater(trial["total_trades"], 0)
 
-    def test_the_first_wrong_row_is_named(self) -> None:
-        # The newer part of a file comes from somebody who writes microseconds.
-        stamps = times("15")
-        stamps[20:] = [stamp * 1000 for stamp in stamps[20:]]
-        path = self.write(stamps)
-        self.run_study("15", "--ohlcv", path, code="hpo_dataset_invalid",
-                       refused=f"{path} line 22" + refusal(stamps[20], "microseconds"))
+    def test_the_newer_part_of_a_file_in_another_unit(self) -> None:
+        right = self.write(times("15"), "right.csv")
+        for unit, write in FORMS.items():
+            if unit == "seconds":
+                continue  # They would lie ahead of the milliseconds: no order, so no such file.
+            with self.subTest(unit=unit):
+                stamps = times("15")
+                stamps[20:] = [write(stamp) for stamp in stamps[20:]]
+                path = self.write(stamps)
+                self.same(self.run_study, "15", ("--ohlcv", right), ("--ohlcv", path),
+                          converted(path, f"{unit} from line 22 on"))
+
+    def test_seconds_with_a_wrong_timeframe(self) -> None:
+        right = self.write(times("240"), "right.csv")
+        path = self.write([stamp // 1000 for stamp in times("240")])
+        for told in ("15", "60", "1D"):
+            with self.subTest(told=told):
+                self.same(self.run_study, told, ("--ohlcv", right), ("--ohlcv", path),
+                          converted(path, "seconds"))
 
     def test_made_up_bars_beside_1970_are_no_seconds(self) -> None:
         for first in (0, 1000, 60_000):
-            with self.subTest(first=first):
-                self.run_study("15", "--ohlcv", self.write(times("15", first=first)))
+            for timeframe in LENGTHS:
+                with self.subTest(first=first, timeframe=timeframe):
+                    done = self.run_study(
+                        timeframe, "--ohlcv", self.write(times(timeframe, first=first)))
+                    self.assertEqual(self.said(done), [])
+
+    def test_a_time_of_no_unit_counts_as_it_stands(self) -> None:
+        ticks = [621_355_968_000_000_000 + stamp * 10_000 for stamp in times("15")]
+        minutes = [20240101096000 + number for number in range(40)]  # sixty of them
+        later = times("15", first=7_258_118_400_000)  # 2200
+        for stamps, row in ((ticks, 2), (minutes, 2), (later, 2),
+                            ([*times("15")[:30], *ticks[30:]], 32)):
+            with self.subTest(first=stamps[0], row=row):
+                path = self.write(stamps)
+                done = self.run_study("15", "--ohlcv", path)
+                self.assertEqual(self.said(done), [
+                    f"pineforge-hpo-native: warning: {path} line {row}: {stamps[row - 2]} is no "
+                    "time before the year 2100, in milliseconds or in another unit. It counts as "
+                    "milliseconds as it stands, so days and hours are wrong there."])
 
     def test_a_binary_chart_in_another_unit(self) -> None:
-        right = times("15")
-        for unit, (write, _) in {None: (lambda ms: ms, ""), **UNITS}.items():
+        def binary(stamps, name):
+            path = self.root / name
+            path.write_bytes(b"".join(struct.pack(
+                "<5dq", 100 + n % 7, 102 + n % 7, 98 + n % 7, 101 + n % 7, 1, stamp)
+                for n, stamp in enumerate(stamps)))
+            Path(f"{path}.json").write_text(json.dumps({
+                "format": "pf_bar_t/v1", "record_size": 48, "symbol": "TEST", "tf": "15",
+                "count": len(stamps), "first_ts": stamps[0], "last_ts": stamps[-1],
+                "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}), encoding="utf-8")
+            return path
+
+        right = binary(times("15"), "right.bin")
+        for unit, write in FORMS.items():
             with self.subTest(unit=unit):
-                stamps = [write(stamp) for stamp in right]
-                path = self.root / f"{unit}.bin"
-                path.write_bytes(b"".join(
-                    struct.pack("<5dq", 100, 102, 99, 101, 1, stamp) for stamp in stamps))
-                Path(f"{path}.json").write_text(json.dumps({
-                    "format": "pf_bar_t/v1", "record_size": 48, "symbol": "TEST", "tf": "15",
-                    "count": len(stamps), "first_ts": stamps[0], "last_ts": stamps[-1],
-                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}), encoding="utf-8")
-                self.run_study("15", "--ohlcv-bin", path, code="hpo_dataset_invalid", refused=None
-                               if unit is None else f"{path} bar 1" + refusal(stamps[0], unit))
+                path = binary([write(stamp) for stamp in times("15")], "other.bin")
+                self.same(self.run_study, "15", ("--ohlcv-bin", right), ("--ohlcv-bin", path),
+                          converted(path, unit))
 
     def test_the_finer_bars_of_the_chart(self) -> None:
-        chart = self.write(times("240"))
-        for unit, (write, _) in UNITS.items():
+        seconds = [FIRST + number * 15_000 for number in range(8)]
+        finer = ("--aux-security-input-tf", "15S", "--aux-security-feed")
+        right = self.write(seconds, "right.csv")
+        for unit, write in FORMS.items():
             with self.subTest(unit=unit):
-                stamps = [write(stamp) for stamp in times("15")]
-                path = self.write(stamps, "finer.csv")
-                self.run_study("240", "--ohlcv", chart, "--aux-security-feed", path,
-                               "--aux-security-input-tf", "15", code="hpo_dataset_invalid",
-                               refused=f"{path} line 2" + refusal(stamps[0], unit))
+                path = self.write([write(stamp) for stamp in seconds], "finer.csv")
+                self.same(self.run_fake, "5", (*finer, right), (*finer, path),
+                          converted(path, unit))
 
     def test_the_bars_of_another_symbol(self) -> None:
-        chart = self.write(times("240"))
-        index = self.root / "index.json"
         for timeframe in ("15", "1D"):
-            for unit, (write, _) in UNITS.items():
-                for with_closes in (False, True):
+            opens = times(timeframe)
+            for with_closes in (False, True):
+                closes = [stamp + LENGTHS[timeframe] for stamp in opens] if with_closes else None
+
+                def index(write, name, timeframe=timeframe, opens=opens, closes=closes):
+                    prices = self.write([write(stamp) for stamp in opens], f"{name}.csv",
+                                        closes and [write(stamp) for stamp in closes])
+                    path = self.root / f"{name}.json"
+                    path.write_text(json.dumps({"symbols": {"OTHER:Y": {
+                        "feeds": {timeframe: prices.name}}}}), encoding="utf-8")
+                    return path, f"feed OTHER:Y@{timeframe} ({prices})"
+
+                right, _ = index(lambda ms: ms, "right")
+                for unit, write in self.forms(timeframe):
                     with self.subTest(timeframe=timeframe, unit=unit, closes=with_closes):
-                        right = times(timeframe)
-                        stamps = [write(stamp) for stamp in right]
-                        closes = [write(stamp + LENGTHS[timeframe]) for stamp in right]
-                        path = self.write(stamps, "other.csv", closes if with_closes else None)
-                        index.write_text(json.dumps(
-                            {"symbols": {"OTHER:Y": {"feeds": {timeframe: path.name}}}}),
-                            encoding="utf-8")
-                        self.run_study(
-                            "240", "--ohlcv", chart, "--symbol-feeds", index,
-                            code="hpo_study_spec_invalid",
-                            refused=f"feed OTHER:Y@{timeframe} ({path}) line 2"
-                            + refusal(stamps[0], unit))
+                        path, name = index(write, "other")
+                        self.same(self.run_fake, "1", ("--symbol-feeds", right),
+                                  ("--symbol-feeds", path), converted(name, unit))
+
+    def test_a_wrong_row_of_a_file_in_seconds_is_named(self) -> None:
+        stamps = [stamp // 1000 for stamp in times("15")]
+        stamps[30] = stamps[29]
+        path = self.write(stamps)
+        index = self.root / "index.json"
+        index.write_text(json.dumps({"symbols": {"OTHER:Y": {"feeds": {"15": path.name}}}}),
+                         encoding="utf-8")
+        done = self.run_fake("1", "--symbol-feeds", index, code=1)
+        self.assertIn(f"({path}) line 32: timestamps must increase", done.stderr)
 
     def trade_start(self, chart: Path, given: int | str, expected: int, unit: str | None = None,
                     outside: str | None = None, timeframe="240"):
@@ -181,7 +254,7 @@ class PriceTimesTests(unittest.TestCase):
         self.assertEqual(self.trade_start(chart, 0, 0)[0], 4)
         with self.subTest(unit="date"):
             self.assertEqual(self.trade_start(chart, 20240112, start, "UTC date"), reference)
-        for unit, (write, _) in UNITS.items():
+        for unit, write in UNITS.items():
             with self.subTest(unit=unit):
                 self.assertEqual(self.trade_start(chart, write(start), start, unit), reference)
         for unit, scale in (("microseconds", 1000), ("nanoseconds", 1_000_000)):
@@ -339,7 +412,7 @@ class PriceTimesTests(unittest.TestCase):
                 self.assertEqual(reference, all_trades)
             else:
                 self.assertEqual(reference[0], 0)
-            for unit, raw in [("UTC date", day), *((k, write(ms)) for k, (write, _) in UNITS.items())]:
+            for unit, raw in [("UTC date", day), *((k, write(ms)) for k, write in UNITS.items())]:
                 with self.subTest(day=day, unit=unit):
                     self.assertEqual(self.trade_start(chart, raw, ms, unit, outside, "1D"), reference)
         after = FIRST + 366 * DAY

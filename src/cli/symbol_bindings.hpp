@@ -262,10 +262,10 @@ inline Json context_facts(const ChartSymbolFacts& facts) {
 inline std::shared_ptr<const Dataset> load_bound_chart(const ChartDataDeclaration& declaration) {
     std::shared_ptr<const Dataset> owner;
     try {
-        owner = std::make_shared<const Dataset>(
+        owner = std::make_shared<const Dataset>(with_time_notice(
             declaration.format == ChartDataFormat::Csv
                 ? Dataset::load_csv(declaration.path, declaration.input_tf)
-                : Dataset::load_bin(declaration.path, declaration.verify_bin));
+                : Dataset::load_bin(declaration.path, declaration.verify_bin)));
     } catch (const HpoError&) {
         throw;
     } catch (const std::runtime_error& error) {

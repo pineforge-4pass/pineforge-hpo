@@ -3819,8 +3819,9 @@ static PreparedStudy prepare_study_inputs(
     pfh::detail::check_output_kind(options.trials_file, OutputKind::trials, options.overwrite);
     pfh::detail::check_output_kind(options.scheduler_stats, OutputKind::statistics, options.overwrite);
     if (!options.aux_security_path.empty())
-        options.aux_security_feed.bars = std::make_shared<const pfh::Dataset>(
-            pfh::Dataset::load_csv(options.aux_security_path, options.aux_security_feed.input_tf));
+        options.aux_security_feed.bars =
+            std::make_shared<const pfh::Dataset>(pfh::detail::with_time_notice(pfh::Dataset::load_csv(
+                options.aux_security_path, options.aux_security_feed.input_tf)));
     // The index may name another input indirectly. Open the folder only once
     // these checks have finished, but before admitting the folder's history.
     if (folder)
@@ -3985,9 +3986,10 @@ static PreparedStudy prepare_study_inputs(
     if (options.seccomp)
         install_runner_seccomp();
     auto plugin = std::make_shared<pfh::StrategyPlugin>(options.strategy);
-    auto dataset = std::make_shared<pfh::Dataset>(options.ohlcv_bin.empty()
-        ? pfh::Dataset::load_csv(options.ohlcv, options.input_timeframe)
-        : pfh::Dataset::load_bin(options.ohlcv_bin, options.verify_bin));
+    auto dataset = std::make_shared<pfh::Dataset>(pfh::detail::with_time_notice(
+        options.ohlcv_bin.empty()
+            ? pfh::Dataset::load_csv(options.ohlcv, options.input_timeframe)
+            : pfh::Dataset::load_bin(options.ohlcv_bin, options.verify_bin)));
     if (options.trade_start_ms)
         options.trade_start_ms =
             normalize_moment_ms("trade_start_ms", *options.trade_start_ms, *dataset, false,

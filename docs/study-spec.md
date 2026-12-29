@@ -175,7 +175,8 @@ CSV requires `timestamp,open,high,low,close`; optional `volume` and `time_close`
 columns are ignored. UTF-8/BOM, Unicode decimal digits and whitespace follow the release
 harness; a CSV field is at most 131072 characters. Prices are finite; volume is
 nonnegative finite or empty/NaN. Opens
-strictly increase; times are Unix milliseconds within ±9007199254740991. Closes are after
+strictly increase; times are Unix milliseconds within ±9007199254740991, or in one of the
+[other forms](#price-times), closes in the same as opens. Closes are after
 open and at/before the next open. Missing closes default to open plus timeframe (UTC
 calendar months clamp to the month's last day). Session-bound feeds should provide closes.
 Header-only empty feeds are allowed.
@@ -426,10 +427,20 @@ requests participate in duplicate prevention.
 
 The current run command accepts one dataset. The CSV loader expects normalized
 OHLCV rows with timestamps compatible with PineForge's public bar contract. A volume
-may be `nan`. The times are milliseconds since 1970: a file with seconds, microseconds or
-nanoseconds is refused, and so is one with finer bars or with those of another symbol. A time from
-the year 2100 on counts as microseconds or nanoseconds, and times beside 1970 count as seconds when
-the bars stand a thousandth of their timeframe apart.
+may be `nan`. The times are milliseconds since 1970.
+
+<a id="price-times"></a>
+Times in seconds, microseconds or nanoseconds, and UTC dates in digits (`20240112` or
+`20240112093000`), are converted to milliseconds, in a chart, in its finer bars and in the bars of
+another symbol. One line on standard error names the file, the unit and the first bar's time, so
+look whether that is right. A time that would lie behind the year 2099 in milliseconds tells its unit
+by its size, row by row. For smaller ones the whole file counts: they are dates if every one is a
+date, and seconds if the bars stand as far apart as their timeframe asks for, or if all of them are
+from 1990 or later and would be nearer to each other in milliseconds than a bar is long. A time
+that fits nothing counts as milliseconds as it stands, and a warning names its row.
+
+The single backtest of engine 2.0.2 converts no times. To compare a trial with a backtest, give both
+a file in milliseconds.
 
 - `id`: unique non-empty ID referenced by the strategy;
 - `ohlcv`: CSV path relative to the StudySpec;
@@ -483,8 +494,9 @@ are refused as `sidecar` (`hpo_dataset_invalid`, with the engine's cause text
 `full` is the default and compares SHA-256 of the entire mapped file, without a prefix.
 `sidecar` checks all metadata and digest shapes but skips the digest comparison.
 Both modes scan every record:
-OHLC prices must be finite, volume nonnegative or NaN, and timestamps strictly increasing and in
-milliseconds, by the same rules as in a CSV.
+OHLC prices must be finite, volume nonnegative or NaN, and timestamps strictly increasing. Times
+in another unit are converted by [the same rules](#price-times) as in a CSV; the bars are copied
+into memory then.
 In-place rewriting or truncation of a mapped file is unsupported. Publish a new file by
 write-then-`rename`/`os.replace`, keeping each mapped inode immutable for the dataset's lifetime.
 The native runner keeps the original descriptor open and compares `st_dev`, `st_ino`, `st_size`,
