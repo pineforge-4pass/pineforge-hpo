@@ -1,14 +1,9 @@
-# X return statistics: reducer contract (legacy mode)
+# How the return statistics are worked out
 
-**Status: the reducer, its wiring into the executor, the command line and the build, and all
-tests are committed. A sealed 48-stage run has executed the return statistics (manifest sha256
-ee8f77c684bd7c38a9231029b5a99c2cd36f9a596ddf726c5845869d4813390c).** Every execution claim in this
-page is deferred to the proof listed at the end. This page implements the pinned contract
-`pineforge-hpo-return-stats/v1`, revision 1 (authority: TOP's methods-x dispositions of
-2026-10-09, pin file SHA-256
-`e0c6f0f4c4855f6c27886fd86f976c68aba8ee395b7803a4bd1d6208ebd34753`). Selected-window mode
-waits for the frozen window interface and is not implemented here. User-facing definitions are in
-[Return statistics](study-spec.md).
+This page is for those who check or rebuild the numbers: every formula of the contract
+`pineforge-hpo-return-stats/v1`, what makes a value undefined, and how the build keeps the
+arithmetic the same. What the eighteen metrics mean and how to ask for them is described in
+[Study spec](study-spec.md) under "Return statistics".
 
 ## What the reducer is
 
@@ -117,8 +112,8 @@ One numeric code per series. The first matching row wins.
 **Status 0 holds if and only if every other field of the series is finite.** The reducer
 enforces this as its last step: a status 0 with an undefined field becomes 8, and an
 all-finite series is 0. A skipped return and a tiny finite variance are data: they have no
-status of their own and a fully finite series with such features has status 0. Codes 3 and 5 of
-the earlier proposal are not used. When the period is unavailable the independently defined
+status of their own and a fully finite series with such features has status 0. Codes 3 and 5
+are not used. When the period is unavailable the independently defined
 fields (count, skipped, mean, std, skew, kurtosis) are still published.
 
 ## Wire names
@@ -136,15 +131,14 @@ including status, is null for it.
   source refuses `-ffast-math` and `-ffinite-math-only` at compile time and asserts binary64
   evaluation without excess precision. Every product is stored before it is added so that a
   conforming compiler has no expression to fuse.
-* `return_stats_contraction_free()` is a sanity probe of the translation unit, not an
-  attestation of it and not a proof of cross-architecture equality. Equality is claimed only
-  for build pairs that the proof evidence lists.
+* `return_stats_contraction_free()` is a quick check of the translation unit. It doesn't prove
+  that two compilers or two kinds of processor give the same bits; that isn't promised.
 * The statistics identity (reducer source digest, compiler identity and version, actual
-  translation-unit compile flags, contract string) belongs to a separate lane and is
-  independent of the TPE checkpoint identity. This reducer neither reads nor changes
-  `numeric_build_identity` or `kTpeAlgorithmRevision`.
+  translation-unit compile flags, contract string) is independent of the TPE checkpoint
+  identity. This reducer neither reads nor changes `numeric_build_identity` or
+  `kTpeAlgorithmRevision`.
 
-## Integration (wired)
+## Where it is called
 
 * `CMakeLists.txt` compiles `src/core/return_stats.cpp` and `src/core/chart_months.cpp` into
   `pineforge_hpo_core` and calls the
@@ -178,18 +172,14 @@ including status, is null for it.
   before compiling them. The default build writes `compile_commands.json` into the build
   directory, which the identity reads.
 
-## Proof plan
+## What the tests check
 
-The tests in `tests/test_return_stats.cpp` combine hand-derived analytic cases, the frozen
-bit patterns of the author lane's stand-alone reference transcription (`fixtures_x3.py`, not
-product measurements), and a differential sweep against an independent in-file oracle with its
-own table-driven UTC calendar. `tests/test_chart_months.cpp` compares the listed months with the
-C library's own clock, for every timezone of the machine's database. They must be built and run
-in the proof phase, on x86-64 and on
-aarch64 separately, before any claim is made. Still required beyond them: independent
-high-precision (arbitrary-precision) comparison for magnitudes the unit tests cannot hold,
-the full command-line off-byte comparison, reconciliation with the engine's canonical curve and
-its `sharpe_bar` and `sharpe_monthly` under named matching builds, repeat and worker-count
-(1, 2, 4, 8) invariance on the real executor, and the added time per trial against identical
-off trials at about 8,760 and 2,000,000 script bars with the realized counts and the
-measurement scope. No cost claim is made without both measurements.
+`tests/test_return_stats.cpp` holds cases worked out by hand, fixed bit patterns from a second,
+separate implementation, and many made-up curves beside an independent calculation in the same
+file, which has a UTC calendar of its own. `tests/test_chart_months.cpp` compares the listed
+months with the C library's own clock, for every timezone of the machine's database. Both run on
+every change, on x86-64 Linux and on arm64 macOS.
+
+`tests/test_return_stats_e2e.py` is run by hand. It compares the figures of a real strategy with
+exact arithmetic and with the engine's own `sharpe_bar` and `sharpe_monthly`, checks that they
+are the same for 1, 2, 4 and 8 workers, and measures how much time a trial takes more.

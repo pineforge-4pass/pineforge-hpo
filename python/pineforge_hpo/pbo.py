@@ -20,7 +20,8 @@ Every number is plain binary64 arithmetic in a fixed operation order, with no fu
 operations and no tolerance. Counts and the sign of the logit are exact integer arithmetic; only
 the logarithm of a logit value depends on the platform math library. Contract text and defaults:
 ``docs/pbo.md``.
-Status: the native-proof PBO run uses synthetic data only; PBO on real data is not yet proven.
+The tests use made-up prices. They check the arithmetic, not how well the figure works on real
+markets.
 """
 
 from __future__ import annotations

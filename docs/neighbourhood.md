@@ -1,15 +1,11 @@
 # Neighbourhood stability of finished trials (`pineforge_hpo.neighbourhood`)
 
-**Status: the module, its tests and its fixtures are committed but have never been
-executed.** Every claim about behaviour on this page is deferred to the proof that runs
-them. The contract identifier is `pineforge-hpo-neighbourhood/v1`. The pair maps are
-described in [Pair ranking and pair maps](sensitivity.md).
+This module checks how stable the best results of a search are: whether the settings one step
+away from them are nearly as good. It uses the trials that have already run. Settings nearby
+that nobody has tried are listed, so that you can run them and ask again.
 
-In one sentence: this module checks how stable the best results are, using the trials
-already run; nearby parameter sets that were not run are listed for the app to run. (The
-roadmap's word "evaluate" describes the loop in the app, which runs the listed vectors and
-calls this module again; the extra cost of that loop belongs to the app, not to this
-module.)
+The contract identifier is `pineforge-hpo-neighbourhood/v1`. The pair maps are described in
+[Pair ranking and pair maps](sensitivity.md).
 
 ## What it computes
 

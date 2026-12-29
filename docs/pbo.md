@@ -1,13 +1,16 @@
 # Probability of backtest overfitting (PBO) from block moments
 
-**Status:** the module, native block producer and a synthetic curve-checking route are
-implemented. Execution of the new route still needs validation. The module uses only the
-standard library. Any faster implementation must reproduce its results bit for bit.
+This module estimates how likely it is that the best setting of a search was only lucky. The
+module uses only the standard library. Any faster implementation must reproduce its results bit
+for bit.
 
 **Native input.** The native runner accepts `--pbo-blocks S` to publish a table of block moments
 (count, sum and centred second moment per block, one record per completed trial) and its
-result-level layout. The proof route checks mechanics on a deterministic synthetic dataset.
-It proves mechanics only, not market behaviour. PBO on real data is not proven.
+result-level layout.
+
+**What is tested.** The tests use made-up prices whose results are worked out in a second,
+independent way. They check the arithmetic and the file format. They don't show how well the
+figure tells a good strategy from a lucky one on real markets.
 
 The method is combinatorially symmetric cross-validation (CSCV) and the probability of backtest
 overfitting of Bailey, Borwein, Lopez de Prado and Zhu, "The Probability of Backtest
