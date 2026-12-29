@@ -8,14 +8,14 @@ part of the normal build.
 
 | Suite | Purpose | Status |
 |---|---|---|
-| [`optuna/`](optuna/README.md) | Compare PineForge native TPE with official Optuna TPE on paired synthetic problems | Active |
+| [`optuna/`](optuna/README.md) | Check the native TPE on synthetic problems beside a pinned reference implementation of the published method | Active |
 | `batching/` | Compare baseline, logical batches, fixed lag, and prefix pruning on real strategies | Active |
 | [`scaling/`](scaling/README.md) | History-flat acquisition, million-trial outputs, and pinned quality replay | Active |
 | [`warm/`](warm/README.md) | Binary warm-load resources and actual v0.5 JSON bitwise continuation | Active |
 | [`noreplay/`](noreplay/README.md) | No-replay continuation, exact full-history multicore fit, checkpoint equivalence | Active |
 | [`study_folder/`](study_folder/README.md) | What a part of a study in a folder costs behind 10,000, 1,000,000 and 100,000,000 trials | Active |
 
-The Optuna suite includes continuous, non-separable, mixed-type, log-scale, and
+The first suite includes continuous, non-separable, mixed-type, log-scale, and
 million-candidate discrete objectives. Its checked-in
 [`results-2026-07-18.md`](optuna/results-2026-07-18.md) is a historical result,
 not a universal performance claim. Its reviewed
@@ -105,5 +105,5 @@ New or changed suites should follow these rules:
    `optuna/evidence/` only when it is linked to a published result and includes
    its metadata sidecar and verified hashes.
 
-See the Optuna suite's [methodology](optuna/METHODOLOGY.md) and
+See the first suite's [methodology](optuna/METHODOLOGY.md) and
 [result schema](optuna/RESULTS_SCHEMA.md) for its exact contract.

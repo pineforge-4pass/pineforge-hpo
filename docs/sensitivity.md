@@ -1,12 +1,11 @@
 # Pair ranking and pair maps (`pineforge_hpo.sensitivity`)
 
-**Status: the module, its tests and its fixtures are committed but have never been
-executed.** Every claim about behaviour on this page is deferred to the proof that runs
-them. It builds on [Neighbourhood stability of finished trials](neighbourhood.md) and uses
-the same contract identifier, `pineforge-hpo-neighbourhood/v1`.
+This module shows what happens around the best results of a search when two inputs change
+together. It uses the trials that have already run. Settings nearby that nobody has tried are
+listed, so that you can run them and ask again.
 
-In one sentence: this module checks how stable the best results are, using the trials
-already run; nearby parameter sets that were not run are listed for the app to run.
+It builds on [Neighbourhood stability of finished trials](neighbourhood.md) and uses the same
+contract identifier, `pineforge-hpo-neighbourhood/v1`.
 
 ## What it computes
 

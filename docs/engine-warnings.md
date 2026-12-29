@@ -81,12 +81,9 @@ its numbers as texts. In a walk-forward `study.json` has the warnings of a windo
 
 ## What has to be read first
 
-Some warnings can change every figure. For example, `session_cut_at_midnight` means that trading
-hours are cut in two at midnight. If the market's evening belongs to the next day, the run counts
-that evening for the wrong day. `market_not_named` explains which market facts the engine needs
-to place bars on the right day. Search and walk-forward results put these warnings, rejected
-settings, skipped rates, recovered prices, changes to market terms and bars outside the named
-hours ahead of every figure:
+Some warnings can change every figure. The engine that comes with 2.0.3 gives one of this kind,
+`bars_outside_named_hours`: bars of the chart open outside the trading hours that the search was
+given. Search and walk-forward results put such a warning ahead of every figure:
 
 ```json
 "read_first": ["..."]

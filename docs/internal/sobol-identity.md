@@ -6,11 +6,8 @@ differ. This note describes how the identity is produced, what it binds and what
 when it is deliberately unavailable, and how to wire it into the root build. Prefix:
 `portable-sobol-v1`.
 
-Status: the helpers, the runtime unit and their tests had not been configured, built or run when
-this note was written. A sealed 48-stage run has since executed the Sobol sampler (manifest sha256
-ee8f77c684bd7c38a9231029b5a99c2cd36f9a596ddf726c5845869d4813390c).
-Every statement below describes intended behaviour and is confirmed only by the build-and-test
-proof listed at the end of this note.
+`tests/test_sobol_identity.py` checks these rules on every change, with made-up compile commands
+and with copies of this project.
 
 The identity is a distinct component identity. It does not reuse the TPE checkpoint identity,
 `PFH_NUMERIC_BUILD_FLAGS_HASH` or the numeric flag recipe, and it does not change them. The
@@ -251,8 +248,7 @@ An unbound build carries only the format line, `contract=`, `capability=unbound`
 
 ## Integration calls (root and tests build files)
 
-The root build now contains this wiring (`docs/internal/methods-g1-wire.md` lists every shared
-seam). The four Sobol sources are in the `add_library(pineforge_hpo_core ...)` source list, the
+The root build contains this wiring. The four Sobol sources are in the `add_library(pineforge_hpo_core ...)` source list, the
 generated table `sobol_table_joe_kuo_d6_1024.inc` is included by the engine, and the block below
 stands in `CMakeLists.txt` after the return-statistics block (so its consumers exist) and after the
 last change to the compiler flags. The marker comments let the test cut the block out to build the

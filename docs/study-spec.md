@@ -1951,12 +1951,6 @@ These inputs of the engine's `pineforge-run` have no place in a study:
   those. Search without it, then run the best settings once with `pineforge-run` and that option.
 - `--aux-security-finer-feed`: a second file of finer bars for the script's requests. A study takes
   one, `aux_security_feed`.
-- `--market-profile`: a ready market by its name. Write it into a file, which the search takes:
-
-  ```bash
-  pineforge-run --show-market-profile us-shares > market.json
-  pineforge-hpo run study.json --syminfo market.json --output result.json
-  ```
 
 ## Explicitly later
 

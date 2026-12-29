@@ -176,7 +176,7 @@ docker run --rm --env-file out/best.env \
 with `-v "$PWD/market.json:/in/market.json:ro" -e PINEFORGE_SYMINFO=/in/market.json`.
 
 - The best settings have seen every bar of the file. How a search does on bars that it hasn't seen,
-  a [walk-forward](docs/native-walkforward.md) shows. It is newer than 2.0.2;
+  a [walk-forward](docs/native-walkforward.md) shows. It comes with 2.0.3;
   `docker run --rm ghcr.io/pineforge-4pass/pineforge-release hpo --help` says whether your image
   has it.
 - This page and `docs/` describe the source as it stands here. The image has the
@@ -891,14 +891,11 @@ future account-level execution model are documented in
 The benchmark suite separates optimizer quality from proposal/feedback API overhead and records raw
 per-seed results. It includes standard nonlinear functions, a mixed-type interaction
 problem, and an independently exhaustively verified one-million-candidate discrete
-problem. The native TPE comparison pins official Optuna in an isolated benchmark-only
-environment; Optuna is not a runtime dependency.
+problem. A check on every change runs the TPE sampler beside a pinned reference implementation of
+the published method; the program itself does not need it.
 
 Start with [`benchmarks/README.md`](benchmarks/README.md) for the benchmark protocol,
 smoke/full commands, output schema, fairness rules, and guidance for contributing results.
-The detailed native-versus-Optuna methodology lives in
-[`benchmarks/optuna/README.md`](benchmarks/optuna/README.md), with the checked-in reference
-run in [`results-2026-07-18.md`](benchmarks/optuna/results-2026-07-18.md).
 
 Published numbers are evidence for the tested problems, budgets, seeds, and machine—not a
 claim that one sampler dominates every backtest surface.

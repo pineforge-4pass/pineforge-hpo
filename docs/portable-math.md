@@ -289,37 +289,6 @@ Earlier experiments remain retained: literal replacement ratio 1.5327
 first fast result 0.9196 aggregate but failing individual linear/log-real upper bounds
 1.06855/1.05648. The final wide-interval fast path was required to pass every space.
 
-## Native TPE versus Optuna
-
-The pinned Optuna 4.9.0 smoke and standard six-problem/five-seed profiles both pass
-on an aarch64 Linux host. The standard run uses seeds 17, 41, 73,
-109 and 149 and each problem's declared trial budget. It emits 60 rows and checks
-the declared optima in both implementations; all 1,000,000 discrete candidates are
-enumerated, confirming a unique minimum of zero and a second-best value of 17.
-The existing absolute optimum tolerance of 1e-12 and relative tie tolerance
-`1e-12 * max(1, abs(native_regret), abs(optuna_regret))` are unchanged.
-
-| Problem | Native median regret | Optuna median regret | Floor-adjusted median ratio | Wins native / Optuna / tie |
-|---|---:|---:|---:|---|
-| Branin-2 | 0.01112884 | 0.05180082 | 0.342 | 3 / 2 / 0 |
-| Hartmann-3 | 0.003242738 | 0.008050801 | 0.734 | 3 / 2 / 0 |
-| Rosenbrock-6 | 4.690910 | 5.828791 | 0.833 | 4 / 1 / 0 |
-| Rotated Rastrigin-6 | 20.43591 | 17.13027 | 1.182 | 2 / 3 / 0 |
-| Mixed log | 0.3561900 | 0.6045869 | 0.602 | 4 / 1 / 0 |
-| Million discrete | 8711 | 10552 | 0.826 | 3 / 2 / 0 |
-
-Aggregate paired wins are 19 / 11 / 0; the existing floor-adjusted, clipped
-geometric paired regret ratio is 0.825. These are optimizer-quality observations,
-not a promise of identical Optuna proposals or superiority on every problem.
-Optuna found the exact million-discrete optimum in one of five runs; native TPE
-found none. Smoke has 3 / 0 / 0 wins and a geometric ratio of 0.503; it is not the
-full quality proof. Public-API timing includes Optuna's Python/storage overhead
-and is distinct from the proposal-only regression experiment.
-
-Standard CSV SHA-256: `76ac5bdf569ecefa34484d35ad5950f22f34b2e49fbd248e1fce017234264123`.
-Metadata SHA-256: `ce2f09c8a5278b52408bfc187ccf8dbb373b741fc64fd0dea829d5d9c256ad7a`.
-`scripts/verify_portable_math.sh optuna` reproduces the protocol.
-
 ## Release gate receipts
 
 The numerical implementation at `deb9b1167df7ccab61a0484c0b87434f6b939a18` has
