@@ -1,9 +1,8 @@
 # Native product-TPE validation
 
 This document records the deterministic nonlinear test suites used to decide
-whether PineForge's clean-room C++ product-TPE is usable. It does not claim
-proposal-sequence compatibility with Optuna, and it does not treat one lucky
-seed as evidence.
+whether PineForge's clean-room C++ product-TPE is usable. It does not treat one
+lucky seed as evidence.
 
 Every comparison uses the same search space and trial budget for TPE, seeded
 random, and diagnostic dlib global search. Objectives are minimized and results
@@ -59,73 +58,28 @@ nonlinear and mixed spaces. They do not make product-TPE a covariance-aware
 optimizer: dlib remains much stronger on Hartmann-6 and Rosenbrock-6 in this
 run. Multivariate or grouped TPE would be a separate algorithmic extension.
 
-## Official Optuna 4.9.0 comparison
+## A space of a million candidates
 
-A separate reproducible benchmark compares the final native implementation
-directly with official Optuna 4.9.0 `TPESampler`. Both receive the same problem,
-typed search space, seed, sequential minimize schedule, trial budget, 10 startup
-trials, 24 EI candidates, prior weight, and default univariate/product mode.
-Different RNGs and Parzen implementations mean proposal sequences are not
-expected to match.
+The suite also has a space of six integer dimensions with exactly `10^6` candidates and a
+coupled, rugged objective whose unique optimum and second-best value were checked by full
+enumeration. With 1,000 trials and five seeds, by the number of `startup_trials`:
 
-| Problem | Native median regret | Optuna median regret | Paired native/Optuna |
-| --- | ---: | ---: | ---: |
-| Branin-2 | 0.01112884 | 0.05180082 | 3/2 |
-| Hartmann-3 | 0.003242738 | 0.008050801 | 3/2 |
-| Rosenbrock-6 | 4.690910 | 5.828791 | 4/1 |
-| Shifted, rotated Rastrigin-6 | 20.43591 | 17.13027 | 2/3 |
-| Mixed typed/log | 0.3561900 | 0.6045869 | 4/1 |
-
-Across 25 paired runs, native won 16 and Optuna won 9; the bounded geometric
-paired-regret ratio was `0.664`. Native therefore compares credibly with the
-official implementation on this suite, but it does not dominate it. In
-particular, Optuna won the rotated Rastrigin median, consistent with this being
-a hostile correlated surface for PineForge's product-density model.
-
-The suite also includes a six-integer-dimension space with exactly `10^6`
-candidates and a coupled, rugged objective whose unique optimum and second-best
-value were checked by full enumeration. With 1,000 trials over five paired
-seeds, the default 10-startup profile produced:
-
-| Metric | Native TPE | Optuna TPE |
+| Metric | 10, the default | 200 |
 | --- | ---: | ---: |
-| Median best regret | 8711 | 10552 |
-| Paired wins | 3/5 | 2/5 |
-| Median unique candidates | 517 | 386 |
-| Median duplicate candidates | 483 | 614 |
-| Exact-optimum runs | 0/5 | 1/5 |
-
-Optuna's one exact-hit run proposed the optimum 144 times. This is a useful
-example of exploitation succeeding once it finds the right basin, while also
-showing how expensive backtest budgets can be consumed by duplicate parameter
-sets.
-
-An exploration-heavy companion changed only `startup_trials` from 10 to 200,
-or 20% of the fixed budget:
-
-| Metric | Native TPE | Optuna TPE |
-| --- | ---: | ---: |
-| Median best regret | 3852 | 8854 |
-| Paired wins | 4/5 | 1/5 |
-| Median unique candidates | 985 | 439 |
-| Median duplicate candidates | 15 | 561 |
+| Median best regret | 8711 | 3852 |
+| Median unique candidates | 517 | 985 |
+| Median duplicate candidates | 483 | 15 |
 | Exact-optimum runs | 0/5 | 0/5 |
 
-The larger startup allocation improved median regret for both implementations,
-and cut native median regret by about 56%. It did not uniformly improve every
-seed or retain Optuna's lucky exact hit. This supports testing an exploration-
-heavy profile for discontinuous strategy objectives; it does not establish 20%
-as a universal default. `startup_trials` is front-loaded exploration, not a
-persistent random-mixture policy, and it does not protect against backtest
-overfitting. Strategy studies must still compare multiple seeds and validate
+The larger startup allocation cut the median regret by about 56%. It did not improve every
+seed. This supports testing an exploration-heavy profile for discontinuous strategy
+objectives; it does not establish 20% of the budget as a universal default. `startup_trials`
+is front-loaded exploration, not a persistent random-mixture policy, and it does not protect
+against backtest overfitting. Strategy studies must still compare multiple seeds and validate
 on held-out windows or markets.
 
-The recorded public API sampler overhead is lower for native on every problem,
-but those timings include Python, Optuna Study/storage bookkeeping, and the
-different language runtimes. They are end-to-end scheduling overhead, not a
-pure estimator-kernel microbenchmark. Full raw methodology and reproduction
-commands are in
-[`benchmarks/optuna/results-2026-07-18.md`](../benchmarks/optuna/results-2026-07-18.md).
+A check on every change also runs the sampler beside a pinned reference implementation of the
+published method.
 
 ## Correctness contracts
 
