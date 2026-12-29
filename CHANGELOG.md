@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 2.0.3 (2026-12-30)
+
+- Engine and codegen stay at v2.0.2, and strategy libraries that 2.0.2 built are used as they are.
+  `--warm-start` goes on with a study that 2.0.2 began.
+  Pins: `external/pineforge-engine` (`99e74e6d9817e548975174a387fae9cc9068efe8`)
+  and `external/pineforge-codegen-oss` (`09e93490ff424fb059eeed53724720be3703d130`).
 - A run refuses to write its results or trials over a price file, strategy or other input,
   even through a link. Give each output its own name. You can still replace an older JSON or
   JSONL result with the result of continuing it, as long as the new one keeps all of its trials.

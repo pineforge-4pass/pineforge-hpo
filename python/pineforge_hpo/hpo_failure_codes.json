@@ -355,7 +355,7 @@
       "templates": [
         "There is no room on the disk for the study folder."
       ],
-      "since": "2.0.4"
+      "since": "2.0.3"
     },
     "hpo_study_file_damaged": {
       "class": "continuation",
@@ -364,7 +364,7 @@
       "templates": [
         "A file of the study folder is damaged."
       ],
-      "since": "2.0.4"
+      "since": "2.0.3"
     },
     "hpo_study_file_missing": {
       "class": "continuation",
@@ -373,7 +373,7 @@
       "templates": [
         "A file of the study folder is missing."
       ],
-      "since": "2.0.4"
+      "since": "2.0.3"
     },
     "hpo_study_format_unsupported": {
       "class": "continuation",
@@ -382,7 +382,7 @@
       "templates": [
         "This version doesn't know the format of the study folder."
       ],
-      "since": "2.0.4"
+      "since": "2.0.3"
     },
     "hpo_study_identity_mismatch": {
       "class": "continuation",
@@ -428,7 +428,7 @@
       "templates": [
         "The study folder holds a study that was made with other settings ({member})."
       ],
-      "since": "2.0.4"
+      "since": "2.0.3"
     },
     "hpo_study_ids_exhausted": {
       "class": "continuation",
@@ -437,7 +437,7 @@
       "templates": [
         "The study has used up all trial ids."
       ],
-      "since": "2.0.4"
+      "since": "2.0.3"
     },
     "hpo_study_io_failed": {
       "class": "resource",
@@ -459,7 +459,7 @@
       "templates": [
         "The study folder could not be used ({operation})."
       ],
-      "since": "2.0.4"
+      "since": "2.0.3"
     },
     "hpo_study_locked": {
       "class": "resource",
@@ -468,7 +468,7 @@
       "templates": [
         "Another program is at work in the study folder."
       ],
-      "since": "2.0.4"
+      "since": "2.0.3"
     },
     "hpo_study_spec_invalid": {
       "class": "request",
