@@ -149,6 +149,10 @@
   were read. Before, they counted as milliseconds without a word: the script got dates of 1970 or
   far ahead, and every rule on days or hours went wrong. For C++ callers, `Dataset::load_csv()`
   takes the timeframe of the bars as well, and `Dataset` gains `time_notice()`.
+- `syminfo.ticker` is the ticker of the `--syminfo` file, as in a single backtest. If the file has
+  none, it is what stands behind the colon of `tickerid`. Before, a search left it at `UNKNOWN`, so
+  a script that decides by its ticker traded otherwise in the search than in the backtest. Run such
+  a search again.
 - `trade_start_ms`, both window bounds and the walk-forward's `start_ms` and `end_ms`
   accept a date such as `20251201` at midnight UTC, even outside the price file. You can
   also give `2025-12-01`, `2025-12-01T09:30`, `2025-12-01T09:30:17Z` or `20251201093017`.

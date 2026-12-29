@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import json
 import os
 from pathlib import Path
+import re
 import select
 import signal
 import subprocess
@@ -188,7 +190,7 @@ SYMBOL_MEMBERS = {
     "session_kind": ("extended", "session_kind=extended "),
     "regular_hours": ("0845-1345:23456", "regular_hours=0845-1345:23456 "),
     "extended_hours": ("0845-1345:23456", "extended_hours=0845-1345:23456 "),
-    "tickerid": ("TEST:DEMO", "tickerid=TEST:DEMO "),
+    "tickerid": ("TEST:DEMO", "tickerid=TEST:DEMO ticker=DEMO "),
     "pro_name": ("TEST:DEMO1!", "pro_name=TEST:DEMO1! "),
     "_pineforge_runner_syminfo": ({"type": "futures", "strings": {"currency": "TWD"}},
                                   "type=futures currency=TWD "),
@@ -213,6 +215,18 @@ SYMBOL_MEMBERS = {
 # Facts of a record that set nothing, with the price step beside them.
 NOTHING_MORE = {"mintick": 0.25, "flag": True, "gone": None, "empty": "", "list": [1],
                 "object": {"a": 1}, "name\u0000": "x", "text": "a\u0000b"}
+
+# Records whose ticker stands in their ID, or in both, and what the fake sees in front of that ID.
+TICKER_IDS = (
+    ({"tickerid": "DEMO"}, ""),
+    ({"tickerid": "TEST:DEMO:X"}, ""),
+    ({"tickerid": "TEST:"}, ""),
+    ({"tickerid": '={"session":"extended","symbol":"TEST:DEMO"}'}, ""),
+    ({"tickerid": '={"inputs":{},"symbol":{"session":"extended","symbol":"TEST:DEMO"}}'}, ""),
+    ({"tickerid": '={"session":"extended"}'}, ""),
+    ({"tickerid": "TEST:2330", "ticker": 2330}, "ticker "),
+    ({"tickerid": "TEST:DEMO", "ticker": "OWN"}, "ticker=OWN "),
+)
 
 # What is no list of rates, by the report's reading of it. A value that the file leaves out, null
 # or an empty list hands nothing over.
@@ -249,6 +263,16 @@ def report_symbol_members(source: str) -> set[str]:
                              for row in node.iter.elts)
     return {node.value for node in found
             if isinstance(node, ast.Constant) and isinstance(node.value, str)}
+
+
+def report_ticker_rule(source: str):
+    """The function by which the report's runner takes the ticker out of an ID."""
+    nodes = [node for node in ast.parse(source).body
+             if isinstance(node, ast.FunctionDef) and node.name == "_ticker_of"
+             or isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "_ID_SYMBOL"]
+    names = {"json": json, "re": re, "suppress": contextlib.suppress}
+    exec(compile(ast.Module(nodes, []), "run_json.py", "exec"), names)
+    return names["_ticker_of"]
 
 
 def main() -> int:
@@ -304,6 +328,19 @@ def main() -> int:
                                    "--fixed-input", "ExpectedSymbolCalls", calls)
                 require(completed.returncode == 0,
                         f"a record's other fields were not handed over as {calls!r}: {content}: "
+                        f"{completed.stdout} {completed.stderr}")
+            # A record without a ticker names it in its ID, by the rule of the report itself.
+            ticker_of = report_ticker_rule((engine / "docker/run_json.py").read_text())
+            for record, own in TICKER_IDS:
+                named = own.startswith("ticker=")
+                ticker = "" if named else ticker_of(record["tickerid"])
+                calls = (f"{own}tickerid={record['tickerid']} "
+                         + (f"ticker={ticker} " if ticker else ""))
+                symbol_file.write_text(json.dumps(record))
+                completed = invoke(native, plugin, csv, "--syminfo", str(symbol_file),
+                                   "--fixed-input", "ExpectedSymbolCalls", calls)
+                require(completed.returncode == 0,
+                        f"the ticker of {record} was not handed over as {calls!r}: "
                         f"{completed.stdout} {completed.stderr}")
             baseline = json.loads(invoke(native, plugin, csv).stdout)["trials"][0]
             # The fake adds 1000 * qty_step + 10 * mincontract. Each is handed over only when it is

@@ -75,7 +75,7 @@ class EditorText(unittest.TestCase):
 
     def test_01_syminfo(self):
         command = self.study("--syminfo", self.file, "--fixed-input", "ExpectedSymbolCalls",
-                             f"tickerid={TICKER} mintick ")
+                             f"tickerid={TICKER} ticker={TICKER[5:]} mintick ")
         scores = []
         for tick in (0.25, 1):
             source = text({"syminfo": {"tickerid": TICKER, "mintick": tick}})

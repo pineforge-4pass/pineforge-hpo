@@ -1234,6 +1234,26 @@ std::vector<std::pair<std::int64_t, std::int64_t>> read_session_calendar(
     return calendar;
 }
 
+// The ticker in an ID: what stands behind the first colon of its symbol, or the whole symbol
+// without one. An ID with data settings holds the symbol as a member, and that member can be such
+// settings itself: ={"session":"extended","symbol":"X:ABC"}. Settings that can't be read hold none.
+std::string ticker_of(const std::string& id) {
+    using Kind = pfh::detail::Json::Kind;
+    auto symbol = id;
+    if (id.compare(0, 2, "={") == 0) {
+        try {
+            const auto settings = pfh::detail::parse_json(std::string_view(id).substr(1));
+            const auto* held = settings.find("symbol");
+            while (held && held->kind == Kind::Object)
+                held = held->find("symbol");
+            if (held && held->kind == Kind::String && held->value.find('\0') == std::string::npos)
+                symbol = held->value;
+        } catch (const std::exception&) {
+        }
+    }
+    return symbol.substr(symbol.find(':') + 1);
+}
+
 pfh::SymbolInfo read_symbol_info(const std::filesystem::path& file, bool calendar_named = false) {
     std::ifstream input(file, std::ios::binary);
     if (!input)
@@ -1391,6 +1411,14 @@ pfh::SymbolInfo read_symbol_info(const std::filesystem::path& file, bool calenda
             throw bad_fact("session_kind must be regular or extended");
         add_string(name, value->value);
     }
+    // A record without a ticker names it in its ID, as in the engine's own report.
+    const bool names_ticker = std::any_of(
+        info.other_fields.begin(), info.other_fields.end(), [](const pfh::SymbolFact& field) {
+            return field.field == "ticker" && std::holds_alternative<std::string>(field.value);
+        });
+    if (const auto* id = symbol.find("tickerid"); id && id->kind == Kind::String && !names_ticker)
+        if (const auto ticker = ticker_of(id->value); !ticker.empty())
+            add_string("ticker", ticker);
     const auto* runner = symbol.find("_pineforge_runner_syminfo");
     if (runner && runner->kind == Kind::Object) {
         const auto add_member = [&](const std::string& name, const pfh::detail::Json& value) {
