@@ -12,9 +12,15 @@ arithmetic expressions and constraints.
 > C++ model includes portfolio observations and custom-objective
 > contracts, but multiple-strategy shared-account execution is not implemented yet.
 
+> **Does your script use `timestamp`, for a "from" and a "to" date for example? Then search with
+> one worker,** `"workers": 1` under `"execution"` in the study file. With more, trials can get
+> wrong trades, nothing says so, and the setting that comes out as the best may be a wrong one.
+> That is so up to and including 2.0.3, and we are repairing it.
+> [The page of 2.0.3](https://github.com/pineforge-4pass/pineforge-hpo/releases/tag/v2.0.3) says
+> which searches have to be made again.
+
 **What can go wrong in a search today, and what helps until it is fixed:**
-[the public list](https://github.com/pineforge-4pass/pineforge-hpo/issues/199). Its first row can
-cost you a file.
+[the public list](https://github.com/pineforge-4pass/pineforge-hpo/issues/199).
 
 ## Why pineforge-hpo?
 
@@ -85,7 +91,7 @@ mkdir -p pineforge-search/out && cd pineforge-search
     "nan_policy": "fail_trial", "division_by_zero": "fail_trial"
   },
   "sampler": {"kind": "grid", "seed": 1, "trials": 100000},
-  "execution": {"workers": 4, "isolation": "threads"}
+  "execution": {"workers": 1, "isolation": "threads"}
 }
 JSON
 ```
@@ -114,6 +120,8 @@ these lines of `study.json`:
   `volume`. Keep to these forms: the search also reads `"1h"`, and times in seconds or as dates, and
   says so, but the backtest below doesn't.
 - `trials` is a limit. A grid ends by itself when all its points are tried.
+- `workers`: how many trials run side by side. Leave it at 1 if the script uses `timestamp`, for the
+  reason at the top of this page. Otherwise give it the number of your processors.
 
 [StudySpec](docs/study-spec.md) has everything else.
 
