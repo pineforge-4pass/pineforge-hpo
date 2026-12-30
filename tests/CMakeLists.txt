@@ -598,6 +598,14 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t* bars, int bar_co
     set_target_properties(pineforge_hpo_memory_strategy PROPERTIES
         PREFIX "" OUTPUT_NAME "memory_strategy")
 
+    add_library(pineforge_hpo_time_zone_strategy SHARED time_zone_strategy.cpp)
+    target_include_directories(pineforge_hpo_time_zone_strategy PRIVATE
+        "${PINEFORGE_ENGINE_SOURCE_INCLUDE}" "${PINEFORGE_ENGINE_BUILD_INCLUDE}")
+    target_link_libraries(pineforge_hpo_time_zone_strategy PRIVATE Threads::Threads)
+    target_compile_options(pineforge_hpo_time_zone_strategy PRIVATE -Wall -Wextra -Wpedantic)
+    set_target_properties(pineforge_hpo_time_zone_strategy PROPERTIES
+        PREFIX "" OUTPUT_NAME "time_zone_strategy")
+
     add_library(pineforge_hpo_walk_forward_strategy SHARED walk_forward_strategy.cpp)
     target_include_directories(pineforge_hpo_walk_forward_strategy PRIVATE
         "${PINEFORGE_ENGINE_SOURCE_INCLUDE}"
@@ -610,7 +618,8 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t* bars, int bar_co
 
     foreach(plugin pineforge_hpo_fake_strategy pineforge_hpo_fake_strategy_no_timezone
                    pineforge_hpo_fake_strategy_no_metadata pineforge_hpo_no_improvement_strategy
-                   pineforge_hpo_memory_strategy pineforge_hpo_walk_forward_strategy)
+                   pineforge_hpo_memory_strategy pineforge_hpo_time_zone_strategy
+                   pineforge_hpo_walk_forward_strategy)
         if(PINEFORGE_HPO_ENABLE_SANITIZERS)
             target_compile_options(${plugin} PRIVATE
                 -fsanitize=address,undefined -fno-omit-frame-pointer)
@@ -1104,6 +1113,15 @@ PF_API void run_backtest_full(pf_strategy_t strategy, pf_bar_t* bars, int bar_co
                     "${CMAKE_CURRENT_SOURCE_DIR}/test_worker_processes.py"
                     $<TARGET_FILE:pineforge-hpo-native>
                     $<TARGET_FILE:pineforge_hpo_memory_strategy> ${worker_process_cases})
+        endif()
+        add_test(NAME pineforge_hpo_time_zone_runs
+            COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/test_time_zone_runs.py"
+                $<TARGET_FILE:pineforge-hpo-native>
+                $<TARGET_FILE:pineforge_hpo_time_zone_strategy>
+                $<TARGET_FILE:pineforge_hpo_memory_strategy>)
+        if(PINEFORGE_HPO_ENABLE_THREAD_SANITIZER)
+            set_tests_properties(pineforge_hpo_time_zone_runs PROPERTIES
+                ENVIRONMENT "PFH_TEST_ON_THREADS=1")
         endif()
         add_test(NAME pineforge_hpo_editor_marks
             COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/test_editor_marks.py")

@@ -36,6 +36,7 @@
 #include "walk_forward.hpp"
 #include "study_command.hpp"
 #include "study_run.hpp"
+#include "time_zone_runs.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -3951,6 +3952,7 @@ static PreparedStudy prepare_study_inputs(
         options.sobol_descriptor = std::make_shared<const pfh::detail::SobolDescriptor>(
             pfh::detail::make_sobol_descriptor(probe, options.space_hash, std::move(numeric)));
     }
+    const auto zone_words = words_that_set_time_zone(options.strategy);
     if (!options.warm_start.empty()) {
         if (options.sampler == "dlib_global")
             throw pfh::detail::WarmStartError("dlib_global continuation is not supported");
@@ -3975,6 +3977,7 @@ static PreparedStudy prepare_study_inputs(
         }
         if (warm->binary && options.pruner != pfh::PrunerKind::None)
             throw pfh::detail::WarmStartError("binary history has no pruning rungs");
+        tell_of_older_zones(zone_words, pfh::study::builds_of(*warm));
         if (options.sampler != "sobol") {
             if (finite_cardinality && warm->tried_count() == *finite_cardinality)
                 throw pfh::detail::SpaceExhausted();
@@ -4106,6 +4109,7 @@ static PreparedStudy prepare_study_inputs(
                            std::move(pruner), std::move(objective), std::move(constraints),
                            std::move(recorded_metrics), std::move(plugin), std::move(dataset),
                            std::move(configuration), context_selector};
+    prepared.zone_words = zone_words;
     warn_of_inputs(prepared, ticker_of_id);
     return prepared;
 }
@@ -4221,7 +4225,9 @@ public:
         if (options.processes && room_.known())
             processes_ = pfh::detail::WorkerProcesses::start(
                 [this](std::string_view request) { return serve(request); }, options.only_here);
-        places_.emplace(room_, workers, processes_ != nullptr);
+        places_.emplace(room_, workers, processes_ != nullptr, prepared.zone_words.empty());
+        if (!processes_)
+            note_one_at_a_time();
         share_heap_if_short(workers);
         keep_heap_if_ample(room_, workers);
     }
@@ -4258,6 +4264,11 @@ private:
                                : place == RunPlaces::Place::kProcess
                                    ? context.runs.in_process
                                    : context.runs.beside_others;
+        // The turns let only one of these runs onto a thread. But when the system gives no process
+        // any more, several runs that have their turn already go on with threads at once.
+        std::unique_lock<std::mutex> only;
+        if (place == RunPlaces::Place::kThread && !prepared_.zone_words.empty())
+            only = std::unique_lock(run_on_thread_);
         return evaluate_candidate(record, prepared_.space, options_, executor, prepared_.objective,
                                   prepared_.constraints, expressions_, constraint_policy_, pruner_,
                                   context.bar_counts, cuts);
@@ -4286,6 +4297,7 @@ private:
         const auto answer = processes_->ask(request.take(), places_->begin_in_process(alone));
         if (answer.no_worker) {
             places_->no_process();
+            note_one_at_a_time();
             return evaluate(record, cuts, RunPlaces::Place::kThread, alone);
         }
         auto trial = record;
@@ -4301,11 +4313,19 @@ private:
         return trial;
     }
 
+    // Once is enough for a command that runs several studies.
+    void note_one_at_a_time() const {
+        static std::atomic<bool> noted{false};
+        if (!prepared_.zone_words.empty() && workers_ > 1 && !noted.exchange(true))
+            say(note_on_one_at_a_time(prepared_.zone_words, workers_));
+    }
+
     const PreparedStudy& prepared_;
     const Options& options_;
     const pfh::Pruner& pruner_;
     const unsigned workers_;
     const RunRoom room_;
+    mutable std::mutex run_on_thread_;  // see evaluate()
     pfh::EvaluationPolicy constraint_policy_;
     std::vector<const pfh::MetricExpression*> expressions_;
     std::vector<std::unique_ptr<const TrialContextPlan>> contexts_;
@@ -5020,6 +5040,9 @@ StudyResult run_in_folder(PreparedStudy& prepared, pfh::study::StudyWriter& fold
     const auto seconds_since = [](StudyClock::time_point begin) {
         return std::chrono::duration<double>(StudyClock::now() - begin).count();
     };
+    // A study that has taken an older one over in this run says so there.
+    if (folder.study() && folder.study()->state)
+        tell_of_older_zones(prepared.zone_words, folder.study()->strategies);
     auto options = prepared.options;
     auto pruner = prepared.pruner;
     auto settings = study::scoring_settings(prepared, pfh::DatasetView(prepared.dataset));

@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- A search with more than one worker is right for a script that uses `timestamp`. The C++ that the
+  converter writes for it sets the time zone of its whole process, so two trials on threads could
+  read each other's zone and get wrong trades, and nothing said so. In our test of a script with a
+  "from" and a "to" date in New York's time, 18 of 20 searches with 16 workers had wrong trials,
+  and in 13 another setting came out as the best. Now each such trial has a process of its own,
+  however short it is. Where there is none, as on macOS, with `--seccomp` and in the jailed
+  profile, one trial runs at a time and a line on standard error says so. The runner knows these
+  scripts by their compiled library. Others run as before.
+- A study that goes on with trials of 2.0.3 or older says so before the first new one, if its
+  script uses `timestamp`, and also when no setting is left to try. If those trials ran with more
+  than one worker, begin a new study: in a new folder, and without `--warm-start`.
+
 ## 2.0.3 (2026-12-30)
 
 - Engine and codegen stay at v2.0.2, and strategy libraries that 2.0.2 built are used as they are.

@@ -304,6 +304,37 @@ class ContinuationTests(unittest.TestCase):
             )
             builder.assert_not_called()
 
+    def test_exhaustion_says_what_older_trials_with_timestamp_can_be_worth(self):
+        strategy = self.document["strategies"][0]
+        strategy["search_space"]["Entry Level"].update(low=101, high=102)
+        strategy["search_space"]["Exit Level"].update(low=98, high=98)
+        script = self.root / "script"
+        for name, content, said in (
+            ("source", b'start = timestamp("America/New_York", 2024, 1, 3)', True),
+            ("source", b"start = input.time(0) // not a timestamp", False),
+            ("artifact", b"\0_ZZ9_pf_ts_mu\0", True),
+            ("artifact", b"\0_pf_tx_mu\0", False),
+        ):
+            with self.subTest(content=content):
+                for other in ("source", "artifact"):
+                    strategy.pop(other, None)
+                strategy[name] = script.name
+                script.write_bytes(content)
+                self.spec.write_text(json.dumps(self.document))
+                self.study = load_study_spec(self.spec)
+                for trial in self.trials:
+                    trial["space"] = recorded_space(self.study)
+                    trial["space_hash"] = space_hash(self.study)
+                self.write_jsonl()
+                words = io.StringIO()
+                with contextlib.redirect_stderr(words):
+                    code = main(
+                        ["run", str(self.spec), "--warm-start", str(self.parent)]
+                    )
+                self.assertEqual(code, 5)
+                self.assertIn("every parameter vector was tried", words.getvalue())
+                self.assertEqual("uses timestamp" in words.getvalue(), said)
+
     def test_partial_result_and_missing_space_fail_closed(self):
         for document in (
             {"trials": self.trials, "trials_out": "summary"},

@@ -234,6 +234,9 @@ struct PreparedStudy {
     std::shared_ptr<const ContextSelector> context_selector = nullptr;
     // One for all studies that are made of this one, such as the searches of a walk-forward.
     std::shared_ptr<WarningsOnScreen> warnings = std::make_shared<WarningsOnScreen>();
+    // The words of the script for which its runs can't share a process, see time_zone_runs.hpp;
+    // empty if they can.
+    std::string zone_words = {};
 
     void verify_unchanged() const {
         if (context_selector)

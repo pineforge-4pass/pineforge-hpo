@@ -167,6 +167,11 @@ with another build of the strategy, and the result says that the trials aren't t
 more. Another version of the optimizer needs no option. `study.json` says from which trial on which
 build and which version have counted.
 
+One case needs a new folder all the same. Up to 2.0.3 the trials of a script that uses `timestamp`
+could get wrong trades when more than one worker ran, and a folder keeps its trials. Every part of
+such a study says on standard error that it holds trials of such a version. How many workers they
+ran with, the folder doesn't know.
+
 Anything else that changes needs a new folder. `--warm-start FILE --study-dir NEW` takes the trials
 of an older study over once, as the first rows of the new one, by the same rules as
 [without a folder](study-spec.md). Later parts don't need that file. What `FILE` can be depends on

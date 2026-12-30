@@ -37,6 +37,12 @@ filter. They use thread-form `clone`, which remains allowed. No runner thread
 needs process creation before loading the plugin. Installation does not use
 TSYNC and does not retrofit unrelated threads in an embedded host.
 
+With the filter, and in the jail without it, all runs share one process. A script
+that uses `timestamp` sets the time zone of that process, so its runs would read each
+other's. Of the workers only one runs a trial at a time then, and one line on standard
+error says so. `--workers` still sets the default batch size, so the trials are the
+same ones as with that many workers side by side.
+
 | Call | Filter result |
 | --- | --- |
 | `execve`, `execveat`, `fork`, `vfork` | `-1`, `errno = EPERM` |

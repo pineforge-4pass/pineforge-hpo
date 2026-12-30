@@ -1737,6 +1737,32 @@ def _protect_strategy(outputs: _OutputPaths, plugin: Path) -> None:
             outputs.protect(path, f"the strategy's {name}")
 
 
+def _note_on_older_zones(study: StudySpec) -> str:
+    """What to say of older trials where every set is tried and the native runner doesn't start.
+
+    Up to 2.0.3 the trials of a script with ``timestamp`` could read each other's time
+    zone when several ran at a time. The runner says so before it goes on with them,
+    and knows the script by its library. Here there may be none yet, so its text
+    decides: a comment with the word costs one sentence too many.
+    """
+    strategy = study.strategy
+    try:
+        if strategy.source is not None:
+            sets_zone = re.search(rb"\btimestamp\s*\(", strategy.source.read_bytes())
+        else:
+            assert strategy.artifact is not None
+            sets_zone = re.search(rb"_pf_t[sz]_mu", strategy.artifact.read_bytes())
+    except OSError:
+        return ""  # the run itself refuses a file that can't be read
+    if not sets_zone:
+        return ""
+    return (
+        ". The script uses timestamp: if these trials were made with pineforge-hpo 2.0.3 "
+        "or older and with more than one worker, some of them can have wrong trades, and "
+        "one of those can come out as the best. Search again without --warm-start then"
+    )
+
+
 def _protect_prices(
     outputs: _OutputPaths, csv: Path | None, binary: Path | None, finer: Path | None
 ) -> None:
@@ -1859,6 +1885,7 @@ def prepare_run(
             if remaining == 0:
                 raise SpaceExhaustedError(
                     "space exhausted: every parameter vector was tried"
+                    + _note_on_older_zones(preflight)
                 )
             trials = preflight.sampler.trials if _max_trials is None else _max_trials
             if preflight.sampler.candidate_policy != "sampler_default" and (
