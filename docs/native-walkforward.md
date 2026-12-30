@@ -99,9 +99,9 @@ Memory is shared as in `run`, too: the trials of a search share what is free, an
 it runs once more while no other trial does. The test of a window runs alone and has the memory of
 all workers. On Linux it has a process of its own: what a script keeps beyond the free memory goes to
 files there, a strategy library that ends its process ends that run alone, and when the system kills
-the process, the test runs once more. The trials have that as well, but not where they are short;
-the part on memory in the [README](../README.md) says when runs are on threads of the command, and
-there such a library ends the command. If a trial or a test still ends because memory or disk space
+the process, the test runs once more. The trials have that as well, but not where they are short,
+unless the script uses `timestamp`; the part on memory in the [README](../README.md) says when runs
+are on threads of the command, and there such a library ends the command. If a trial or a test still ends because memory or disk space
 ran out, the walk-forward goes on without it, names it in that window, writes a line to standard
 error at its end and ends with exit code 3.
 

@@ -601,6 +601,13 @@ for every study on other systems, with `--seccomp`, in the jailed profile, and w
 library that keeps a thread of its own. Use fewer workers there when memory is short, and
 `--trials-file`, which keeps the finished trials.
 
+A script that uses `timestamp` never goes over to threads. The C++ that the converter writes for it
+sets the time zone of its whole process, so two such runs on threads would read each other's time
+zone and get wrong trades. Where a run can't have a process of its own, only one of the workers runs
+a trial at a time, and a line on standard error says so. Up to 2.0.3 such runs shared threads. If a
+study goes on with trials of those versions, a line says that too: when they ran with more than one
+worker, begin a new study, in a new folder and without `--warm-start`.
+
 With more than one worker, a trial that ends because memory or disk space ran out runs once
 more while no other trial runs, with the parts of all workers. So does one whose process the
 system has killed, also with one worker. If a trial still ends this way, the best trial was found

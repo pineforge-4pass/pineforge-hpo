@@ -229,17 +229,19 @@ inline void release_free_heap() {
 // threads, under a limit on the memory of the program: all that is free, without the parts of the
 // runs that are still in processes. A run that finds no room on a thread after all brings the study
 // back into processes, and there it stays. The runs that end on threads behind it begin again there,
-// too.
+// too. A study whose runs can't share a process (time_zone_runs.hpp) never leaves them, however
+// short its runs are.
 class RunPlaces final {
 public:
     using Place = detail::TrialTurns::Place;
     using Duration = std::chrono::steady_clock::duration;
 
-    // Without processes every run is on a thread, and the program gets no limit.
-    RunPlaces(const RunRoom& room, unsigned workers, bool processes)
-        : room_(room), workers_(workers), processes_(processes) {
-        if (processes_)
-            go(Place::kProcess);
+    // Without processes every run is on a thread, and the program gets no limit. Runs that can't
+    // share a process come one after the other then.
+    RunPlaces(const RunRoom& room, unsigned workers, bool processes, bool can_share)
+        : room_(room), workers_(workers), can_share_(can_share), processes_(processes),
+          stays_(!can_share) {
+        go(processes_ ? Place::kProcess : Place::kThread);
     }
 
     detail::TrialTurns& turns() noexcept { return turns_; }
@@ -334,7 +336,9 @@ private:
 
     void go(Place place) {
         place_ = place;
-        turns_.move(place, place == Place::kThread ? detail::TrialTurns::kAll : room_.processes());
+        turns_.move(place, place == Place::kProcess ? room_.processes()
+                           : can_share_             ? detail::TrialTurns::kAll
+                                                    : 1U);
     }
 
     // Once is enough for a command that runs several studies.
@@ -352,11 +356,12 @@ private:
 
     const RunRoom& room_;
     const unsigned workers_;
+    const bool can_share_;
     detail::TrialTurns turns_;
     std::mutex mutex_;  // for all below
     bool processes_;
     Place place_ = Place::kThread;
-    bool stays_ = false;
+    bool stays_;  // no run goes over to a thread any more
     unsigned in_processes_ = 0;  // the runs that are there now
     std::uint64_t peak_ = 0;
     Duration took_{};

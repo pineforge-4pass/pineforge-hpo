@@ -1093,8 +1093,9 @@ Sequential execution:
 Every worker shares the immutable dataset and loaded plugin function table, but
 every trial creates and destroys its own strategy handle and report. With both words the
 runner decides whether a run has a process of its own or a thread: on Linux a process, and a
-thread where the runs are short and take little memory. The results are the same; see the
-part on memory in the [README](../README.md).
+thread where the runs are short and take little memory. A script that uses `timestamp` gets a
+process for each run in any case, or one run at a time where there is none. The results are the
+same; see the part on memory in the [README](../README.md).
 
 ### Time limit and stop at a failed trial
 
