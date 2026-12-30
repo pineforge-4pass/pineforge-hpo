@@ -133,7 +133,7 @@ into `out/best.env` what a backtest needs to be the run of these settings:
 docker run --rm -i --user "$(id -u):$(id -g)" \
   -v "$PWD:/work:ro" -v "$PWD/out:/out" -w /work --entrypoint python3 \
   ghcr.io/pineforge-4pass/pineforge-release - <<'PY'
-import csv, json, os
+import csv, json, os, re
 
 if os.path.exists("/out/best.env"):
     os.remove("/out/best.env")
@@ -160,6 +160,11 @@ if not good:
 better = max if study["objective"]["direction"] == "maximize" else min
 best = better(good, key=lambda trial: trial["objective"])
 print("score", best["objective"], "with", json.dumps(best["parameters"]))
+ran = result.get("pineforge_hpo_version", "0")
+if ([int(part) for part in re.findall(r"\d+", ran)[:3]] < [2, 0, 4] and study["execution"]["workers"] > 1
+        and "timestamp" in open(strategy["source"], encoding="utf-8-sig").read()):
+    print("LOOK: " + ran + " has searched with more than one worker, and the script uses timestamp, so this setting may be a wrong one. "
+          "Play it with the next command first. Then type docker pull ghcr.io/pineforge-4pass/pineforge-release and search again.")
 if "window" in used:
     raise SystemExit("no out/best.env: your study is about chosen days, but the backtest plays the whole file, so it would show other trades")
 
