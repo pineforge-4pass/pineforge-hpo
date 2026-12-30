@@ -111,7 +111,8 @@ these lines of `study.json`:
   should have another value than in the script, and always the same, goes into `fixed_inputs`.
 - `input_tf`: the timeframe of your price file, `"5"`, `"60"` for hours, `"D"` for days. The file
   has the columns `timestamp` (milliseconds since 1970), `open`, `high`, `low`, `close` and
-  `volume`.
+  `volume`. Keep to these forms: the search also reads `"1h"`, and times in seconds or as dates, and
+  says so, but the backtest below doesn't.
 - `trials` is a limit. A grid ends by itself when all its points are tried.
 
 [StudySpec](docs/study-spec.md) has everything else.
@@ -127,13 +128,16 @@ import csv, json, os
 
 if os.path.exists("/out/best.env"):
     os.remove("/out/best.env")
-study = json.load(open("study.json", encoding="utf-8"))
+study = json.load(open("study.json", encoding="utf-8-sig"))
 strategy, prices = study["strategies"][0], study["datasets"][0]
 for name in ("study.json", strategy["source"], prices["ohlcv"]):
     if os.path.getmtime(name) > os.path.getmtime("/out/result.json"):
         raise SystemExit(name + " is newer than out/result.json: type the search again, and look at what it says")
 result = json.load(open("/out/result.json", encoding="utf-8"))
+used = result.get("applied_runtime", {})
 trials = result.get("warm_start_trials", []) + result["trials"]
+if result.get("best_trial"):
+    trials.append(result["best_trial"])
 names = list(trials[0]["parameters"])
 with open("/out/trials.csv", "w", newline="", encoding="utf-8") as out:
     table = csv.writer(out)
@@ -147,33 +151,52 @@ if not good:
 better = max if study["objective"]["direction"] == "maximize" else min
 best = better(good, key=lambda trial: trial["objective"])
 print("score", best["objective"], "with", json.dumps(best["parameters"]))
+if "window" in used:
+    raise SystemExit("no out/best.env: your study is about chosen days, but the backtest plays the whole file, so it would show other trades")
 
 text = lambda values: json.dumps({name: value if isinstance(value, str) else json.dumps(value)
                                   for name, value in values.items()})
 with open("/out/best.env", "w", encoding="utf-8") as out:
+    print("# net profit in the search:", best.get("net_profit", "unknown"), file=out)
     print("PINEFORGE_INPUTS=" + text({**strategy.get("fixed_inputs", {}), **best["parameters"]}), file=out)
     print("PINEFORGE_OVERRIDES=" + text(strategy.get("strategy_overrides", {})), file=out)
     print("PINEFORGE_INPUT_TF=" + prices["input_tf"], file=out)
     print("PINEFORGE_SCRIPT_TF=" + prices.get("script_tf", prices["input_tf"]), file=out)
     print("PINEFORGE_CHART_TZ=" + prices.get("chart_timezone", "UTC"), file=out)
-    if "trade_start_ms" in prices:
-        print("PINEFORGE_TRADE_START_MS=" + str(prices["trade_start_ms"]), file=out)
+    if "trade_start_ms" in used:
+        print("PINEFORGE_TRADE_START_MS=" + str(used["trade_start_ms"]), file=out)
+    if "aux_security_feed" in prices:
+        print("PINEFORGE_AUX_SECURITY_FEED=/in/" + prices["aux_security_feed"], file=out)
+        print("PINEFORGE_AUX_SECURITY_INPUT_TF=" + prices["aux_security_input_tf"], file=out)
 PY
 ```
 
-And this one plays them in a backtest, for the curve and the list of trades. The search here looks
-for the largest net profit, so the backtest's net profit is its score:
+And this one plays them in a backtest, for the curve and the list of trades, and says whether its net
+profit is the one that the search had:
 
 ```bash
 docker run --rm --env-file out/best.env \
   -v "$PWD/strategy.pine:/in/strategy.pine:ro" -v "$PWD/ohlcv.csv:/in/ohlcv.csv:ro" \
-  ghcr.io/pineforge-4pass/pineforge-release > out/report.json
+  ghcr.io/pineforge-4pass/pineforge-release > out/report.json &&
+docker run --rm -i --user "$(id -u):$(id -g)" -v "$PWD/out:/out:ro" --entrypoint python3 \
+  ghcr.io/pineforge-4pass/pineforge-release - <<'PY'
+import json, math
+
+searched = open("/out/best.env", encoding="utf-8").readline().split()[-1]
+played = json.load(open("/out/report.json", encoding="utf-8"))["summary"]["net_pnl"]
+if searched == "unknown" or not math.isclose(float(searched), played, rel_tol=1e-9, abs_tol=1e-6):
+    raise SystemExit("LOOK: the net profit is " + str(played) + " here and " + searched + " in the search, so this isn't the same run. "
+                     "Does this command lack a file that the search had, such as market.json? Are the times in ohlcv.csv milliseconds?")
+print("net profit", played, "as in the search")
+PY
 ```
 
 [The image's guide](https://github.com/pineforge-4pass/pineforge-release#readme) shows
 `report.json` as a page. It also says how to name the market that your prices come from, in a file
 `market.json`. Give that file to both: to the search as `--syminfo market.json`, to the backtest
-with `-v "$PWD/market.json:/in/market.json:ro" -e PINEFORGE_SYMINFO=/in/market.json`.
+with `-v "$PWD/market.json:/in/market.json:ro" -e PINEFORGE_SYMINFO=/in/market.json`. If your study
+names finer bars, such as `"aux_security_feed": "fine.csv"`, give the backtest that file, too, with
+`-v "$PWD/fine.csv:/in/fine.csv:ro"`.
 
 - The best settings have seen every bar of the file. How a search does on bars that it hasn't seen,
   a [walk-forward](docs/native-walkforward.md) shows. It comes with 2.0.3;
