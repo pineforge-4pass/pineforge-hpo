@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 2.0.4 (2026-12-31)
+
+- Engine and codegen stay at v2.0.2, and strategy libraries that 2.0.2 built are used as they are.
+  Pins: `external/pineforge-engine` (`99e74e6d9817e548975174a387fae9cc9068efe8`)
+  and `external/pineforge-codegen-oss` (`09e93490ff424fb059eeed53724720be3703d130`).
 - A search with more than one worker is right for a script that uses `timestamp`. The C++ that the
   converter writes for it sets the time zone of its whole process, so two trials on threads could
   read each other's zone and get wrong trades, and nothing said so. In our test of a script with a
