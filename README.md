@@ -12,12 +12,11 @@ arithmetic expressions and constraints.
 > C++ model includes portfolio observations and custom-objective
 > contracts, but multiple-strategy shared-account execution is not implemented yet.
 
-> **Does your script use `timestamp`, for a "from" and a "to" date for example? Then search with
-> one worker,** `"workers": 1` under `"execution"` in the study file. With more, trials can get
-> wrong trades, nothing says so, and the setting that comes out as the best may be a wrong one.
-> That is so up to and including 2.0.3, and we are repairing it.
-> [The page of 2.0.3](https://github.com/pineforge-4pass/pineforge-hpo/releases/tag/v2.0.3) says
-> which searches have to be made again.
+> **Have you searched with 2.0.3 or an older version and more than one worker, and does your script
+> use `timestamp`, for a "from" and a "to" date for example? The setting that came out as the best
+> may be a wrong one.**
+> [The page of 2.0.4](https://github.com/pineforge-4pass/pineforge-hpo/releases/tag/v2.0.4) says
+> what to do. From 2.0.4 on any number of workers is right.
 
 **What can go wrong in a search today, and what helps until it is fixed:**
 [the public list](https://github.com/pineforge-4pass/pineforge-hpo/issues/199).
@@ -61,11 +60,12 @@ subclass, and it does not move transpiler or optimizer behavior into
 
 The public image of PineForge has the optimizer in it, with everything that it needs. You only
 need [Docker](https://docs.docker.com/get-docker/). The blocks are for the terminal of Linux, of a
-Mac, or of WSL on Windows. This one makes a folder, fetches a small strategy and a made-up week of
-prices, and writes a study that tries 27 settings. You need it once; files of these names that are
-there already stay as they are.
+Mac, or of WSL on Windows. This one fetches the newest image, makes a folder, fetches a small
+strategy and a made-up week of prices, and writes a study that tries 27 settings. You need it once;
+files of these names that are there already stay as they are.
 
 ```bash
+docker pull ghcr.io/pineforge-4pass/pineforge-release
 mkdir -p pineforge-search/out && cd pineforge-search
 [ -e strategy.pine ] || curl -fsSL -o strategy.pine https://raw.githubusercontent.com/pineforge-4pass/pineforge-engine/main/tutorial/macd/strategy.pine
 [ -e ohlcv.csv ] || curl -fsSL -o ohlcv.csv https://raw.githubusercontent.com/pineforge-4pass/pineforge-engine/main/tutorial/data/made_up_15m_7d.csv
@@ -120,8 +120,9 @@ these lines of `study.json`:
   `volume`. Keep to these forms: the search also reads `"1h"`, and times in seconds or as dates, and
   says so, but the backtest below doesn't.
 - `trials` is a limit. A grid ends by itself when all its points are tried.
-- `workers`: how many trials run side by side. Leave it at 1 if the script uses `timestamp`, for the
-  reason at the top of this page. Otherwise give it the number of your processors.
+- `workers`: how many trials run side by side. With 2.0.4 or later give it the number of your
+  processors; `docker run --rm ghcr.io/pineforge-4pass/pineforge-release hpo --version` says which
+  you have. Before 2.0.4 a script that uses `timestamp` needs 1.
 
 [StudySpec](docs/study-spec.md) has everything else.
 
