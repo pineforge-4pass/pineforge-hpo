@@ -379,8 +379,8 @@ freed before the handle.
 One kind of strategy can't be shared by threads. For `timestamp` the converter writes C++
 that can set the time zone of the whole process, so two of its runs in one process can get
 wrong trades. The native runner keeps them apart (`src/cli/time_zone_runs.hpp`). A C++
-program that runs trials on threads of its own has to see to that itself: one run of such a
-strategy at a time in each process.
+program that runs trials on threads of its own has to see to that itself: while a run of such
+a strategy goes on, no other run may go on in that process, not even one of another strategy.
 
 The runner knows these strategies by the name of the converter's lock.
 `tests/python/test_time_zone_words.py` holds the two against each other on every change.

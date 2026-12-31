@@ -164,7 +164,9 @@ ran = result.get("pineforge_hpo_version", "0")
 if ([int(part) for part in re.findall(r"\d+", ran)[:3]] < [2, 0, 4] and study["execution"]["workers"] > 1
         and "timestamp" in open(strategy["source"], encoding="utf-8-sig").read()):
     print("LOOK: " + ran + " has searched with more than one worker, and the script uses timestamp, so this setting may be a wrong one. "
-          "Play it with the next command first. Then type docker pull ghcr.io/pineforge-4pass/pineforge-release and search again.")
+          "Do you trade with a setting of this search? Then read https://github.com/pineforge-4pass/pineforge-hpo/releases/tag/v2.0.4 before you do anything else. "
+          "If not, keep a copy of out first (cp -r out out-before), because a new search writes over it. "
+          "Then type docker pull ghcr.io/pineforge-4pass/pineforge-release and search again.")
 if "window" in used:
     raise SystemExit("no out/best.env: your study is about chosen days, but the backtest plays the whole file, so it would show other trades")
 
@@ -200,7 +202,8 @@ searched = open("/out/best.env", encoding="utf-8").readline().split()[-1]
 played = json.load(open("/out/report.json", encoding="utf-8"))["summary"]["net_pnl"]
 if searched == "unknown" or not math.isclose(float(searched), played, rel_tol=1e-9, abs_tol=1e-6):
     raise SystemExit("LOOK: the net profit is " + str(played) + " here and " + searched + " in the search, so this isn't the same run. "
-                     "Does this command lack a file that the search had, such as market.json? Are the times in ohlcv.csv milliseconds?")
+                     "Does this command lack a file that the search had, such as market.json? Are the times in ohlcv.csv milliseconds? "
+                     "Or was the search made before 2.0.4 with more than one worker?")
 print("net profit", played, "as in the search")
 PY
 ```
