@@ -376,6 +376,17 @@ native runner splits off for its runs on Linux, but strategy handles and
 reports are never shared. Cleanup order is structural: report-owned buffers are
 freed before the handle.
 
+One kind of strategy can't be shared by threads. For `timestamp` the converter writes C++
+that can set the time zone of the whole process, so two of its runs in one process can get
+wrong trades. The native runner keeps them apart (`src/cli/time_zone_runs.hpp`). A C++
+program that runs trials on threads of its own has to see to that itself: while a run of such
+a strategy goes on, no other run may go on in that process, not even one of another strategy.
+
+The runner knows these strategies by the name of the converter's lock.
+`tests/python/test_time_zone_words.py` holds the two against each other on every change.
+`tests/test_time_zone_runs_e2e.py` searches with the real converter and engine; run it by
+hand before the converter's link is moved.
+
 `ReportSnapshot` retains report counters and all/long/short/equity metrics
 independently of the plugin handle lifetime. It optionally copies the equity
 curve for portfolio/custom-objective consumers; the scalar expression CLI
